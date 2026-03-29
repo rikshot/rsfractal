@@ -4,21 +4,22 @@ use std::sync::Arc;
 use colorgrad::{CatmullRomGradient, Color, Gradient, GradientBuilder};
 use num::complex::Complex32;
 use rayon::prelude::*;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use strum::{Display, EnumIter, EnumString};
 
 use crate::boundary_scanner::BoundaryScanner;
+use dashu::float::FBig;
+
 use crate::perturbation::{
-    compute_reference_orbit_with_sa, iterate_perturbation, needs_perturbation, recompute_sa,
-    required_precision_bits, test_orbit_f64, HighPrecisionComplex, HighPrecisionPosition,
-    ReferenceOrbit,
+    HighPrecisionComplex, HighPrecisionPosition, ReferenceOrbit, compute_reference_orbit_with_sa, iterate_perturbation,
+    needs_perturbation, recompute_sa, required_precision_bits, test_orbit_f64, test_orbit_hp,
 };
 
 use super::range::Range;
 use super::rectangle::Rectangle;
 use super::vector::Vector;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Mandelbrot {
     pub width: usize,
     pub height: usize,
@@ -43,13 +44,13 @@ pub struct Mandelbrot {
     pub sa_order: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Display, EnumString, EnumIter, Serialize)]
+#[derive(Debug, Clone, PartialEq, Display, EnumString, EnumIter, Serialize, Deserialize)]
 pub enum Rendering {
     Smooth,
     Fast,
 }
 
-#[derive(Debug, Clone, PartialEq, Display, EnumString, EnumIter, Serialize)]
+#[derive(Debug, Clone, PartialEq, Display, EnumString, EnumIter, Serialize, Deserialize)]
 pub enum Coloring {
     Palette,
     LCH,
@@ -340,16 +341,14 @@ impl Mandelbrot {
 
         if let Some(hp) = &mut self.high_precision_position {
             let precision = hp.x.precision();
-            let dx_hp =
-                dashu::float::FBig::try_from(screen_dx * width_f64 / 1000.0)
-                    .unwrap()
-                    .with_precision(precision)
-                    .value();
-            let dy_hp =
-                dashu::float::FBig::try_from(screen_dy * height_f64 / 1000.0)
-                    .unwrap()
-                    .with_precision(precision)
-                    .value();
+            let dx_hp = dashu::float::FBig::try_from(screen_dx * width_f64 / 1000.0)
+                .unwrap()
+                .with_precision(precision)
+                .value();
+            let dy_hp = dashu::float::FBig::try_from(screen_dy * height_f64 / 1000.0)
+                .unwrap()
+                .with_precision(precision)
+                .value();
             hp.x -= dx_hp;
             hp.y -= dy_hp;
             // Sync f32 position from HP — at deep zoom the f32 update above
@@ -382,12 +381,7 @@ impl Mandelbrot {
             Coloring::LCH => {
                 let s = f32::powf(s, 1.0 / 3.0);
                 let v = 1.0 - f32::powf(f32::cos(std::f32::consts::PI * s), 2.0);
-                Color::from_lcha(
-                    75.0 - (75.0 * v),
-                    28.0 + (75.0 - (75.0 * v)),
-                    360.0 * s % 360.0,
-                    1.0,
-                )
+                Color::from_lcha(75.0 - (75.0 * v), 28.0 + (75.0 - (75.0 * v)), 360.0 * s % 360.0, 1.0)
             }
         }
     }
@@ -407,10 +401,8 @@ impl Mandelbrot {
     /// `cursor_frac_x/y` are cursor position as fraction of window size (0..1).
     pub fn zoom_hp(&mut self, cursor_frac_x: f64, cursor_frac_y: f64, zoom_factor: f64) {
         if let Some(hp) = &mut self.high_precision_position {
-            let offset_re =
-                self.zoom.x * (2.0 * cursor_frac_x - 1.0) * (1.0 - zoom_factor);
-            let offset_im =
-                self.zoom.y * (2.0 * cursor_frac_y - 1.0) * (1.0 - zoom_factor);
+            let offset_re = self.zoom.x * (2.0 * cursor_frac_x - 1.0) * (1.0 - zoom_factor);
+            let offset_im = self.zoom.y * (2.0 * cursor_frac_y - 1.0) * (1.0 - zoom_factor);
             let precision = hp.x.precision();
             hp.x += dashu::float::FBig::try_from(offset_re)
                 .unwrap()
@@ -426,12 +418,10 @@ impl Mandelbrot {
 
     pub fn update_perturbation_state(&mut self) {
         if needs_perturbation(self.zoom.x, self.width) {
-            // Skip recomputation if nothing changed
             if self.perturbation_active && !self.perturbation_dirty {
                 return;
             }
 
-            // Promote f32 position to HP on first activation
             if self.high_precision_position.is_none() {
                 let precision = required_precision_bits(self.zoom.x);
                 self.high_precision_position = Some(HighPrecisionPosition::from_f32(
@@ -441,7 +431,6 @@ impl Mandelbrot {
                 ));
             }
 
-            // Increase precision if needed
             if let Some(hp) = &mut self.high_precision_position {
                 let needed = required_precision_bits(self.zoom.x);
                 if hp.x.precision() < needed {
@@ -464,9 +453,7 @@ impl Mandelbrot {
                 let off_re = (&rp.re - &hp.x).to_f64().value();
                 let off_im = (&rp.im - &hp.y).to_f64().value();
 
-                // Check if reference point is still within the viewport
-                let in_viewport = off_re.abs() < 2.0 * self.zoom.x
-                    && off_im.abs() < 2.0 * self.zoom.y;
+                let in_viewport = off_re.abs() < 2.0 * self.zoom.x && off_im.abs() < 2.0 * self.zoom.y;
 
                 // Check if orbit was computed with at least current max_iterations.
                 // An orbit that escapes early is fine — pixels past that point use fallback.
@@ -477,7 +464,6 @@ impl Mandelbrot {
                     .is_some_and(|o| o.computed_max_iterations >= self.max_iterations);
 
                 if in_viewport && orbit_ok {
-                    // Reuse — just update offset (no orbit recomputation!)
                     self.reference_offset = (off_re, off_im);
                     // Recompute SA with current zoom's max_delta.
                     // On zoom-in: SA converges better → more skip iterations.
@@ -523,84 +509,106 @@ impl Mandelbrot {
         }
     }
 
-    fn find_and_compute_reference(
-        &mut self,
-        center_re: f64,
-        center_im: f64,
-        precision: usize,
-    ) {
-        // Test the center first
-        let center_length = test_orbit_f64(
-            center_re,
-            center_im,
-            self.max_iterations,
-            self.bailout as f64,
-        );
+    fn find_and_compute_reference(&mut self, center_re: f64, center_im: f64, precision: usize) {
+        let mut center_length = test_orbit_f64(center_re, center_im, self.max_iterations, self.bailout as f64);
 
         if center_length >= self.max_iterations {
-            // Center is interior, use directly
+            // f64 says center is interior — compute HP orbit to verify
             let hp = self.high_precision_position.as_ref().unwrap();
             let ref_center = HighPrecisionComplex::new(hp.x.clone(), hp.y.clone());
             let max_delta = self.zoom.x.hypot(self.zoom.y);
-            let orbit = compute_reference_orbit_with_sa(&ref_center, self.max_iterations, self.bailout, max_delta, self.sa_order);
+            let orbit = compute_reference_orbit_with_sa(
+                &ref_center,
+                self.max_iterations,
+                self.bailout,
+                max_delta,
+                self.sa_order,
+            );
+            if orbit.escape_iteration >= self.max_iterations {
+                // Confirmed interior in HP — use directly
+                self.reference_orbit = Some(Arc::new(orbit));
+                self.reference_offset = (0.0, 0.0);
+                self.reference_point = Some(ref_center);
+                return;
+            }
+            // f64 was wrong — HP orbit escapes. Update best_length to HP reality
+            // and continue searching for a truly non-escaping reference.
+            center_length = orbit.escape_iteration;
             self.reference_orbit = Some(Arc::new(orbit));
             self.reference_offset = (0.0, 0.0);
             self.reference_point = Some(ref_center);
-            return;
         }
 
-        // Search nearby for a longer-lived reference
         let mut best_offset = (0.0, 0.0);
         let mut best_length = center_length;
 
         let steps = [-0.4, -0.2, -0.1, 0.0, 0.1, 0.2, 0.4];
-        'search: for &fx in &steps {
-            for &fy in &steps {
-                if fx == 0.0 && fy == 0.0 {
-                    continue;
-                }
-                let off_re = fx * 2.0 * self.zoom.x;
-                let off_im = fy * 2.0 * self.zoom.y;
-                let length = test_orbit_f64(
-                    center_re + off_re,
-                    center_im + off_im,
-                    self.max_iterations,
-                    self.bailout as f64,
-                );
-                if length > best_length {
-                    best_length = length;
-                    best_offset = (off_re, off_im);
-                    if length >= self.max_iterations {
-                        break 'search;
+
+        // f64 search: fast but can't distinguish points at deep zoom
+        let f64_useful = self.zoom.x > 1e-10; // f64 has ~15 digits
+        if f64_useful {
+            'search_f64: for &fx in &steps {
+                for &fy in &steps {
+                    if fx == 0.0 && fy == 0.0 {
+                        continue;
+                    }
+                    let off_re = fx * 2.0 * self.zoom.x;
+                    let off_im = fy * 2.0 * self.zoom.y;
+                    let length = test_orbit_f64(
+                        center_re + off_re,
+                        center_im + off_im,
+                        self.max_iterations,
+                        self.bailout as f64,
+                    );
+                    if length > best_length {
+                        best_length = length;
+                        best_offset = (off_re, off_im);
+                        if length >= self.max_iterations {
+                            break 'search_f64;
+                        }
                     }
                 }
             }
         }
 
-        // Build reference point at the best location
-        let off_re_hp = dashu::float::FBig::try_from(best_offset.0)
-            .unwrap()
-            .with_precision(precision)
-            .value();
-        let off_im_hp = dashu::float::FBig::try_from(best_offset.1)
-            .unwrap()
-            .with_precision(precision)
-            .value();
+        // HP search: test candidates with arbitrary precision when f64 is unreliable.
+        // More expensive but correctly identifies interior points at any zoom depth.
+        if best_length < self.max_iterations {
+            let hp = self.high_precision_position.as_ref().unwrap();
+            let zoom_re_hp = FBig::try_from(self.zoom.x).unwrap().with_precision(precision).value();
+            let zoom_im_hp = FBig::try_from(self.zoom.y).unwrap().with_precision(precision).value();
+            let hp_steps = [-0.8, -0.6, -0.4, -0.2, 0.0, 0.2, 0.4, 0.6, 0.8];
+            'search_hp: for &fx in &hp_steps {
+                for &fy in &hp_steps {
+                    if fx == 0.0 && fy == 0.0 {
+                        continue;
+                    }
+                    let fx_hp = FBig::try_from(fx).unwrap().with_precision(precision).value();
+                    let fy_hp = FBig::try_from(fy).unwrap().with_precision(precision).value();
+                    let candidate = HighPrecisionComplex::new(
+                        hp.x.clone() + &fx_hp * &zoom_re_hp,
+                        hp.y.clone() + &fy_hp * &zoom_im_hp,
+                    );
+                    let length = test_orbit_hp(&candidate, self.max_iterations, self.bailout);
+                    if length > best_length {
+                        best_length = length;
+                        best_offset = (fx * self.zoom.x, fy * self.zoom.y);
+                        if length >= self.max_iterations {
+                            break 'search_hp;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Build reference orbit at the best location found
+        let off_re_hp = FBig::try_from(best_offset.0).unwrap().with_precision(precision).value();
+        let off_im_hp = FBig::try_from(best_offset.1).unwrap().with_precision(precision).value();
         let hp = self.high_precision_position.as_ref().unwrap();
-        let ref_center = HighPrecisionComplex::new(
-            hp.x.clone() + off_re_hp,
-            hp.y.clone() + off_im_hp,
-        );
-        // max_delta must cover worst-case |dc| including reference offset
-        let max_delta = (self.zoom.x + best_offset.0.abs())
-            .hypot(self.zoom.y + best_offset.1.abs());
-        let orbit = compute_reference_orbit_with_sa(
-            &ref_center,
-            self.max_iterations,
-            self.bailout,
-            max_delta,
-            self.sa_order,
-        );
+        let ref_center = HighPrecisionComplex::new(hp.x.clone() + off_re_hp, hp.y.clone() + off_im_hp);
+        let max_delta = (self.zoom.x + best_offset.0.abs()).hypot(self.zoom.y + best_offset.1.abs());
+        let orbit =
+            compute_reference_orbit_with_sa(&ref_center, self.max_iterations, self.bailout, max_delta, self.sa_order);
         self.reference_orbit = Some(Arc::new(orbit));
         self.reference_offset = (best_offset.0, best_offset.1);
         self.reference_point = Some(ref_center);
@@ -629,8 +637,7 @@ impl Mandelbrot {
                 let dc_re = (px / width as f64 * 2.0 - 1.0) * zoom_x - ref_off_re;
                 let dc_im = (py / height as f64 * 2.0 - 1.0) * zoom_y - ref_off_im;
 
-                let (norm_sq, iterations) =
-                    iterate_perturbation(orbit, dc_re, dc_im, max_iterations, bailout);
+                let (norm_sq, iterations) = iterate_perturbation(orbit, dc_re, dc_im, max_iterations, bailout);
 
                 if iterations < max_iterations {
                     let norm_sq_f32 = norm_sq as f32;
@@ -643,6 +650,17 @@ impl Mandelbrot {
                     pixel.copy_from_slice(&[0, 0, 0, 0xFF]);
                 }
             });
+    }
+}
+
+impl Mandelbrot {
+    /// Load state from a debug dump JSON, re-initializing non-serialized fields.
+    pub fn load_state(json: &str) -> Result<Self, serde_json::Error> {
+        let mut m: Self = serde_json::from_str(json)?;
+        let defaults = Self::default();
+        m.palettes = defaults.palettes;
+        m.sa_order = defaults.sa_order;
+        Ok(m)
     }
 }
 
@@ -687,7 +705,7 @@ impl Default for Mandelbrot {
             reference_offset: (0.0, 0.0),
             reference_point: None,
             perturbation_dirty: true,
-            sa_order: 6,
+            sa_order: 16,
         }
     }
 }

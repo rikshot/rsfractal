@@ -1,11 +1,11 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable, Serialize)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable, Serialize, Deserialize)]
 #[repr(C)]
 pub struct Range {
     min: f32,
     max: f32,
-    #[serde(skip)]
+    #[serde(skip, default)]
     _padding: [f32; 2],
 }
 

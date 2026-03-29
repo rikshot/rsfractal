@@ -1,5 +1,5 @@
 use dashu::float::FBig;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug)]
 pub struct HighPrecisionComplex {
@@ -14,6 +14,20 @@ impl Serialize for HighPrecisionComplex {
         s.serialize_field("re", &self.re.to_string())?;
         s.serialize_field("im", &self.im.to_string())?;
         s.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for HighPrecisionComplex {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Raw {
+            re: String,
+            im: String,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        let re: FBig = raw.re.parse().map_err(serde::de::Error::custom)?;
+        let im: FBig = raw.im.parse().map_err(serde::de::Error::custom)?;
+        Ok(Self { re, im })
     }
 }
 
@@ -50,6 +64,31 @@ impl Serialize for HighPrecisionPosition {
     }
 }
 
+impl<'de> Deserialize<'de> for HighPrecisionPosition {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Raw {
+            x: String,
+            y: String,
+            precision_bits: usize,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        let x: FBig = raw
+            .x
+            .parse::<FBig>()
+            .map_err(serde::de::Error::custom)?
+            .with_precision(raw.precision_bits)
+            .value();
+        let y: FBig = raw
+            .y
+            .parse::<FBig>()
+            .map_err(serde::de::Error::custom)?
+            .with_precision(raw.precision_bits)
+            .value();
+        Ok(Self { x, y })
+    }
+}
+
 impl HighPrecisionPosition {
     pub fn from_f32(x: f32, y: f32, precision: usize) -> Self {
         Self {
@@ -63,7 +102,7 @@ impl HighPrecisionPosition {
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ReferenceOrbit {
     /// Orbit values stored in f64 to avoid fixed-point traps.
     /// Near periodic attractors, consecutive Z values can differ by less than
@@ -77,7 +116,7 @@ pub struct ReferenceOrbit {
     pub sa_coefficients: Option<SACoefficients>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SACoefficients {
     /// Pre-scaled coefficients in f64. N terms where coefficients[k] = C_k * scale^(k+1).
     /// CPU evaluates in f64 directly. GPU casts to f32 at upload time.
@@ -86,6 +125,27 @@ pub struct SACoefficients {
     /// can be below f32 min subnormal (~1.4e-45) and would underflow to 0.
     pub scale: f64,
     pub skip_iterations: usize,
+}
+
+/// HP orbit test — returns the iteration at which escape occurs (or max_iterations if none).
+/// Slower than f64 but works at any zoom depth.
+pub fn test_orbit_hp(c: &HighPrecisionComplex, max_iterations: usize, bailout: f32) -> usize {
+    let precision = c.re.precision();
+    let bailout_big: FBig = FBig::try_from(bailout as f64)
+        .unwrap()
+        .with_precision(precision)
+        .value();
+    let mut z = HighPrecisionComplex::new(
+        FBig::ZERO.with_precision(precision).value(),
+        FBig::ZERO.with_precision(precision).value(),
+    );
+    for i in 0..max_iterations {
+        z = z.square_add(c);
+        if z.norm_sqr() > bailout_big {
+            return i + 1;
+        }
+    }
+    max_iterations
 }
 
 /// Quick f64 orbit test — returns the iteration at which escape occurs (or max_iterations if none).
@@ -280,9 +340,12 @@ pub fn recompute_sa(orbit: &ReferenceOrbit, max_delta: f64, sa_order: usize) -> 
 /// Used by both the rebasing and orbit-escape fallback paths in iterate_perturbation.
 #[inline]
 fn direct_iterate_f64(
-    mut z_re: f64, mut z_im: f64,
-    c_re: f64, c_im: f64,
-    start: usize, end: usize,
+    mut z_re: f64,
+    mut z_im: f64,
+    c_re: f64,
+    c_im: f64,
+    start: usize,
+    end: usize,
     bailout: f64,
 ) -> (f64, usize) {
     let mut old_re = 0.0_f64;
@@ -342,14 +405,12 @@ pub fn iterate_perturbation(
     let c_re = orbit.center[0] + dc_re;
     let c_im = orbit.center[1] + dc_im;
 
-    // Brent's cycle detection state
     let mut old_re = 0.0_f64;
     let mut old_im = 0.0_f64;
     let mut brent_power = 1_usize;
     let mut brent_lambda = 1_usize;
 
     for n in start_n..limit {
-        // Use f64 orbit values directly
         let z_re = orbit.values[n][0];
         let z_im = orbit.values[n][1];
 
@@ -462,7 +523,13 @@ mod tests {
         make_orbit_with_precision(center_re, center_im, max_iterations, max_delta, 128)
     }
 
-    fn make_orbit_with_precision(center_re: f64, center_im: f64, max_iterations: usize, max_delta: f64, precision: usize) -> ReferenceOrbit {
+    fn make_orbit_with_precision(
+        center_re: f64,
+        center_im: f64,
+        max_iterations: usize,
+        max_delta: f64,
+        precision: usize,
+    ) -> ReferenceOrbit {
         let center = HighPrecisionComplex::new(
             FBig::try_from(center_re).unwrap().with_precision(precision).value(),
             FBig::try_from(center_im).unwrap().with_precision(precision).value(),
@@ -494,7 +561,10 @@ mod tests {
         assert_eq!(orbit.escape_iteration, 100, "Reference should not escape");
 
         let (norm_sq, iterations) = iterate_perturbation(&orbit, 0.0, 0.0, 100, 4.0);
-        assert_eq!(iterations, 100, "dc=0 with non-escaping reference should give max_iterations");
+        assert_eq!(
+            iterations, 100,
+            "dc=0 with non-escaping reference should give max_iterations"
+        );
         assert_eq!(norm_sq, 0.0, "dc=0 should have zero norm_sq");
     }
 
@@ -505,7 +575,10 @@ mod tests {
         assert!(ref_escape < 100, "Reference should escape, got {ref_escape}");
 
         let (_, direct_iter) = direct_iterate(0.3, 0.0, 100, 4.0);
-        assert_eq!(ref_escape, direct_iter, "Reference orbit escape should match direct iteration");
+        assert_eq!(
+            ref_escape, direct_iter,
+            "Reference orbit escape should match direct iteration"
+        );
 
         let (_, pert_iter) = iterate_perturbation(&orbit, 0.0, 0.0, 100, 4.0);
         assert_eq!(
@@ -519,12 +592,7 @@ mod tests {
         let orbit = make_orbit(-0.5, 0.0, 200, 0.01);
         assert_eq!(orbit.escape_iteration, 200, "Reference should not escape");
 
-        let test_cases: &[(f64, f64)] = &[
-            (0.001, 0.001),
-            (-0.005, 0.003),
-            (0.0, 0.008),
-            (0.009, 0.0),
-        ];
+        let test_cases: &[(f64, f64)] = &[(0.001, 0.001), (-0.005, 0.003), (0.0, 0.008), (0.009, 0.0)];
 
         for &(dc_re, dc_im) in test_cases {
             let (pert_norm, pert_iter) = iterate_perturbation(&orbit, dc_re, dc_im, 200, 4.0);
@@ -638,10 +706,7 @@ mod tests {
                 }
             }
         }
-        assert!(
-            mismatches == 0,
-            "Mismatches: {mismatches}/{total}"
-        );
+        assert!(mismatches == 0, "Mismatches: {mismatches}/{total}");
     }
 
     #[test]
@@ -726,10 +791,19 @@ mod tests {
 
     #[test]
     fn needs_perturbation_threshold() {
-        assert!(!needs_perturbation(1.0, 1920), "Default zoom should not need perturbation");
-        assert!(!needs_perturbation(0.01, 1920), "Moderate zoom should not need perturbation");
+        assert!(
+            !needs_perturbation(1.0, 1920),
+            "Default zoom should not need perturbation"
+        );
+        assert!(
+            !needs_perturbation(0.01, 1920),
+            "Moderate zoom should not need perturbation"
+        );
         assert!(needs_perturbation(1e-7, 1920), "Deep zoom should need perturbation");
-        assert!(needs_perturbation(1e-10, 1920), "Very deep zoom should need perturbation");
+        assert!(
+            needs_perturbation(1e-10, 1920),
+            "Very deep zoom should need perturbation"
+        );
     }
 
     #[test]
@@ -900,10 +974,7 @@ mod tests {
             }
         }
 
-        assert!(
-            mismatches == 0,
-            "Large dc (d >> Z): {mismatches}/{total} mismatches"
-        );
+        assert!(mismatches == 0, "Large dc (d >> Z): {mismatches}/{total} mismatches");
     }
 
     #[test]

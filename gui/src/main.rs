@@ -37,16 +37,23 @@ impl App<'_> {
             .unwrap()
             .as_secs();
         let dir = format!("debug_dump_{timestamp}");
-        std::fs::create_dir_all(&dir).unwrap();
+        self.debug_dump_to(&dir);
+    }
+
+    fn debug_dump_to(&mut self, dir: &str) {
+        std::fs::create_dir_all(dir).unwrap();
 
         let json = serde_json::to_string_pretty(&self.mandelbrot).unwrap();
         std::fs::write(format!("{dir}/state.json"), &json).unwrap();
 
         // Use window size for both renders so they're directly comparable
-        let (width, height) = self.window.as_ref().map_or(
-            (self.mandelbrot.width as u32, self.mandelbrot.height as u32),
-            |w| { let s = w.inner_size(); (s.width, s.height) },
-        );
+        let (width, height) =
+            self.window
+                .as_ref()
+                .map_or((self.mandelbrot.width as u32, self.mandelbrot.height as u32), |w| {
+                    let s = w.inner_size();
+                    (s.width, s.height)
+                });
 
         // CPU render
         let saved_size = (self.mandelbrot.width, self.mandelbrot.height);
@@ -263,12 +270,16 @@ impl ApplicationHandler for App<'_> {
             WindowEvent::MouseWheel { delta, .. } => {
                 let zoom_factor = match delta {
                     MouseScrollDelta::PixelDelta(pos) => {
-                        if pos.y == 0.0 { return; }
+                        if pos.y == 0.0 {
+                            return;
+                        }
                         // Trackpad: proportional to gesture magnitude
                         f64::powf(0.997, pos.y)
                     }
                     MouseScrollDelta::LineDelta(_, y) => {
-                        if y == 0.0 { return; }
+                        if y == 0.0 {
+                            return;
+                        }
                         // Mouse wheel: fixed step per click
                         if y > 0.0 { 0.9 } else { 1.1 }
                     }
@@ -278,11 +289,8 @@ impl ApplicationHandler for App<'_> {
                     let (cx, cy) = self.cursor_position;
 
                     // Update HP position before modifying zoom
-                    self.mandelbrot.zoom_hp(
-                        cx / size.width as f64,
-                        cy / size.height as f64,
-                        zoom_factor as f64,
-                    );
+                    self.mandelbrot
+                        .zoom_hp(cx / size.width as f64, cy / size.height as f64, zoom_factor as f64);
 
                     // Compute zoom-toward-cursor in f64 to avoid f32 cancellation at deep zoom.
                     // In f32, position ± zoom collapses to position once zoom < ULP(position),
@@ -295,7 +303,6 @@ impl ApplicationHandler for App<'_> {
                     let zoom_im = self.mandelbrot.zoom.y;
                     let zf = zoom_factor as f64;
 
-                    // Complex coordinate under cursor
                     let target_re = pos_re + (2.0 * cursor_frac_x - 1.0) * zoom_re;
                     let target_im = pos_im + (2.0 * cursor_frac_y - 1.0) * zoom_im;
 
@@ -331,7 +338,6 @@ impl ApplicationHandler for App<'_> {
                 }
                 self.last_frame = Some(now);
 
-                // Update perturbation state before rendering
                 {
                     let was_dirty = self.mandelbrot.perturbation_dirty;
                     let was_active = self.mandelbrot.perturbation_active;
@@ -339,9 +345,7 @@ impl ApplicationHandler for App<'_> {
                     // Only re-upload the orbit buffer when something actually changed
                     if self.mandelbrot.perturbation_active && (!was_active || was_dirty) {
                         if let Some(orbit) = self.mandelbrot.reference_orbit.clone() {
-                            if let (Some(pixels), Some(renderer)) =
-                                (&self.pixels, &mut self.renderer)
-                            {
+                            if let (Some(pixels), Some(renderer)) = (&self.pixels, &mut self.renderer) {
                                 renderer.update_perturbation(pixels.device(), &orbit);
                             }
                         }
@@ -352,43 +356,26 @@ impl ApplicationHandler for App<'_> {
 
                 if let Some(pixels) = &mut self.pixels {
                     if self.gpu_rendering {
-                        if let (Some(renderer), Some(window)) = (&self.renderer, &self.window) {
-                            let size = window.inner_size();
-                            if use_perturbation {
-                                pixels
-                                    .render_with(|encoder, render_target, context| {
-                                        renderer.set_perturbation_params(
-                                            &context.queue,
-                                            &self.mandelbrot,
-                                            size.width as f32,
-                                            size.height as f32,
-                                        );
-                                        renderer.render_perturbation(
-                                            encoder,
-                                            render_target,
-                                            (0, 0, size.width, size.height),
-                                        );
-                                        Ok(())
-                                    })
-                                    .unwrap();
-                            } else {
-                                pixels
-                                    .render_with(|encoder, render_target, context| {
-                                        renderer.set_params(
-                                            &context.queue,
-                                            &self.mandelbrot,
-                                            size.width as f32,
-                                            size.height as f32,
-                                        );
-                                        renderer.render(
-                                            encoder,
-                                            render_target,
-                                            (0, 0, size.width, size.height),
-                                        );
-                                        Ok(())
-                                    })
-                                    .unwrap();
-                            }
+                        if let (Some(renderer), Some(window)) = (&mut self.renderer, &self.window) {
+                            let physical = window.inner_size();
+                            let scale = window.scale_factor();
+                            let logical_w = (physical.width as f64 / scale) as u32;
+                            let logical_h = (physical.height as f64 / scale) as u32;
+                            pixels
+                                .render_with(|encoder, render_target, context| {
+                                    renderer.render_scaled(
+                                        &context.device,
+                                        &context.queue,
+                                        encoder,
+                                        render_target,
+                                        &self.mandelbrot,
+                                        logical_w,
+                                        logical_h,
+                                        use_perturbation,
+                                    );
+                                    Ok(())
+                                })
+                                .unwrap();
                         }
                     } else {
                         self.mandelbrot.render(pixels.frame_mut());
@@ -408,6 +395,106 @@ fn main() -> Result<()> {
         gpu_rendering: true,
         ..Default::default()
     };
+
+    // Headless re-render mode: load state, render both CPU+GPU, overwrite images, exit
+    if let Some(arg) = std::env::args().nth(1) {
+        return rerender_dump(&arg);
+    }
+
     event_loop.run_app(&mut app)?;
+    Ok(())
+}
+
+fn wgpu_block_on<F: std::future::Future>(f: F) -> F::Output {
+    let mut f = std::pin::pin!(f);
+    let waker = std::task::Waker::noop();
+    let mut cx = std::task::Context::from_waker(&waker);
+    loop {
+        if let std::task::Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+            return v;
+        }
+    }
+}
+
+fn rerender_dump(arg: &str) -> Result<()> {
+    let (dir, state_path) = if arg.ends_with(".json") {
+        (
+            std::path::Path::new(arg)
+                .parent()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string(),
+            arg.to_string(),
+        )
+    } else {
+        (arg.to_string(), format!("{arg}/state.json"))
+    };
+    let json = std::fs::read_to_string(&state_path).unwrap_or_else(|e| panic!("Failed to read {state_path}: {e}"));
+    let mut mandelbrot = Mandelbrot::load_state(&json).unwrap_or_else(|e| panic!("Failed to parse {state_path}: {e}"));
+
+    let width = mandelbrot.width as u32;
+    let height = mandelbrot.height as u32;
+    eprintln!(
+        "Re-rendering {dir}/ at {width}x{height}, max_iter={}",
+        mandelbrot.max_iterations
+    );
+
+    // CPU render
+    let t = std::time::Instant::now();
+    // Force reference search with current sa_order (keep orbit for perturbation search)
+    mandelbrot.reference_point = None;
+    mandelbrot.perturbation_dirty = true;
+    mandelbrot.update_perturbation_state();
+    let mut cpu_buf = vec![0u8; (width * height * 4) as usize];
+    mandelbrot.render(&mut cpu_buf);
+    eprintln!("  CPU: {:.1}ms", t.elapsed().as_secs_f64() * 1000.0);
+    image::RgbaImage::from_raw(width, height, cpu_buf)
+        .unwrap()
+        .save(format!("{dir}/cpu_render.png"))
+        .unwrap();
+
+    // GPU render — headless device
+    let instance = pixels::wgpu::Instance::new(Default::default());
+    let adapter = wgpu_block_on(instance.request_adapter(&pixels::wgpu::RequestAdapterOptions {
+        power_preference: pixels::wgpu::PowerPreference::HighPerformance,
+        ..Default::default()
+    }))
+    .expect("No GPU adapter");
+    let (device, queue) =
+        wgpu_block_on(adapter.request_device(&Default::default(), None)).expect("Failed to create device");
+
+    let texture_format = pixels::wgpu::TextureFormat::Bgra8UnormSrgb;
+    let mut renderer = MandelbrotRenderer::new_headless(&device, &queue, &mandelbrot);
+
+    if mandelbrot.perturbation_active {
+        if let Some(orbit) = &mandelbrot.reference_orbit {
+            renderer.update_perturbation(&device, orbit);
+        }
+    }
+
+    let t = std::time::Instant::now();
+    let gpu_buf = renderer.render_to_image(
+        &device,
+        &queue,
+        &mandelbrot,
+        width,
+        height,
+        mandelbrot.perturbation_active,
+        texture_format,
+    );
+    device.poll(pixels::wgpu::Maintain::Wait);
+    eprintln!(
+        "  GPU: {:.1}ms (perturbation={})",
+        t.elapsed().as_secs_f64() * 1000.0,
+        mandelbrot.perturbation_active
+    );
+
+    image::RgbaImage::from_raw(width, height, gpu_buf)
+        .unwrap()
+        .save(format!("{dir}/gpu_render.png"))
+        .unwrap();
+
+    eprintln!("Done. Images written to {dir}/");
     Ok(())
 }

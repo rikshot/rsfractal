@@ -106,48 +106,54 @@ fn fs_main(@builtin(position) input: vec4f) -> @location(0) vec4f {
     var brent_power = 1u;
     var brent_lambda = 1u;
 
-    // Perturbation iteration with escape check at the START of each iteration.
-    // This avoids a second buffer read for reference_orbit[n+1] — we only read Z[n]
-    // and use it for both the escape check (full_z = Z[n] + d[n]) and the
-    // perturbation step (d_{n+1} = 2*Z[n]*d[n] + d[n]^2 + dc).
+    // Perturbation iteration: d_{n+1} = 2*Z_n*d_n + d_n^2 + dc
     for (var n: u32 = start_n; n < limit; n++) {
         let z = reference_orbit[n];
 
-        // Escape + cycle check using full z_n = Z[n] + d[n]
-        let full_re = z.x + d_re;
-        let full_im = z.y + d_im;
-        let norm_sq = full_re * full_re + full_im * full_im;
-        if norm_sq > params.bailout {
-            return color_pixel(norm_sq, n);
-        }
-
-        // Brent's cycle detection (epsilon-based for perturbation path)
-        let diff_re = full_re - old_re;
-        let diff_im = full_im - old_im;
-        let diff_sq = diff_re * diff_re + diff_im * diff_im;
-        if diff_sq < 1e-6 * norm_sq {
-            return vec4f(0.0, 0.0, 0.0, 1.0);
-        }
-        brent_lambda -= 1u;
-        if brent_lambda == 0u {
-            old_re = full_re;
-            old_im = full_im;
-            brent_power *= 2u;
-            brent_lambda = brent_power;
-        }
-
-        // d_{n+1} = 2*Z[n]*d[n] + d[n]^2 + dc
+        // 2*Z*d (complex multiply, Z is reference orbit value)
         let t1_re = 2.0 * (z.x * d_re - z.y * d_im);
         let t1_im = 2.0 * (z.x * d_im + z.y * d_re);
+
+        // d*d
         let t2_re = d_re * d_re - d_im * d_im;
         let t2_im = 2.0 * d_re * d_im;
+
+        // d_new = 2*Z*d + d*d + dc
         d_re = t1_re + t2_re + dc_re;
         d_im = t1_im + t2_im + dc_im;
+
+        // Escape check using full z_{n+1} = Z_{n+1} + d_{n+1}
+        if n + 1u < buffer_len {
+            let full_re = reference_orbit[n + 1u].x + d_re;
+            let full_im = reference_orbit[n + 1u].y + d_im;
+            let norm_sq = full_re * full_re + full_im * full_im;
+            if norm_sq > params.bailout {
+                return color_pixel(norm_sq, n + 1u);
+            }
+
+            // Brent's cycle detection (epsilon-based for perturbation path)
+            let diff_re = full_re - old_re;
+            let diff_im = full_im - old_im;
+            let diff_sq = diff_re * diff_re + diff_im * diff_im;
+            if diff_sq < 1e-6 * norm_sq {
+                return vec4f(0.0, 0.0, 0.0, 1.0);
+            }
+            brent_lambda -= 1u;
+            if brent_lambda == 0u {
+                old_re = full_re;
+                old_im = full_im;
+                brent_power *= 2u;
+                brent_lambda = brent_power;
+            }
+        }
 
         iterations = n + 1u;
     }
 
-    // Fallback: reference orbit escaped before max_iterations — direct f32 iteration
+    // Fallback: reference orbit escaped before max_iterations — direct f32 iteration.
+    // Only useful when f32 can distinguish per-pixel c values (zoom > ~1e-7).
+    // At deep zoom, center + dc rounds to center in f32, making all pixels
+    // compute the same orbit — producing wavy band artifacts.
     if iterations < params.max_iterations {
         var z_re: f32;
         var z_im: f32;
@@ -163,8 +169,6 @@ fn fs_main(@builtin(position) input: vec4f) -> @location(0) vec4f {
         let c_re = params.center.x + dc_re;
         let c_im = params.center.y + dc_im;
 
-        // Reset Brent's for direct iteration (exact equality works here —
-        // no Z+d decomposition, so identical orbits produce identical f32 bits)
         var fb_old_re = 0.0;
         var fb_old_im = 0.0;
         var fb_power = 1u;
@@ -181,7 +185,6 @@ fn fs_main(@builtin(position) input: vec4f) -> @location(0) vec4f {
             z_im = 2.0 * z_re * z_im + c_im;
             z_re = new_re;
 
-            // Brent's cycle detection (exact equality for direct f32 iteration)
             if z_re == fb_old_re && z_im == fb_old_im {
                 return vec4f(0.0, 0.0, 0.0, 1.0);
             }

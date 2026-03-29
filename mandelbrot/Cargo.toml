@@ -20,6 +20,7 @@ image = { version = "*", default-features = false, features = [
 ], optional = true }
 strum = { version = "*", features = ["derive"] }
 dashu = "*"
+serde_json = "*"
 
 [dev-dependencies]
 divan = "*"
