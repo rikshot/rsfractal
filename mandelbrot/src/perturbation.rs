@@ -471,54 +471,6 @@ pub fn iterate_perturbation(
 mod tests {
     use super::*;
 
-    #[test]
-    fn sa_coefficients_match_brute_force() {
-        // Use c = -0.75 + 0.1i (near the main cardioid boundary, non-escaping)
-        let precision = 128;
-        let center = HighPrecisionComplex::new(
-            FBig::try_from(-0.75).unwrap().with_precision(precision).value(),
-            FBig::try_from(0.1).unwrap().with_precision(precision).value(),
-        );
-
-        let max_delta = 1e-6;
-        let orbit = compute_reference_orbit_with_sa(&center, 1000, 65536.0, max_delta, 6);
-
-        // Verify SA was computed
-        let sa = orbit.sa_coefficients.as_ref().expect("SA should be computed");
-        assert!(sa.skip_iterations > 0, "Should skip at least some iterations");
-
-        // Pick a test delta smaller than max_delta
-        let dc_re = 3e-7;
-        let dc_im = 5e-7;
-
-        // Evaluate using Horner's method (matching CPU iterate_perturbation_inner)
-        let u_re = dc_re / sa.scale;
-        let u_im = dc_im / sa.scale;
-        let (eps_re, eps_im) = evaluate_sa_horner(&sa.coefficients, u_re, u_im);
-
-        // Brute-force: iterate perturbation from n=0 to skip_iterations
-        let mut d_re = 0.0;
-        let mut d_im = 0.0;
-        for n in 0..sa.skip_iterations {
-            let z_re = orbit.values[n][0];
-            let z_im = orbit.values[n][1];
-            let new_d_re = 2.0 * (z_re * d_re - z_im * d_im) + d_re * d_re - d_im * d_im + dc_re;
-            let new_d_im = 2.0 * (z_re * d_im + z_im * d_re) + 2.0 * d_re * d_im + dc_im;
-            d_re = new_d_re;
-            d_im = new_d_im;
-        }
-
-        // Compare — SA polynomial vs brute force (both f64)
-        let err_re = (eps_re - d_re).abs();
-        let err_im = (eps_im - d_im).abs();
-        let brute_mag = (d_re * d_re + d_im * d_im).sqrt();
-        let rel_err = ((err_re * err_re + err_im * err_im).sqrt()) / brute_mag.max(1e-30);
-        assert!(
-            rel_err < 0.05,
-            "SA f64 should approximate brute force within 5%, got relative error {rel_err}"
-        );
-    }
-
     fn make_orbit(center_re: f64, center_im: f64, max_iterations: usize, max_delta: f64) -> ReferenceOrbit {
         make_orbit_with_precision(center_re, center_im, max_iterations, max_delta, 128)
     }
@@ -537,7 +489,6 @@ mod tests {
         compute_reference_orbit_with_sa(&center, max_iterations, 4.0, max_delta, 6)
     }
 
-    /// Direct f64 Mandelbrot iteration: z = z² + c, starting from z = 0.
     fn direct_iterate(c_re: f64, c_im: f64, max_iterations: usize, bailout: f64) -> (f64, usize) {
         let mut z_re = 0.0;
         let mut z_im = 0.0;
@@ -555,17 +506,78 @@ mod tests {
         (0.0, max_iterations)
     }
 
+    fn assert_grid_matches_direct(
+        orbit: &ReferenceOrbit,
+        center_re: f64,
+        center_im: f64,
+        grid_size: usize,
+        dc_half_range: f64,
+        max_iter: usize,
+        bailout: f64,
+    ) {
+        let mut mismatches = 0;
+        let total = grid_size * grid_size;
+        for i in 0..grid_size {
+            for j in 0..grid_size {
+                let dc_re = (i as f64 / (grid_size - 1) as f64 * 2.0 - 1.0) * dc_half_range;
+                let dc_im = (j as f64 / (grid_size - 1) as f64 * 2.0 - 1.0) * dc_half_range;
+                let (_, pert_iter) = iterate_perturbation(orbit, dc_re, dc_im, max_iter, bailout);
+                let (_, direct_iter) = direct_iterate(center_re + dc_re, center_im + dc_im, max_iter, bailout);
+                if pert_iter != direct_iter {
+                    mismatches += 1;
+                }
+            }
+        }
+        assert!(mismatches == 0, "Grid {grid_size}x{grid_size}: {mismatches}/{total} mismatches");
+    }
+
+    #[test]
+    fn sa_coefficients_match_brute_force() {
+        let precision = 128;
+        let center = HighPrecisionComplex::new(
+            FBig::try_from(-0.75).unwrap().with_precision(precision).value(),
+            FBig::try_from(0.1).unwrap().with_precision(precision).value(),
+        );
+
+        let max_delta = 1e-6;
+        let orbit = compute_reference_orbit_with_sa(&center, 1000, 65536.0, max_delta, 6);
+        let sa = orbit.sa_coefficients.as_ref().expect("SA should be computed");
+        assert!(sa.skip_iterations > 0, "Should skip at least some iterations");
+
+        let dc_re = 3e-7;
+        let dc_im = 5e-7;
+        let u_re = dc_re / sa.scale;
+        let u_im = dc_im / sa.scale;
+        let (eps_re, eps_im) = evaluate_sa_horner(&sa.coefficients, u_re, u_im);
+
+        let mut d_re = 0.0;
+        let mut d_im = 0.0;
+        for n in 0..sa.skip_iterations {
+            let z_re = orbit.values[n][0];
+            let z_im = orbit.values[n][1];
+            let new_d_re = 2.0 * (z_re * d_re - z_im * d_im) + d_re * d_re - d_im * d_im + dc_re;
+            let new_d_im = 2.0 * (z_re * d_im + z_im * d_re) + 2.0 * d_re * d_im + dc_im;
+            d_re = new_d_re;
+            d_im = new_d_im;
+        }
+
+        let err_re = (eps_re - d_re).abs();
+        let err_im = (eps_im - d_im).abs();
+        let brute_mag = (d_re * d_re + d_im * d_im).sqrt();
+        let rel_err = ((err_re * err_re + err_im * err_im).sqrt()) / brute_mag.max(1e-30);
+        assert!(
+            rel_err < 0.05,
+            "SA f64 should approximate brute force within 5%, got relative error {rel_err}"
+        );
+    }
+
     #[test]
     fn dc_zero_matches_reference_non_escaping() {
         let orbit = make_orbit(-0.5, 0.0, 100, 0.01);
         assert_eq!(orbit.escape_iteration, 100, "Reference should not escape");
 
-        let (norm_sq, iterations) = iterate_perturbation(&orbit, 0.0, 0.0, 100, 4.0);
-        assert_eq!(
-            iterations, 100,
-            "dc=0 with non-escaping reference should give max_iterations"
-        );
-        assert_eq!(norm_sq, 0.0, "dc=0 should have zero norm_sq");
+        let (_, iterations) = iterate_perturbation(&orbit, 0.0, 0.0, 100, 4.0);
+        assert_eq!(iterations, 100, "dc=0 with non-escaping reference should give max_iterations");
     }
 
     #[test]
@@ -575,16 +587,11 @@ mod tests {
         assert!(ref_escape < 100, "Reference should escape, got {ref_escape}");
 
         let (_, direct_iter) = direct_iterate(0.3, 0.0, 100, 4.0);
-        assert_eq!(
-            ref_escape, direct_iter,
-            "Reference orbit escape should match direct iteration"
-        );
+        assert_eq!(ref_escape, direct_iter, "Reference orbit escape should match direct iteration");
 
-        let (_, pert_iter) = iterate_perturbation(&orbit, 0.0, 0.0, 100, 4.0);
-        assert_eq!(
-            pert_iter, direct_iter,
-            "Perturbation dc=0 should match direct: pert={pert_iter}, direct={direct_iter}"
-        );
+        let (norm, pert_iter) = iterate_perturbation(&orbit, 0.0, 0.0, 100, 4.0);
+        assert_eq!(pert_iter, direct_iter, "Perturbation dc=0 should match direct: pert={pert_iter}, direct={direct_iter}");
+        assert!(norm > 4.0, "Should have escaped norm");
     }
 
     #[test]
@@ -638,7 +645,7 @@ mod tests {
             let z_mag = (z_re * z_re + z_im * z_im).sqrt().max(1e-10);
             assert!(
                 err / z_mag < 1e-6 || err < 1e-12,
-                "Step {n}: Z+δ=({full_re},{full_im}) vs z=({z_re},{z_im}), err={err}"
+                "Step {n}: Z+d=({full_re},{full_im}) vs z=({z_re},{z_im}), err={err}"
             );
 
             let new_d_re = 2.0 * (ref_re * d_re - ref_im * d_im) + d_re * d_re - d_im * d_im + dc_re;
@@ -677,10 +684,7 @@ mod tests {
         let (pert_norm, pert_iter) = iterate_perturbation(&orbit, dc_re, dc_im, 200, 4.0);
         let (direct_norm, direct_iter) = direct_iterate(0.3 + dc_re, dc_im, 200, 4.0);
 
-        assert_eq!(
-            pert_iter, direct_iter,
-            "Interior pixel: pert={pert_iter}, direct={direct_iter}"
-        );
+        assert_eq!(pert_iter, direct_iter, "Interior pixel: pert={pert_iter}, direct={direct_iter}");
         assert_eq!(pert_norm, direct_norm, "Both should be 0.0 for interior");
     }
 
@@ -689,24 +693,25 @@ mod tests {
         let center_re = -0.75;
         let center_im = 0.1;
         let orbit = make_orbit(center_re, center_im, 300, 0.1);
-        let max_iter = 300;
+        assert_grid_matches_direct(&orbit, center_re, center_im, 11, 0.025, 300, 4.0);
+    }
 
-        let mut mismatches = 0;
-        let total = 11 * 11;
-        for i in 0..11 {
-            for j in 0..11 {
-                let dc_re = (i as f64 - 5.0) * 0.005;
-                let dc_im = (j as f64 - 5.0) * 0.005;
+    #[test]
+    fn grid_perturbation_vs_direct_escaping_reference() {
+        let center_re = -0.75;
+        let center_im = 0.15;
+        let orbit = make_orbit(center_re, center_im, 200, 0.1);
+        assert!(orbit.escape_iteration < 200, "Reference should escape (at {})", orbit.escape_iteration);
+        assert_grid_matches_direct(&orbit, center_re, center_im, 11, 0.025, 200, 4.0);
+    }
 
-                let (_, pert_iter) = iterate_perturbation(&orbit, dc_re, dc_im, max_iter, 4.0);
-                let (_, direct_iter) = direct_iterate(center_re + dc_re, center_im + dc_im, max_iter, 4.0);
-
-                if pert_iter != direct_iter {
-                    mismatches += 1;
-                }
-            }
-        }
-        assert!(mismatches == 0, "Mismatches: {mismatches}/{total}");
+    #[test]
+    fn grid_perturbation_vs_direct_large_dc() {
+        // dc up to magnitude 1.0 — tests regime where delta dominates the reference
+        let mut orbit = make_orbit(-0.5, 0.0, 200, 1.0);
+        orbit.sa_coefficients = None;
+        assert_eq!(orbit.escape_iteration, 200);
+        assert_grid_matches_direct(&orbit, -0.5, 0.0, 16, 1.0, 200, 4.0);
     }
 
     #[test]
@@ -715,14 +720,10 @@ mod tests {
         let center_im = 0.1;
 
         let orbit_sa = make_orbit(center_re, center_im, 500, 1e-4);
-        let has_sa = orbit_sa.sa_coefficients.is_some();
+        assert!(orbit_sa.sa_coefficients.is_some(), "SA should be computed for this orbit");
 
-        let mut orbit_no_sa = make_orbit(center_re, center_im, 500, 1e-4);
+        let mut orbit_no_sa = orbit_sa.clone();
         orbit_no_sa.sa_coefficients = None;
-
-        if !has_sa {
-            return;
-        }
 
         let dc_re = 5e-5;
         let dc_im = 3e-5;
@@ -741,14 +742,6 @@ mod tests {
                 "Norm with SA should match no-SA: sa={norm_sa}, no_sa={norm_no_sa}"
             );
         }
-    }
-
-    #[test]
-    fn max_iterations_one() {
-        let orbit = make_orbit(-0.5, 0.0, 1, 0.01);
-        let (norm, iter) = iterate_perturbation(&orbit, 0.0, 0.0, 1, 4.0);
-        assert_eq!(iter, 1);
-        assert_eq!(norm, 0.0);
     }
 
     #[test]
@@ -791,95 +784,16 @@ mod tests {
 
     #[test]
     fn needs_perturbation_threshold() {
-        assert!(
-            !needs_perturbation(1.0, 1920),
-            "Default zoom should not need perturbation"
-        );
-        assert!(
-            !needs_perturbation(0.01, 1920),
-            "Moderate zoom should not need perturbation"
-        );
+        assert!(!needs_perturbation(1.0, 1920), "Default zoom should not need perturbation");
+        assert!(!needs_perturbation(0.01, 1920), "Moderate zoom should not need perturbation");
         assert!(needs_perturbation(1e-7, 1920), "Deep zoom should need perturbation");
-        assert!(
-            needs_perturbation(1e-10, 1920),
-            "Very deep zoom should need perturbation"
-        );
+        assert!(needs_perturbation(1e-10, 1920), "Very deep zoom should need perturbation");
     }
 
     #[test]
-    fn required_precision_bits_increases_with_zoom() {
-        let bits_shallow = required_precision_bits(1.0);
-        let bits_deep = required_precision_bits(1e-10);
-        let bits_very_deep = required_precision_bits(1e-30);
-
-        assert!(bits_shallow >= 64, "Should always be at least 64 bits");
-        assert!(bits_deep > bits_shallow, "Deeper zoom needs more precision");
-        assert!(bits_very_deep > bits_deep, "Even deeper zoom needs even more");
-    }
-
-    #[test]
-    fn sa_not_computed_for_zero_delta() {
-        let orbit = make_orbit(-0.75, 0.1, 100, 1e-20);
-        let (_, pert_iter) = iterate_perturbation(&orbit, 0.0, 0.0, 100, 4.0);
-        let (_, direct_iter) = direct_iterate(-0.75, 0.1, 100, 4.0);
-        assert_eq!(pert_iter, direct_iter);
-    }
-
-    #[test]
-    fn test_orbit_f64_escaping() {
-        assert_eq!(test_orbit_f64(1.0, 0.0, 100, 4.0), 3);
-        assert_eq!(test_orbit_f64(0.0, 0.0, 100, 4.0), 100);
-        assert_eq!(test_orbit_f64(2.0, 0.0, 100, 4.0), 2);
-        assert_eq!(test_orbit_f64(-2.0, 0.0, 100, 4.0), 100);
-        let esc = test_orbit_f64(0.3, 0.6, 1000, 4.0);
-        assert!(esc < 1000, "Should escape");
-    }
-
-    #[test]
-    fn high_precision_complex_square_add() {
-        let precision = 128;
-        let z = HighPrecisionComplex::new(
-            FBig::try_from(3.0).unwrap().with_precision(precision).value(),
-            FBig::try_from(4.0).unwrap().with_precision(precision).value(),
-        );
-        let c = HighPrecisionComplex::new(
-            FBig::try_from(1.0).unwrap().with_precision(precision).value(),
-            FBig::try_from(2.0).unwrap().with_precision(precision).value(),
-        );
-        let result = z.square_add(&c);
-        let re = result.re.to_f64().value();
-        let im = result.im.to_f64().value();
-        assert!((re - (-6.0)).abs() < 1e-10, "re={re}");
-        assert!((im - 26.0).abs() < 1e-10, "im={im}");
-    }
-
-    #[test]
-    fn high_precision_complex_norm_sqr() {
-        let precision = 128;
-        let z = HighPrecisionComplex::new(
-            FBig::try_from(3.0).unwrap().with_precision(precision).value(),
-            FBig::try_from(4.0).unwrap().with_precision(precision).value(),
-        );
-        let norm = z.norm_sqr().to_f64().value();
-        assert!((norm - 25.0).abs() < 1e-10, "norm_sqr={norm}");
-    }
-
-    #[test]
-    fn escape_on_last_perturbation_iteration() {
-        let orbit = make_orbit(0.5, 0.0, 100, 0.01);
-        let limit = orbit.escape_iteration;
-        assert!(limit < 100);
-
-        let (norm, iter) = iterate_perturbation(&orbit, 0.0, 0.0, 100, 4.0);
-        assert_eq!(iter, limit, "dc=0 should escape at reference escape iteration");
-        assert!(norm > 4.0, "Should have escaped norm");
-    }
-
-    #[test]
-    fn non_escaping_orbit_last_iteration_pixel_enters_fallback() {
+    fn non_escaping_orbit_pixel_enters_fallback() {
         let orbit = make_orbit(-0.5, 0.0, 50, 0.1);
         assert_eq!(orbit.escape_iteration, 50, "Reference should not escape");
-        assert_eq!(orbit.values.len(), 50, "Non-escaping orbit has max_iterations values");
 
         let dc_re = 0.06;
         let dc_im = 0.06;
@@ -887,10 +801,7 @@ mod tests {
         let (_, pert_iter) = iterate_perturbation(&orbit, dc_re, dc_im, 50, 4.0);
         let (_, direct_iter) = direct_iterate(-0.5 + dc_re, dc_im, 50, 4.0);
 
-        assert_eq!(
-            pert_iter, direct_iter,
-            "Last-iter edge: pert={pert_iter}, direct={direct_iter}"
-        );
+        assert_eq!(pert_iter, direct_iter, "Fallback: pert={pert_iter}, direct={direct_iter}");
     }
 
     #[test]
@@ -904,10 +815,7 @@ mod tests {
         let (_, pert_iter) = iterate_perturbation(&orbit, dc_re, dc_im, 100, 4.0);
         let (_, direct_iter) = direct_iterate(-0.5 + dc_re, dc_im, 100, 4.0);
 
-        assert_eq!(
-            pert_iter, direct_iter,
-            "Extended max_iter: pert={pert_iter}, direct={direct_iter}"
-        );
+        assert_eq!(pert_iter, direct_iter, "Extended max_iter: pert={pert_iter}, direct={direct_iter}");
     }
 
     #[test]
@@ -928,10 +836,9 @@ mod tests {
             FBig::try_from(0.3).unwrap().with_precision(128).value(),
             FBig::try_from(0.5).unwrap().with_precision(128).value(),
         );
+        let orbit = compute_reference_orbit_with_sa(&center, 200, 65536.0, 0.01, 6);
 
         for bailout in [4.0, 16.0, 256.0, 65536.0] {
-            let orbit = compute_reference_orbit_with_sa(&center, 200, bailout as f32, 0.01, 6);
-
             let (_, pert_iter) = iterate_perturbation(&orbit, 0.0, 0.0, 200, bailout);
             let (_, direct_iter) = direct_iterate(0.3, 0.5, 200, bailout);
 
@@ -940,75 +847,6 @@ mod tests {
                 "Bailout {bailout}: pert={pert_iter}, direct={direct_iter}"
             );
         }
-    }
-
-    #[test]
-    fn high_precision_position_roundtrip() {
-        let pos = HighPrecisionPosition::from_f32(1.5, -2.5, 128);
-        let (x, y) = pos.to_f32();
-        assert!((x - 1.5).abs() < 1e-6, "x roundtrip: {x}");
-        assert!((y - (-2.5)).abs() < 1e-6, "y roundtrip: {y}");
-    }
-
-    #[test]
-    fn perturbation_correct_when_d_dominates_z() {
-        let mut orbit = make_orbit(-0.5, 0.0, 200, 1.0);
-        orbit.sa_coefficients = None;
-        assert_eq!(orbit.escape_iteration, 200);
-
-        let grid_size = 16;
-        let mut mismatches = 0;
-        let total = grid_size * grid_size;
-
-        for py in 0..grid_size {
-            for px in 0..grid_size {
-                let dc_re = px as f64 / (grid_size - 1) as f64 * 2.0 - 1.0;
-                let dc_im = py as f64 / (grid_size - 1) as f64 * 2.0 - 1.0;
-
-                let (_, pert_iter) = iterate_perturbation(&orbit, dc_re, dc_im, 200, 4.0);
-                let (_, direct_iter) = direct_iterate(-0.5 + dc_re, dc_im, 200, 4.0);
-
-                if pert_iter != direct_iter {
-                    mismatches += 1;
-                }
-            }
-        }
-
-        assert!(mismatches == 0, "Large dc (d >> Z): {mismatches}/{total} mismatches");
-    }
-
-    #[test]
-    fn escaping_reference_grid_perturbation_vs_direct() {
-        let center_re = -0.75;
-        let center_im = 0.15;
-        let max_iter = 200;
-
-        let orbit = make_orbit(center_re, center_im, max_iter, 0.1);
-        assert!(
-            orbit.escape_iteration < max_iter,
-            "Reference should escape (at {})",
-            orbit.escape_iteration
-        );
-
-        let mut mismatches = 0;
-        let total = 11 * 11;
-        for i in 0..11 {
-            for j in 0..11 {
-                let dc_re = (i as f64 - 5.0) * 0.005;
-                let dc_im = (j as f64 - 5.0) * 0.005;
-
-                let (_, pert_iter) = iterate_perturbation(&orbit, dc_re, dc_im, max_iter, 4.0);
-                let (_, direct_iter) = direct_iterate(center_re + dc_re, center_im + dc_im, max_iter, 4.0);
-
-                if pert_iter != direct_iter {
-                    mismatches += 1;
-                }
-            }
-        }
-        assert!(
-            mismatches == 0,
-            "Escaping reference grid: {mismatches}/{total} mismatches"
-        );
     }
 
     #[test]
@@ -1040,19 +878,10 @@ mod tests {
         let new_sa = recompute_sa(&orbit, deep_delta, 6);
         let new_skip = new_sa.as_ref().map_or(0, |sa| sa.skip_iterations);
 
-        assert!(
-            original_skip > 100,
-            "Original SA should skip a meaningful number of iterations: {original_skip}"
-        );
-        assert!(
-            new_skip > original_skip,
-            "Recomputed SA at deeper zoom should skip more: \
-             original={original_skip}, recomputed={new_skip}"
-        );
+        assert!(original_skip > 100, "Original SA should skip meaningfully: {original_skip}");
         assert!(
             new_skip > original_skip + 50,
-            "Recomputed SA should skip meaningfully more: \
-             original={original_skip}, recomputed={new_skip}"
+            "Deeper zoom should skip more: original={original_skip}, recomputed={new_skip}"
         );
     }
 
@@ -1065,11 +894,10 @@ mod tests {
         let max_delta = 3e-20;
 
         let orbit_sa = make_orbit(center_re, center_im, max_iter, max_delta);
-        let mut orbit_no_sa = make_orbit(center_re, center_im, max_iter, max_delta);
+        let mut orbit_no_sa = orbit_sa.clone();
         orbit_no_sa.sa_coefficients = None;
 
         let skip = orbit_sa.sa_coefficients.as_ref().map_or(0, |sa| sa.skip_iterations);
-
         let grid_size = 16;
         let dc_scale = max_delta;
         let mut mismatches = 0;

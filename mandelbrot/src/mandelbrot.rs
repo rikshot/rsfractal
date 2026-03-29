@@ -379,9 +379,11 @@ impl Mandelbrot {
                 palette.at(f32::powf(s, 1.0 / 3.0))
             }
             Coloring::LCH => {
-                let s = f32::powf(s, 1.0 / 3.0);
-                let v = 1.0 - f32::powf(f32::cos(std::f32::consts::PI * s), 2.0);
-                Color::from_lcha(75.0 - (75.0 * v), 28.0 + (75.0 - (75.0 * v)), 360.0 * s % 360.0, 1.0)
+                let t = f32::powf(s, 1.0 / 3.0);
+                let l = 65.0 - 25.0 * t;
+                let c = 55.0;
+                let h = (t * 360.0 * 15.0).to_radians();
+                Color::from_lcha(l, c, h, 1.0)
             }
         }
     }

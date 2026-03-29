@@ -98,34 +98,28 @@ fn fs_main(@builtin(position) input: vec4f) -> @location(0) vec4f {
         start_n = params.skip_iterations;
     }
 
-    var iterations: u32 = start_n;
-
     // Brent's cycle detection state
     var old_re = 0.0;
     var old_im = 0.0;
     var brent_power = 1u;
     var brent_lambda = 1u;
 
-    // Perturbation iteration: d_{n+1} = 2*Z_n*d_n + d_n^2 + dc
+    // Perturbation iteration: d_{n+1} = (2*Z_n + d_n)*d_n + dc
+    var z = reference_orbit[start_n];
     for (var n: u32 = start_n; n < limit; n++) {
-        let z = reference_orbit[n];
-
-        // 2*Z*d (complex multiply, Z is reference orbit value)
-        let t1_re = 2.0 * (z.x * d_re - z.y * d_im);
-        let t1_im = 2.0 * (z.x * d_im + z.y * d_re);
-
-        // d*d
-        let t2_re = d_re * d_re - d_im * d_im;
-        let t2_im = 2.0 * d_re * d_im;
-
-        // d_new = 2*Z*d + d*d + dc
-        d_re = t1_re + t2_re + dc_re;
-        d_im = t1_im + t2_im + dc_im;
+        // d_{n+1} = (2*Z + d)*d + dc (factored from 2*Z*d + d² + dc)
+        let a_re = 2.0 * z.x + d_re;
+        let a_im = 2.0 * z.y + d_im;
+        let new_d_re = a_re * d_re - a_im * d_im + dc_re;
+        let new_d_im = a_re * d_im + a_im * d_re + dc_im;
+        d_re = new_d_re;
+        d_im = new_d_im;
 
         // Escape check using full z_{n+1} = Z_{n+1} + d_{n+1}
         if n + 1u < buffer_len {
-            let full_re = reference_orbit[n + 1u].x + d_re;
-            let full_im = reference_orbit[n + 1u].y + d_im;
+            z = reference_orbit[n + 1u];
+            let full_re = z.x + d_re;
+            let full_im = z.y + d_im;
             let norm_sq = full_re * full_re + full_im * full_im;
             if norm_sq > params.bailout {
                 return color_pixel(norm_sq, n + 1u);
@@ -135,7 +129,7 @@ fn fs_main(@builtin(position) input: vec4f) -> @location(0) vec4f {
             let diff_re = full_re - old_re;
             let diff_im = full_im - old_im;
             let diff_sq = diff_re * diff_re + diff_im * diff_im;
-            if diff_sq < 1e-6 * norm_sq {
+            if diff_sq < 1e-12 * norm_sq {
                 return vec4f(0.0, 0.0, 0.0, 1.0);
             }
             brent_lambda -= 1u;
@@ -144,56 +138,6 @@ fn fs_main(@builtin(position) input: vec4f) -> @location(0) vec4f {
                 old_im = full_im;
                 brent_power *= 2u;
                 brent_lambda = brent_power;
-            }
-        }
-
-        iterations = n + 1u;
-    }
-
-    // Fallback: reference orbit escaped before max_iterations — direct f32 iteration.
-    // Only useful when f32 can distinguish per-pixel c values (zoom > ~1e-7).
-    // At deep zoom, center + dc rounds to center in f32, making all pixels
-    // compute the same orbit — producing wavy band artifacts.
-    if iterations < params.max_iterations {
-        var z_re: f32;
-        var z_im: f32;
-
-        if limit < buffer_len {
-            z_re = reference_orbit[limit].x + d_re;
-            z_im = reference_orbit[limit].y + d_im;
-        } else {
-            z_re = d_re;
-            z_im = d_im;
-        }
-
-        let c_re = params.center.x + dc_re;
-        let c_im = params.center.y + dc_im;
-
-        var fb_old_re = 0.0;
-        var fb_old_im = 0.0;
-        var fb_power = 1u;
-        var fb_lambda = 1u;
-
-        for (var i = iterations; i < params.max_iterations; i++) {
-            let re2 = z_re * z_re;
-            let im2 = z_im * z_im;
-            let norm_sq = re2 + im2;
-            if norm_sq > params.bailout {
-                return color_pixel(norm_sq, i);
-            }
-            let new_re = re2 - im2 + c_re;
-            z_im = 2.0 * z_re * z_im + c_im;
-            z_re = new_re;
-
-            if z_re == fb_old_re && z_im == fb_old_im {
-                return vec4f(0.0, 0.0, 0.0, 1.0);
-            }
-            fb_lambda -= 1u;
-            if fb_lambda == 0u {
-                fb_old_re = z_re;
-                fb_old_im = z_im;
-                fb_power *= 2u;
-                fb_lambda = fb_power;
             }
         }
     }

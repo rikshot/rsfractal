@@ -2,7 +2,7 @@ const LN2: f32 = 0.6931471805599453;
 
 @vertex
 fn vs_main(@builtin(vertex_index) vertex_index: u32) -> @builtin(position) vec4f {
-    var positions = array(vec2f(- 1.0, - 1.0), vec2f(3.0, - 1.0), vec2f(- 1.0, 3.0));
+    var positions = array(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
     return vec4f(positions[vertex_index], 0.0, 1.0);
 }
 
@@ -15,11 +15,6 @@ fn scale(input: Range, value: f32, output: Range) -> f32 {
     let input_size = abs(input.max - input.min);
     let output_size = abs(output.max - output.min);
     return (input.max * output.min - input.min * output.max + value * output_size) / input_size;
-}
-
-struct Complex {
-    re: f32,
-    im: f32
 }
 
 struct Params {
@@ -42,23 +37,21 @@ var color_sampler: sampler;
 
 @fragment
 fn fs_main(@builtin(position) input: vec4f) -> @location(0) vec4f {
-    let c = Complex(
-        scale(Range(0.0, params.viewport.x), input.x, params.real_range),
-        scale(Range(0.0, params.viewport.y), input.y, params.imaginary_range)
-    );
+    let c_re = scale(Range(0.0, params.viewport.x), input.x, params.real_range);
+    let c_im = scale(Range(0.0, params.viewport.y), input.y, params.imaginary_range);
 
-    var temp: f32 = 0.0;
-    var z = Complex(0.0, 0.0);
+    var z_re = 0.0;
+    var z_im = 0.0;
     var iterations: u32 = 0u;
 
     var re2 = 0.0;
-    var im2 = c.im * c.im;
-    var q = c.re - 0.25;
+    var im2 = c_im * c_im;
+    var q = c_re - 0.25;
     q *= q;
     q += im2;
 
-    let p2 = c.re + 1.0;
-    if q * (q + (c.re - 0.25)) < 0.25 * im2 || p2 * p2 + im2 < 0.0625 {
+    let p2 = c_re + 1.0;
+    if q * (q + (c_re - 0.25)) < 0.25 * im2 || p2 * p2 + im2 < 0.0625 {
         iterations = params.max_iterations;
     } else {
         // Brent's cycle detection state
@@ -68,24 +61,24 @@ fn fs_main(@builtin(position) input: vec4f) -> @location(0) vec4f {
         var brent_lambda = 1u;
 
         while iterations < params.max_iterations {
-            re2 = z.re * z.re;
-            im2 = z.im * z.im;
+            re2 = z_re * z_re;
+            im2 = z_im * z_im;
             if re2 + im2 > params.bailout {
                 break;
             }
-            temp = re2 - im2 + c.re;
-            z.im = 2.0 * z.re * z.im + c.im;
-            z.re = temp;
+            let new_re = re2 - im2 + c_re;
+            z_im = 2.0 * z_re * z_im + c_im;
+            z_re = new_re;
 
             // Brent's cycle detection (exact equality for direct f32 iteration)
-            if z.re == old_re && z.im == old_im {
+            if z_re == old_re && z_im == old_im {
                 iterations = params.max_iterations;
                 break;
             }
             brent_lambda -= 1u;
             if brent_lambda == 0u {
-                old_re = z.re;
-                old_im = z.im;
+                old_re = z_re;
+                old_im = z_im;
                 brent_power *= 2u;
                 brent_lambda = brent_power;
             }
@@ -100,9 +93,9 @@ fn fs_main(@builtin(position) input: vec4f) -> @location(0) vec4f {
 
     let zn = log(re2 + im2) / 2.0;
     let nu = log(zn / LN2) / LN2;
-    temp = max(f32(iterations) + 1.0 - nu, 0.0);
+    let smoothed = max(f32(iterations) + 1.0 - nu, 0.0);
 
-    let s = pow(temp / f32(params.max_iterations), params.exponent);
+    let s = pow(smoothed / f32(params.max_iterations), params.exponent);
 
     return textureSampleLevel(color_texture, color_sampler, vec2f(s, 0.5), 0.0);
 }
