@@ -14,7 +14,7 @@ struct BitVec {
 impl BitVec {
     fn new(size: usize) -> Self {
         Self {
-            data: vec![0; (size + 63) / 64],
+            data: vec![0; size.div_ceil(64)],
         }
     }
 

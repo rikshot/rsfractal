@@ -166,19 +166,16 @@ pub fn test_orbit_f64(c_re: f64, c_im: f64, max_iterations: usize, bailout: f64)
 
 pub fn needs_perturbation(zoom_x: f64, width: usize) -> bool {
     let pixel_spacing = (2.0 * zoom_x) / width as f64;
-    // f32 has ~7 decimal digits (ULP ≈ 2.4e-7 at |c|~2). Perturbation is
-    // only needed when pixel spacing approaches f32 ULP, meaning adjacent
-    // pixels' c values become indistinguishable in f32. Threshold of 1e-7
-    // gives ~1 ULP margin — plenty for accurate direct f32 iteration.
-    // Previous threshold of 1e-5 forced perturbation at moderate zoom where
-    // the standard shader (with cardioid check + exact-equality Brent's
-    // cycle detection) is both faster and more correct.
+    // Perturbation is only needed once pixel spacing approaches f32 ULP
+    // (≈2.4e-7 at |c|~2), where adjacent pixels' c values stop being
+    // distinguishable; 1e-7 leaves ~1 ULP of margin. Do not raise this: at
+    // moderate zoom the direct shader is both faster and more correct.
     pixel_spacing < 1e-7
 }
 
 pub fn required_precision_bits(zoom_x: f64) -> usize {
     let log2_zoom = -(zoom_x.ln() / std::f64::consts::LN_2);
-    let bits = (log2_zoom as usize).max(0) + 64;
+    let bits = log2_zoom.max(0.0) as usize + 64;
     bits.max(64)
 }
 
@@ -193,6 +190,7 @@ fn compute_sa_from_orbit(
     escape_iteration: usize,
     delta: f64,
     num_terms: usize,
+    max_skip: Option<usize>,
 ) -> Option<SACoefficients> {
     let total = num_terms + 1; // +1 guard term for tolerance
     let mut coeffs: Vec<[f64; 2]> = vec![[0.0; 2]; total];
@@ -201,14 +199,17 @@ fn compute_sa_from_orbit(
     let mut skip_iterations = 0;
     let mut final_coeffs: Vec<[f64; 2]> = vec![[0.0; 2]; num_terms];
 
-    let limit = escape_iteration.min(orbit_values.len());
+    let mut limit = escape_iteration.min(orbit_values.len());
+    if let Some(cap) = max_skip {
+        // Stop SA computation early — coefficients will be valid for the capped skip.
+        limit = limit.min(cap + 1);
+    }
 
-    for i in 0..limit {
-        let z_re = orbit_values[i][0];
-        let z_im = orbit_values[i][1];
+    for (i, value) in orbit_values.iter().enumerate().take(limit) {
+        let z_re = value[0];
+        let z_im = value[1];
 
         if i > 0 {
-            // Check finiteness of all coefficients
             if coeffs.iter().any(|c| !c[0].is_finite() || !c[1].is_finite()) {
                 break;
             }
@@ -275,13 +276,11 @@ pub fn evaluate_sa_horner(coefficients: &[[f64; 2]], u_re: f64, u_im: f64) -> (f
     let mut t_re = coefficients[n - 1][0];
     let mut t_im = coefficients[n - 1][1];
     for k in (0..n - 1).rev() {
-        // t = c[k] + u * t
         let ut_re = u_re * t_re - u_im * t_im;
         let ut_im = u_re * t_im + u_im * t_re;
         t_re = coefficients[k][0] + ut_re;
         t_im = coefficients[k][1] + ut_im;
     }
-    // eps = u * t
     (u_re * t_re - u_im * t_im, u_re * t_im + u_im * t_re)
 }
 
@@ -317,7 +316,7 @@ pub fn compute_reference_orbit_with_sa(
         }
     }
 
-    let sa_coefficients = compute_sa_from_orbit(&values, escape_iteration, max_delta, sa_order);
+    let sa_coefficients = compute_sa_from_orbit(&values, escape_iteration, max_delta, sa_order, None);
 
     ReferenceOrbit {
         values,
@@ -332,8 +331,13 @@ pub fn compute_reference_orbit_with_sa(
 /// Called when the orbit is reused at a different zoom level:
 /// - Zoom-in: smaller delta → SA converges better → more skip iterations.
 /// - Zoom-out: larger delta → SA tolerance fails earlier → fewer skip iterations.
-pub fn recompute_sa(orbit: &ReferenceOrbit, max_delta: f64, sa_order: usize) -> Option<SACoefficients> {
-    compute_sa_from_orbit(&orbit.values, orbit.escape_iteration, max_delta, sa_order)
+pub fn recompute_sa(
+    orbit: &ReferenceOrbit,
+    max_delta: f64,
+    sa_order: usize,
+    max_skip: Option<usize>,
+) -> Option<SACoefficients> {
+    compute_sa_from_orbit(&orbit.values, orbit.escape_iteration, max_delta, sa_order, max_skip)
 }
 
 /// Direct f64 z²+c iteration with Brent's cycle detection (exact equality).
@@ -528,7 +532,10 @@ mod tests {
                 }
             }
         }
-        assert!(mismatches == 0, "Grid {grid_size}x{grid_size}: {mismatches}/{total} mismatches");
+        assert!(
+            mismatches == 0,
+            "Grid {grid_size}x{grid_size}: {mismatches}/{total} mismatches"
+        );
     }
 
     #[test]
@@ -577,7 +584,10 @@ mod tests {
         assert_eq!(orbit.escape_iteration, 100, "Reference should not escape");
 
         let (_, iterations) = iterate_perturbation(&orbit, 0.0, 0.0, 100, 4.0);
-        assert_eq!(iterations, 100, "dc=0 with non-escaping reference should give max_iterations");
+        assert_eq!(
+            iterations, 100,
+            "dc=0 with non-escaping reference should give max_iterations"
+        );
     }
 
     #[test]
@@ -587,10 +597,16 @@ mod tests {
         assert!(ref_escape < 100, "Reference should escape, got {ref_escape}");
 
         let (_, direct_iter) = direct_iterate(0.3, 0.0, 100, 4.0);
-        assert_eq!(ref_escape, direct_iter, "Reference orbit escape should match direct iteration");
+        assert_eq!(
+            ref_escape, direct_iter,
+            "Reference orbit escape should match direct iteration"
+        );
 
         let (norm, pert_iter) = iterate_perturbation(&orbit, 0.0, 0.0, 100, 4.0);
-        assert_eq!(pert_iter, direct_iter, "Perturbation dc=0 should match direct: pert={pert_iter}, direct={direct_iter}");
+        assert_eq!(
+            pert_iter, direct_iter,
+            "Perturbation dc=0 should match direct: pert={pert_iter}, direct={direct_iter}"
+        );
         assert!(norm > 4.0, "Should have escaped norm");
     }
 
@@ -684,7 +700,10 @@ mod tests {
         let (pert_norm, pert_iter) = iterate_perturbation(&orbit, dc_re, dc_im, 200, 4.0);
         let (direct_norm, direct_iter) = direct_iterate(0.3 + dc_re, dc_im, 200, 4.0);
 
-        assert_eq!(pert_iter, direct_iter, "Interior pixel: pert={pert_iter}, direct={direct_iter}");
+        assert_eq!(
+            pert_iter, direct_iter,
+            "Interior pixel: pert={pert_iter}, direct={direct_iter}"
+        );
         assert_eq!(pert_norm, direct_norm, "Both should be 0.0 for interior");
     }
 
@@ -701,7 +720,11 @@ mod tests {
         let center_re = -0.75;
         let center_im = 0.15;
         let orbit = make_orbit(center_re, center_im, 200, 0.1);
-        assert!(orbit.escape_iteration < 200, "Reference should escape (at {})", orbit.escape_iteration);
+        assert!(
+            orbit.escape_iteration < 200,
+            "Reference should escape (at {})",
+            orbit.escape_iteration
+        );
         assert_grid_matches_direct(&orbit, center_re, center_im, 11, 0.025, 200, 4.0);
     }
 
@@ -720,7 +743,10 @@ mod tests {
         let center_im = 0.1;
 
         let orbit_sa = make_orbit(center_re, center_im, 500, 1e-4);
-        assert!(orbit_sa.sa_coefficients.is_some(), "SA should be computed for this orbit");
+        assert!(
+            orbit_sa.sa_coefficients.is_some(),
+            "SA should be computed for this orbit"
+        );
 
         let mut orbit_no_sa = orbit_sa.clone();
         orbit_no_sa.sa_coefficients = None;
@@ -784,10 +810,19 @@ mod tests {
 
     #[test]
     fn needs_perturbation_threshold() {
-        assert!(!needs_perturbation(1.0, 1920), "Default zoom should not need perturbation");
-        assert!(!needs_perturbation(0.01, 1920), "Moderate zoom should not need perturbation");
+        assert!(
+            !needs_perturbation(1.0, 1920),
+            "Default zoom should not need perturbation"
+        );
+        assert!(
+            !needs_perturbation(0.01, 1920),
+            "Moderate zoom should not need perturbation"
+        );
         assert!(needs_perturbation(1e-7, 1920), "Deep zoom should need perturbation");
-        assert!(needs_perturbation(1e-10, 1920), "Very deep zoom should need perturbation");
+        assert!(
+            needs_perturbation(1e-10, 1920),
+            "Very deep zoom should need perturbation"
+        );
     }
 
     #[test]
@@ -801,7 +836,10 @@ mod tests {
         let (_, pert_iter) = iterate_perturbation(&orbit, dc_re, dc_im, 50, 4.0);
         let (_, direct_iter) = direct_iterate(-0.5 + dc_re, dc_im, 50, 4.0);
 
-        assert_eq!(pert_iter, direct_iter, "Fallback: pert={pert_iter}, direct={direct_iter}");
+        assert_eq!(
+            pert_iter, direct_iter,
+            "Fallback: pert={pert_iter}, direct={direct_iter}"
+        );
     }
 
     #[test]
@@ -815,7 +853,10 @@ mod tests {
         let (_, pert_iter) = iterate_perturbation(&orbit, dc_re, dc_im, 100, 4.0);
         let (_, direct_iter) = direct_iterate(-0.5 + dc_re, dc_im, 100, 4.0);
 
-        assert_eq!(pert_iter, direct_iter, "Extended max_iter: pert={pert_iter}, direct={direct_iter}");
+        assert_eq!(
+            pert_iter, direct_iter,
+            "Extended max_iter: pert={pert_iter}, direct={direct_iter}"
+        );
     }
 
     #[test]
@@ -871,14 +912,17 @@ mod tests {
             sa_coefficients: None,
         };
 
-        let original_sa = recompute_sa(&orbit, wide_delta, 6);
+        let original_sa = recompute_sa(&orbit, wide_delta, 6, None);
         let original_skip = original_sa.as_ref().map_or(0, |sa| sa.skip_iterations);
         orbit.sa_coefficients = original_sa;
 
-        let new_sa = recompute_sa(&orbit, deep_delta, 6);
+        let new_sa = recompute_sa(&orbit, deep_delta, 6, None);
         let new_skip = new_sa.as_ref().map_or(0, |sa| sa.skip_iterations);
 
-        assert!(original_skip > 100, "Original SA should skip meaningfully: {original_skip}");
+        assert!(
+            original_skip > 100,
+            "Original SA should skip meaningfully: {original_skip}"
+        );
         assert!(
             new_skip > original_skip + 50,
             "Deeper zoom should skip more: original={original_skip}, recomputed={new_skip}"

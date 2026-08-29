@@ -1,13 +1,13 @@
-use pixels::wgpu::{self, util::DeviceExt};
 use rsfractal_mandelbrot::mandelbrot::Mandelbrot;
 use rsfractal_mandelbrot::perturbation::ReferenceOrbit;
 use rsfractal_mandelbrot::range::Range;
+use wgpu::{self, util::DeviceExt};
 
 const COLORING_SIZE: u32 = 4096;
 
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
-struct Params {
+pub(crate) struct Params {
     real_range: Range,
     imaginary_range: Range,
     viewport: [f32; 2],
@@ -19,7 +19,7 @@ struct Params {
 
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
-struct PerturbationParams {
+pub(crate) struct PerturbationParams {
     viewport: [f32; 2],
     zoom: [f32; 2],
     reference_offset: [f32; 2],
@@ -32,6 +32,90 @@ struct PerturbationParams {
     num_sa_terms: u32,
     sa_zoom_norm: [f32; 2],
     sa_ref_offset_norm: [f32; 2],
+}
+
+fn is_bgra(format: wgpu::TextureFormat) -> bool {
+    matches!(
+        format,
+        wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+    )
+}
+
+/// Swaps the R and B channels. Self-inverse, so it converts either direction.
+fn swap_rb(pixels: &[u8]) -> Vec<u8> {
+    pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .flat_map(|p| [p[2], p[1], p[0], p[3]])
+        .collect()
+}
+
+impl Params {
+    fn from_mandelbrot(mandelbrot: &Mandelbrot, viewport_width: f32, viewport_height: f32) -> Self {
+        let ranges = mandelbrot.ranges();
+        Params {
+            real_range: ranges[2],
+            imaginary_range: ranges[3],
+            viewport: [viewport_width, viewport_height],
+            bailout: mandelbrot.bailout,
+            max_iterations: mandelbrot.max_iterations as u32,
+            exponent: mandelbrot.exponent,
+            _padding: [0u8; 12],
+        }
+    }
+}
+
+impl PerturbationParams {
+    fn from_mandelbrot(mandelbrot: &Mandelbrot, viewport_width: f32, viewport_height: f32) -> Self {
+        let orbit_length = mandelbrot
+            .reference_orbit
+            .as_ref()
+            .map(|o| o.escape_iteration.min(mandelbrot.max_iterations))
+            .unwrap_or(0) as u32;
+
+        let (skip_iterations, num_sa_terms, sa_scale) = mandelbrot
+            .reference_orbit
+            .as_ref()
+            .and_then(|o| o.sa_coefficients.as_ref())
+            .map(|sa| (sa.skip_iterations as u32, sa.coefficients.len() as u32, sa.scale))
+            .unwrap_or((0, 0, 1.0));
+
+        let sa_zoom_norm = if sa_scale > 0.0 {
+            [
+                (mandelbrot.zoom.x / sa_scale) as f32,
+                (mandelbrot.zoom.y / sa_scale) as f32,
+            ]
+        } else {
+            [0.0, 0.0]
+        };
+        let sa_ref_offset_norm = if sa_scale > 0.0 {
+            [
+                (mandelbrot.reference_offset.0 / sa_scale) as f32,
+                (mandelbrot.reference_offset.1 / sa_scale) as f32,
+            ]
+        } else {
+            [0.0, 0.0]
+        };
+
+        PerturbationParams {
+            viewport: [viewport_width, viewport_height],
+            zoom: [mandelbrot.zoom.x as f32, mandelbrot.zoom.y as f32],
+            reference_offset: [
+                mandelbrot.reference_offset.0 as f32,
+                mandelbrot.reference_offset.1 as f32,
+            ],
+            center: [mandelbrot.position.x, mandelbrot.position.y],
+            bailout: mandelbrot.bailout,
+            max_iterations: mandelbrot.max_iterations as u32,
+            orbit_length,
+            exponent: mandelbrot.exponent,
+            skip_iterations,
+            num_sa_terms,
+            sa_zoom_norm,
+            sa_ref_offset_norm,
+        }
+    }
 }
 
 fn bake_coloring_data(mandelbrot: &Mandelbrot) -> Vec<u8> {
@@ -61,14 +145,14 @@ fn upload_coloring_texture(device: &wgpu::Device, queue: &wgpu::Queue, data: &[u
     });
 
     queue.write_texture(
-        wgpu::ImageCopyTexture {
+        wgpu::TexelCopyTextureInfo {
             texture: &texture,
             mip_level: 0,
             origin: wgpu::Origin3d::ZERO,
             aspect: wgpu::TextureAspect::All,
         },
         data,
-        wgpu::ImageDataLayout {
+        wgpu::TexelCopyBufferLayout {
             offset: 0,
             bytes_per_row: Some(COLORING_SIZE * 4),
             rows_per_image: None,
@@ -116,20 +200,7 @@ struct OffscreenTarget {
 }
 
 impl MandelbrotRenderer {
-    pub(crate) fn new(pixels: &pixels::Pixels, mandelbrot: &Mandelbrot) -> Self {
-        Self::create(
-            pixels.device(),
-            pixels.queue(),
-            mandelbrot,
-            pixels.render_texture_format(),
-        )
-    }
-
-    pub(crate) fn new_headless(device: &wgpu::Device, queue: &wgpu::Queue, mandelbrot: &Mandelbrot) -> Self {
-        Self::create(device, queue, mandelbrot, wgpu::TextureFormat::Bgra8UnormSrgb)
-    }
-
-    fn create(
+    pub(crate) fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         mandelbrot: &Mandelbrot,
@@ -208,8 +279,8 @@ impl MandelbrotRenderer {
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: None,
-            bind_group_layouts: &[&bind_group_layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
         });
 
         let render_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -217,7 +288,8 @@ impl MandelbrotRenderer {
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {
                 module: &module,
-                entry_point: "vs_main",
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
                 buffers: &[],
             },
             primitive: wgpu::PrimitiveState::default(),
@@ -225,7 +297,8 @@ impl MandelbrotRenderer {
             multisample: wgpu::MultisampleState::default(),
             fragment: Some(wgpu::FragmentState {
                 module: &module,
-                entry_point: "fs_main",
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: texture_format,
                     blend: Some(wgpu::BlendState {
@@ -235,10 +308,10 @@ impl MandelbrotRenderer {
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
             }),
-            multiview: None,
+            cache: None,
+            multiview_mask: None,
         });
 
-        // Perturbation pipeline setup
         let perturbation_params_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: None,
             contents: &[0u8; std::mem::size_of::<PerturbationParams>()],
@@ -303,8 +376,8 @@ impl MandelbrotRenderer {
 
             let perturbation_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: None,
-                bind_group_layouts: &[&perturbation_bind_group_layout],
-                push_constant_ranges: &[],
+                bind_group_layouts: &[Some(&perturbation_bind_group_layout)],
+                immediate_size: 0,
             });
 
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -312,7 +385,8 @@ impl MandelbrotRenderer {
                 layout: Some(&perturbation_pipeline_layout),
                 vertex: wgpu::VertexState {
                     module: &perturbation_module,
-                    entry_point: "vs_main",
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
                     buffers: &[],
                 },
                 primitive: wgpu::PrimitiveState::default(),
@@ -320,7 +394,8 @@ impl MandelbrotRenderer {
                 multisample: wgpu::MultisampleState::default(),
                 fragment: Some(wgpu::FragmentState {
                     module: &perturbation_module,
-                    entry_point: "fs_main",
+                    entry_point: Some("fs_main"),
+                    compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
                         format: texture_format,
                         blend: Some(wgpu::BlendState {
@@ -330,11 +405,11 @@ impl MandelbrotRenderer {
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
                 }),
-                multiview: None,
+                cache: None,
+                multiview_mask: None,
             })
         };
 
-        // Blit pipeline: scales offscreen texture to surface
         let blit_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
@@ -365,15 +440,16 @@ impl MandelbrotRenderer {
         let blit_module = device.create_shader_module(blit_shader);
         let blit_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: None,
-            bind_group_layouts: &[&blit_bind_group_layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&blit_bind_group_layout)],
+            immediate_size: 0,
         });
         let blit_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: None,
             layout: Some(&blit_pipeline_layout),
             vertex: wgpu::VertexState {
                 module: &blit_module,
-                entry_point: "vs_main",
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
                 buffers: &[],
             },
             primitive: wgpu::PrimitiveState::default(),
@@ -381,7 +457,8 @@ impl MandelbrotRenderer {
             multisample: wgpu::MultisampleState::default(),
             fragment: Some(wgpu::FragmentState {
                 module: &blit_module,
-                entry_point: "fs_main",
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: texture_format,
                     blend: Some(wgpu::BlendState {
@@ -391,7 +468,8 @@ impl MandelbrotRenderer {
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
             }),
-            multiview: None,
+            cache: None,
+            multiview_mask: None,
         });
 
         Self {
@@ -476,16 +554,7 @@ impl MandelbrotRenderer {
         viewport_width: f32,
         viewport_height: f32,
     ) {
-        let ranges = mandelbrot.ranges();
-        let params = Params {
-            real_range: ranges[2],
-            imaginary_range: ranges[3],
-            viewport: [viewport_width, viewport_height],
-            bailout: mandelbrot.bailout,
-            max_iterations: mandelbrot.max_iterations as u32,
-            exponent: mandelbrot.exponent,
-            _padding: [0u8; 12],
-        };
+        let params = Params::from_mandelbrot(mandelbrot, viewport_width, viewport_height);
         queue.write_buffer(&self.params_buffer, 0, bytemuck::bytes_of(&params));
     }
 
@@ -503,6 +572,7 @@ impl MandelbrotRenderer {
                     load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                     store: wgpu::StoreOp::Store,
                 },
+                depth_slice: None,
             })],
             ..Default::default()
         });
@@ -569,55 +639,7 @@ impl MandelbrotRenderer {
         viewport_width: f32,
         viewport_height: f32,
     ) {
-        let orbit_length = mandelbrot
-            .reference_orbit
-            .as_ref()
-            .map(|o| o.escape_iteration.min(mandelbrot.max_iterations))
-            .unwrap_or(0) as u32;
-
-        let (skip_iterations, num_sa_terms, sa_scale) = mandelbrot
-            .reference_orbit
-            .as_ref()
-            .and_then(|o| o.sa_coefficients.as_ref())
-            .map(|sa| (sa.skip_iterations as u32, sa.coefficients.len() as u32, sa.scale))
-            .unwrap_or((0, 0, 1.0));
-
-        // zoom_norm and ref_offset_norm computed in f64 on CPU to avoid
-        // FTZ and precision loss, then cast to f32 for GPU upload.
-        let sa_zoom_norm = if sa_scale > 0.0 {
-            [
-                (mandelbrot.zoom.x / sa_scale) as f32,
-                (mandelbrot.zoom.y / sa_scale) as f32,
-            ]
-        } else {
-            [0.0, 0.0]
-        };
-        let sa_ref_offset_norm = if sa_scale > 0.0 {
-            [
-                (mandelbrot.reference_offset.0 / sa_scale) as f32,
-                (mandelbrot.reference_offset.1 / sa_scale) as f32,
-            ]
-        } else {
-            [0.0, 0.0]
-        };
-
-        let params = PerturbationParams {
-            viewport: [viewport_width, viewport_height],
-            zoom: [mandelbrot.zoom.x as f32, mandelbrot.zoom.y as f32],
-            reference_offset: [
-                mandelbrot.reference_offset.0 as f32,
-                mandelbrot.reference_offset.1 as f32,
-            ],
-            center: [mandelbrot.position.x, mandelbrot.position.y],
-            bailout: mandelbrot.bailout,
-            max_iterations: mandelbrot.max_iterations as u32,
-            orbit_length,
-            exponent: mandelbrot.exponent,
-            skip_iterations,
-            num_sa_terms,
-            sa_zoom_norm,
-            sa_ref_offset_norm,
-        };
+        let params = PerturbationParams::from_mandelbrot(mandelbrot, viewport_width, viewport_height);
         queue.write_buffer(&self.perturbation_params_buffer, 0, bytemuck::bytes_of(&params));
     }
 
@@ -636,6 +658,7 @@ impl MandelbrotRenderer {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                         store: wgpu::StoreOp::Store,
                     },
+                    depth_slice: None,
                 })],
                 ..Default::default()
             });
@@ -647,10 +670,11 @@ impl MandelbrotRenderer {
     }
 
     fn ensure_offscreen(&mut self, device: &wgpu::Device, width: u32, height: u32) {
-        if let Some(off) = &self.offscreen {
-            if off.width == width && off.height == height {
-                return;
-            }
+        if let Some(off) = &self.offscreen
+            && off.width == width
+            && off.height == height
+        {
+            return;
         }
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("offscreen"),
@@ -663,7 +687,9 @@ impl MandelbrotRenderer {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: self.texture_format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
         let view = texture.create_view(&Default::default());
@@ -690,47 +716,6 @@ impl MandelbrotRenderer {
         });
     }
 
-    /// Render fractal at logical_size, then blit scaled to the surface.
-    pub(crate) fn render_scaled(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        surface: &wgpu::TextureView,
-        mandelbrot: &Mandelbrot,
-        logical_width: u32,
-        logical_height: u32,
-        use_perturbation: bool,
-    ) {
-        self.ensure_offscreen(device, logical_width, logical_height);
-        let offscreen = self.offscreen.as_ref().unwrap();
-
-        // Pass 1: render fractal to offscreen at logical resolution
-        if use_perturbation {
-            self.set_perturbation_params(queue, mandelbrot, logical_width as f32, logical_height as f32);
-            self.render_perturbation(encoder, &offscreen.view, (0, 0, logical_width, logical_height));
-        } else {
-            self.set_params(queue, mandelbrot, logical_width as f32, logical_height as f32);
-            self.render(encoder, &offscreen.view, (0, 0, logical_width, logical_height));
-        }
-
-        // Pass 2: blit offscreen to surface (scaled to fill)
-        let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: surface,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            ..Default::default()
-        });
-        rpass.set_pipeline(&self.blit_pipeline);
-        rpass.set_bind_group(0, &offscreen.bind_group, &[]);
-        rpass.draw(0..3, 0..1);
-    }
-
     pub(crate) fn render_to_image(
         &self,
         device: &wgpu::Device,
@@ -739,8 +724,8 @@ impl MandelbrotRenderer {
         width: u32,
         height: u32,
         use_perturbation: bool,
-        texture_format: wgpu::TextureFormat,
     ) -> Vec<u8> {
+        let texture_format = self.texture_format;
         if use_perturbation {
             self.set_perturbation_params(queue, mandelbrot, width as f32, height as f32);
         } else {
@@ -766,7 +751,7 @@ impl MandelbrotRenderer {
         let bytes_per_pixel = 4u32;
         let unpadded_bytes_per_row = width * bytes_per_pixel;
         let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let padded_bytes_per_row = (unpadded_bytes_per_row + align - 1) / align * align;
+        let padded_bytes_per_row = unpadded_bytes_per_row.div_ceil(align) * align;
 
         let staging_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("debug_staging"),
@@ -784,15 +769,15 @@ impl MandelbrotRenderer {
         }
 
         encoder.copy_texture_to_buffer(
-            wgpu::ImageCopyTexture {
+            wgpu::TexelCopyTextureInfo {
                 texture: &texture,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            wgpu::ImageCopyBuffer {
+            wgpu::TexelCopyBufferInfo {
                 buffer: &staging_buffer,
-                layout: wgpu::ImageDataLayout {
+                layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(padded_bytes_per_row),
                     rows_per_image: Some(height),
@@ -812,30 +797,171 @@ impl MandelbrotRenderer {
         buffer_slice.map_async(wgpu::MapMode::Read, move |result| {
             sender.send(result).unwrap();
         });
-        device.poll(wgpu::Maintain::Wait);
+        let _ = device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        });
         receiver.recv().unwrap().unwrap();
 
-        let data = buffer_slice.get_mapped_range();
-        let is_bgra = matches!(
-            texture_format,
-            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
-        );
+        let data = buffer_slice.get_mapped_range().unwrap();
 
         let mut result = Vec::with_capacity((width * height * 4) as usize);
         for row in 0..height {
             let offset = (row * padded_bytes_per_row) as usize;
             let row_data = &data[offset..offset + unpadded_bytes_per_row as usize];
-            if is_bgra {
-                for pixel in row_data.chunks_exact(4) {
-                    result.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
-                }
-            } else {
-                result.extend_from_slice(row_data);
-            }
+            result.extend_from_slice(row_data);
+        }
+
+        if is_bgra(texture_format) {
+            result = swap_rb(&result);
         }
 
         drop(data);
         staging_buffer.unmap();
         result
+    }
+}
+
+/// Persistent GPU resources for the fractal, stored in egui's CallbackResources.
+pub(crate) struct FractalResources {
+    pub renderer: MandelbrotRenderer,
+    /// Updated each frame AFTER perturbation state is finalized.
+    pub frame_params: Option<FrameRenderParams>,
+    /// Set true when frame_params change. prepare() clears after rendering.
+    pub needs_render: bool,
+}
+
+/// All parameters needed to render one frame, set after perturbation update.
+pub(crate) struct FrameRenderParams {
+    pub gpu_rendering: bool,
+    pub use_perturbation: bool,
+    pub params: Params,
+    pub perturbation_params: PerturbationParams,
+    pub logical_width: u32,
+    pub logical_height: u32,
+    pub cpu_pixels: Option<Vec<u8>>,
+    pub cpu_width: u32,
+    pub cpu_height: u32,
+}
+
+/// Lightweight per-frame marker passed as an egui PaintCallback.
+/// Actual params are in FractalResources (updated after perturbation).
+pub(crate) struct FractalCallback;
+
+impl egui_wgpu::CallbackTrait for FractalCallback {
+    fn prepare(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        _screen_descriptor: &egui_wgpu::ScreenDescriptor,
+        encoder: &mut wgpu::CommandEncoder,
+        callback_resources: &mut egui_wgpu::CallbackResources,
+    ) -> Vec<wgpu::CommandBuffer> {
+        let res = callback_resources.get_mut::<FractalResources>().unwrap();
+        if !res.needs_render {
+            return Vec::new();
+        }
+        res.needs_render = false;
+
+        let Some(fp) = &res.frame_params else {
+            return Vec::new();
+        };
+
+        let w = fp.logical_width.max(1);
+        let h = fp.logical_height.max(1);
+
+        if fp.gpu_rendering {
+            res.renderer.ensure_offscreen(device, w, h);
+            let offscreen_view = &res.renderer.offscreen.as_ref().unwrap().view;
+
+            if fp.use_perturbation {
+                queue.write_buffer(
+                    &res.renderer.perturbation_params_buffer,
+                    0,
+                    bytemuck::bytes_of(&fp.perturbation_params),
+                );
+                res.renderer.render_perturbation(encoder, offscreen_view, (0, 0, w, h));
+            } else {
+                queue.write_buffer(&res.renderer.params_buffer, 0, bytemuck::bytes_of(&fp.params));
+                res.renderer.render(encoder, offscreen_view, (0, 0, w, h));
+            }
+        } else if let Some(pixels) = &fp.cpu_pixels {
+            res.renderer.ensure_offscreen(device, fp.cpu_width, fp.cpu_height);
+            let offscreen = res.renderer.offscreen.as_ref().unwrap();
+
+            // CPU renders RGBA, but offscreen texture may be BGRA — swap if needed
+            let upload_data;
+            let upload_ref: &[u8] = if is_bgra(res.renderer.texture_format) {
+                upload_data = swap_rb(pixels);
+                &upload_data
+            } else {
+                pixels
+            };
+
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &offscreen.texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                upload_ref,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(fp.cpu_width * 4),
+                    rows_per_image: None,
+                },
+                wgpu::Extent3d {
+                    width: fp.cpu_width,
+                    height: fp.cpu_height,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+
+        Vec::new()
+    }
+
+    fn paint<'a>(
+        &'a self,
+        _info: egui::PaintCallbackInfo,
+        render_pass: &mut wgpu::RenderPass<'static>,
+        callback_resources: &'a egui_wgpu::CallbackResources,
+    ) {
+        let res = callback_resources.get::<FractalResources>().unwrap();
+
+        if let Some(offscreen) = &res.renderer.offscreen {
+            render_pass.set_pipeline(&res.renderer.blit_pipeline);
+            render_pass.set_bind_group(0, &offscreen.bind_group, &[]);
+            render_pass.draw(0..3, 0..1);
+        }
+    }
+}
+
+impl FrameRenderParams {
+    pub(crate) fn from_mandelbrot(
+        mandelbrot: &Mandelbrot,
+        gpu_rendering: bool,
+        logical_width: u32,
+        logical_height: u32,
+        cpu_pixels: Option<Vec<u8>>,
+    ) -> Self {
+        let vp_w = logical_width as f32;
+        let vp_h = logical_height as f32;
+
+        let params = Params::from_mandelbrot(mandelbrot, vp_w, vp_h);
+        let perturbation_params = PerturbationParams::from_mandelbrot(mandelbrot, vp_w, vp_h);
+
+        Self {
+            gpu_rendering,
+            use_perturbation: mandelbrot.perturbation_active,
+            cpu_pixels,
+            cpu_width: mandelbrot.width as u32,
+            cpu_height: mandelbrot.height as u32,
+            params,
+            perturbation_params,
+            logical_width,
+            logical_height,
+        }
     }
 }

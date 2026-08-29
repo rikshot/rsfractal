@@ -104,7 +104,6 @@ fn fs_main(@builtin(position) input: vec4f) -> @location(0) vec4f {
     var brent_power = 1u;
     var brent_lambda = 1u;
 
-    // Perturbation iteration: d_{n+1} = (2*Z_n + d_n)*d_n + dc
     var z = reference_orbit[start_n];
     for (var n: u32 = start_n; n < limit; n++) {
         // d_{n+1} = (2*Z + d)*d + dc (factored from 2*Z*d + d² + dc)
@@ -142,6 +141,5 @@ fn fs_main(@builtin(position) input: vec4f) -> @location(0) vec4f {
         }
     }
 
-    // Interior — never escaped
     return vec4f(0.0, 0.0, 0.0, 1.0);
 }

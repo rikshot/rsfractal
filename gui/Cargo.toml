@@ -12,7 +12,10 @@ license.workspace = true
 [dependencies]
 rsfractal-mandelbrot = { path = "../mandelbrot" }
 winit = "*"
-pixels = "*"
+wgpu = "*"
+egui = "*"
+egui-wgpu = "*"
+egui-winit = "*"
 num-complex = "*"
 anyhow = "*"
 bytemuck = "*"

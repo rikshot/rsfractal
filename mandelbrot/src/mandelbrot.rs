@@ -44,13 +44,13 @@ pub struct Mandelbrot {
     pub sa_order: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Display, EnumString, EnumIter, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Display, EnumString, EnumIter, Serialize, Deserialize)]
 pub enum Rendering {
     Smooth,
     Fast,
 }
 
-#[derive(Debug, Clone, PartialEq, Display, EnumString, EnumIter, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Display, EnumString, EnumIter, Serialize, Deserialize)]
 pub enum Coloring {
     Palette,
     LCH,
@@ -85,11 +85,11 @@ impl Mandelbrot {
     }
 
     pub fn render(&self, pixels: &mut [u8]) {
-        if self.perturbation_active {
-            if let Some(orbit) = &self.reference_orbit {
-                self.render_smooth_perturbation(pixels, orbit);
-                return;
-            }
+        if self.perturbation_active
+            && let Some(orbit) = &self.reference_orbit
+        {
+            self.render_smooth_perturbation(pixels, orbit);
+            return;
         }
 
         match self.rendering {
@@ -168,14 +168,19 @@ impl Mandelbrot {
                 let start = index * rows;
                 let mut boundary_scanner = BoundaryScanner::new(self, start, start + rows);
                 let data = boundary_scanner.run();
-                pixels.chunks_exact_mut(4).enumerate().for_each(|(index, pixel)| {
-                    let iterations = data[index] as usize;
-                    if iterations < self.max_iterations {
-                        pixel.copy_from_slice(&lut[iterations]);
-                    } else {
-                        pixel.copy_from_slice(&[0, 0, 0, 0xFF]);
-                    }
-                });
+                pixels
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .enumerate()
+                    .for_each(|(index, pixel)| {
+                        let iterations = data[index] as usize;
+                        if iterations < self.max_iterations {
+                            pixel.copy_from_slice(&lut[iterations]);
+                        } else {
+                            pixel.copy_from_slice(&[0, 0, 0, 0xFF]);
+                        }
+                    });
             });
     }
 
@@ -297,7 +302,6 @@ impl Mandelbrot {
 
     pub fn zoom(&mut self, x: f32, y: f32, zoom_factor: f32) {
         if let Some(hp) = &mut self.high_precision_position {
-            // Compute cursor offset from center in complex plane using f64
             let cursor_frac_x = x as f64 / self.width as f64;
             let cursor_frac_y = y as f64 / self.height as f64;
             let offset_re = (cursor_frac_x * 2.0 - 1.0) * self.zoom.x;
@@ -313,7 +317,6 @@ impl Mandelbrot {
                 .with_precision(precision)
                 .value();
 
-            // Move center to cursor position
             hp.x += offset_re_hp;
             hp.y += offset_im_hp;
         }
@@ -467,25 +470,23 @@ impl Mandelbrot {
 
                 if in_viewport && orbit_ok {
                     self.reference_offset = (off_re, off_im);
-                    // Recompute SA with current zoom's max_delta.
-                    // On zoom-in: SA converges better → more skip iterations.
-                    // On zoom-out: SA tolerance fails earlier → fewer skip iterations.
-                    // Always update to match the current viewport scale.
-                    // max_delta must cover the worst-case |dc| including reference offset.
+                    // Recompute SA only when zooming OUT (max_delta exceeds SA's valid range).
+                    // When zooming IN, skip recomputation — the increasing skip count causes
+                    // visible GPU artifacts (f32 SA evaluation error varies with skip count).
                     let max_delta = (self.zoom.x + self.reference_offset.0.abs())
                         .hypot(self.zoom.y + self.reference_offset.1.abs());
-                    if let Some(orbit) = &self.reference_orbit {
-                        let new_sa = recompute_sa(orbit, max_delta, self.sa_order);
-                        let current_sa = orbit.sa_coefficients.as_ref();
-                        let needs_update = match (&new_sa, current_sa) {
-                            (Some(new), Some(old)) => {
-                                new.skip_iterations != old.skip_iterations
-                                    || (new.scale - old.scale).abs() > f64::EPSILON
-                            }
-                            (Some(_), None) | (None, Some(_)) => true,
-                            (None, None) => false,
-                        };
-                        if needs_update {
+                    let sa_scale = self
+                        .reference_orbit
+                        .as_ref()
+                        .and_then(|o| o.sa_coefficients.as_ref())
+                        .map(|sa| sa.scale)
+                        .unwrap_or(0.0);
+
+                    if max_delta > sa_scale
+                        && let Some(orbit) = &self.reference_orbit
+                    {
+                        let new_sa = recompute_sa(orbit, max_delta, self.sa_order, None);
+                        if new_sa.is_some() || orbit.sa_coefficients.is_some() {
                             let mut updated = (**orbit).clone();
                             updated.sa_coefficients = new_sa;
                             self.reference_orbit = Some(Arc::new(updated));
@@ -500,7 +501,14 @@ impl Mandelbrot {
             };
 
             if need_new_ref {
-                self.find_and_compute_reference(center_re, center_im, precision);
+                // Cap SA skip to previous value to prevent visual jumps from
+                // f32 precision differences at different skip depths.
+                let prev_skip = self
+                    .reference_orbit
+                    .as_ref()
+                    .and_then(|o| o.sa_coefficients.as_ref())
+                    .map(|sa| sa.skip_iterations);
+                self.find_and_compute_reference(center_re, center_im, precision, prev_skip);
             }
 
             self.perturbation_active = true;
@@ -511,7 +519,13 @@ impl Mandelbrot {
         }
     }
 
-    fn find_and_compute_reference(&mut self, center_re: f64, center_im: f64, precision: usize) {
+    fn find_and_compute_reference(
+        &mut self,
+        center_re: f64,
+        center_im: f64,
+        precision: usize,
+        max_skip: Option<usize>,
+    ) {
         let mut center_length = test_orbit_f64(center_re, center_im, self.max_iterations, self.bailout as f64);
 
         if center_length >= self.max_iterations {
@@ -528,6 +542,15 @@ impl Mandelbrot {
             );
             if orbit.escape_iteration >= self.max_iterations {
                 // Confirmed interior in HP — use directly
+                let mut orbit = orbit;
+                if let Some(cap) = max_skip
+                    && orbit
+                        .sa_coefficients
+                        .as_ref()
+                        .is_some_and(|sa| sa.skip_iterations > cap)
+                {
+                    orbit.sa_coefficients = recompute_sa(&orbit, max_delta, self.sa_order, Some(cap));
+                }
                 self.reference_orbit = Some(Arc::new(orbit));
                 self.reference_offset = (0.0, 0.0);
                 self.reference_point = Some(ref_center);
@@ -603,14 +626,22 @@ impl Mandelbrot {
             }
         }
 
-        // Build reference orbit at the best location found
         let off_re_hp = FBig::try_from(best_offset.0).unwrap().with_precision(precision).value();
         let off_im_hp = FBig::try_from(best_offset.1).unwrap().with_precision(precision).value();
         let hp = self.high_precision_position.as_ref().unwrap();
         let ref_center = HighPrecisionComplex::new(hp.x.clone() + off_re_hp, hp.y.clone() + off_im_hp);
         let max_delta = (self.zoom.x + best_offset.0.abs()).hypot(self.zoom.y + best_offset.1.abs());
-        let orbit =
+        let mut orbit =
             compute_reference_orbit_with_sa(&ref_center, self.max_iterations, self.bailout, max_delta, self.sa_order);
+        // Honour the caller's skip cap — see update_perturbation_state.
+        if let Some(cap) = max_skip
+            && orbit
+                .sa_coefficients
+                .as_ref()
+                .is_some_and(|sa| sa.skip_iterations > cap)
+        {
+            orbit.sa_coefficients = recompute_sa(&orbit, max_delta, self.sa_order, Some(cap));
+        }
         self.reference_orbit = Some(Arc::new(orbit));
         self.reference_offset = (best_offset.0, best_offset.1);
         self.reference_point = Some(ref_center);
@@ -662,6 +693,10 @@ impl Mandelbrot {
         let defaults = Self::default();
         m.palettes = defaults.palettes;
         m.sa_order = defaults.sa_order;
+        // A stale or hand-edited state file can name a palette that no longer exists.
+        if m.selected_palette >= m.palettes.len() {
+            m.selected_palette = 0;
+        }
         Ok(m)
     }
 }
