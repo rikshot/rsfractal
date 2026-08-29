@@ -1,105 +1,26 @@
-use dashu::float::FBig;
+use dashu::complex::CBig;
+use dashu::float::{Context as FloatContext, FBig};
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug)]
-pub struct HighPrecisionComplex {
-    pub re: FBig,
-    pub im: FBig,
+/// Lift an f64 pair into a complex value carrying a precision cap.
+pub fn complex_from_f64(re: f64, im: f64, precision: usize) -> CBig {
+    let lift = |v: f64| FBig::try_from(v).unwrap().with_precision(precision).value();
+    CBig::from_parts(lift(re), lift(im))
 }
 
-impl Serialize for HighPrecisionComplex {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeStruct;
-        let mut s = serializer.serialize_struct("HighPrecisionComplex", 2)?;
-        s.serialize_field("re", &self.re.to_string())?;
-        s.serialize_field("im", &self.im.to_string())?;
-        s.end()
-    }
+/// Both parts as f64. Reads the `Repr`s directly, so this costs the same single
+/// significand clone per part as `FBig::to_f64` would.
+pub fn to_f64_parts(z: &CBig) -> [f64; 2] {
+    [z.re().to_f64().value(), z.im().to_f64().value()]
 }
 
-impl<'de> Deserialize<'de> for HighPrecisionComplex {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        struct Raw {
-            re: String,
-            im: String,
-        }
-        let raw = Raw::deserialize(deserializer)?;
-        let re: FBig = raw.re.parse().map_err(serde::de::Error::custom)?;
-        let im: FBig = raw.im.parse().map_err(serde::de::Error::custom)?;
-        Ok(Self { re, im })
-    }
-}
-
-impl HighPrecisionComplex {
-    pub fn new(re: FBig, im: FBig) -> Self {
-        Self { re, im }
-    }
-
-    pub fn norm_sqr(&self) -> FBig {
-        &self.re * &self.re + &self.im * &self.im
-    }
-
-    pub fn square_add(&self, c: &HighPrecisionComplex) -> Self {
-        let re = &self.re * &self.re - &self.im * &self.im + &c.re;
-        let im = FBig::from(2) * &self.re * &self.im + &c.im;
-        Self { re, im }
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct HighPrecisionPosition {
-    pub x: FBig,
-    pub y: FBig,
-}
-
-impl Serialize for HighPrecisionPosition {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeStruct;
-        let mut s = serializer.serialize_struct("HighPrecisionPosition", 3)?;
-        s.serialize_field("x", &self.x.to_string())?;
-        s.serialize_field("y", &self.y.to_string())?;
-        s.serialize_field("precision_bits", &self.x.precision())?;
-        s.end()
-    }
-}
-
-impl<'de> Deserialize<'de> for HighPrecisionPosition {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        struct Raw {
-            x: String,
-            y: String,
-            precision_bits: usize,
-        }
-        let raw = Raw::deserialize(deserializer)?;
-        let x: FBig = raw
-            .x
-            .parse::<FBig>()
-            .map_err(serde::de::Error::custom)?
-            .with_precision(raw.precision_bits)
-            .value();
-        let y: FBig = raw
-            .y
-            .parse::<FBig>()
-            .map_err(serde::de::Error::custom)?
-            .with_precision(raw.precision_bits)
-            .value();
-        Ok(Self { x, y })
-    }
-}
-
-impl HighPrecisionPosition {
-    pub fn from_f32(x: f32, y: f32, precision: usize) -> Self {
-        Self {
-            x: FBig::try_from(x as f64).unwrap().with_precision(precision).value(),
-            y: FBig::try_from(y as f64).unwrap().with_precision(precision).value(),
-        }
-    }
-
-    pub fn to_f32(&self) -> (f32, f32) {
-        (self.x.to_f64().value() as f32, self.y.to_f64().value() as f32)
-    }
+/// `|z|²`, hand-rolled rather than `CBig::norm` because this only feeds the
+/// bailout comparison — the guard digits `norm` adds are wasted work here.
+pub fn norm_sqr(z: &CBig) -> FBig {
+    let ctx = FloatContext::new(z.precision());
+    let re2 = ctx.sqr(z.re()).unwrap().value();
+    let im2 = ctx.sqr(z.im()).unwrap().value();
+    re2 + im2
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -129,19 +50,16 @@ pub struct SACoefficients {
 
 /// HP orbit test — returns the iteration at which escape occurs (or max_iterations if none).
 /// Slower than f64 but works at any zoom depth.
-pub fn test_orbit_hp(c: &HighPrecisionComplex, max_iterations: usize, bailout: f32) -> usize {
-    let precision = c.re.precision();
+pub fn test_orbit_hp(c: &CBig, max_iterations: usize, bailout: f32) -> usize {
+    let precision = c.precision();
     let bailout_big: FBig = FBig::try_from(bailout as f64)
         .unwrap()
         .with_precision(precision)
         .value();
-    let mut z = HighPrecisionComplex::new(
-        FBig::ZERO.with_precision(precision).value(),
-        FBig::ZERO.with_precision(precision).value(),
-    );
+    let mut z = complex_from_f64(0.0, 0.0, precision);
     for i in 0..max_iterations {
-        z = z.square_add(c);
-        if z.norm_sqr() > bailout_big {
+        z = z.sqr() + c;
+        if norm_sqr(&z) > bailout_big {
             return i + 1;
         }
     }
@@ -285,32 +203,29 @@ pub fn evaluate_sa_horner(coefficients: &[[f64; 2]], u_re: f64, u_im: f64) -> (f
 }
 
 pub fn compute_reference_orbit_with_sa(
-    center: &HighPrecisionComplex,
+    center: &CBig,
     max_iterations: usize,
     bailout: f32,
     max_delta: f64,
     sa_order: usize,
 ) -> ReferenceOrbit {
-    let precision = center.re.precision();
+    let precision = center.precision();
     let bailout_big: FBig = FBig::try_from(bailout as f64)
         .unwrap()
         .with_precision(precision)
         .value();
-    let mut z = HighPrecisionComplex::new(
-        FBig::ZERO.with_precision(precision).value(),
-        FBig::ZERO.with_precision(precision).value(),
-    );
+    let mut z = complex_from_f64(0.0, 0.0, precision);
 
     let mut values = Vec::with_capacity(max_iterations);
     let mut escape_iteration = max_iterations;
 
     for i in 0..max_iterations {
-        values.push([z.re.to_f64().value(), z.im.to_f64().value()]);
+        values.push(to_f64_parts(&z));
 
-        z = z.square_add(center);
+        z = z.sqr() + center;
 
-        if z.norm_sqr() > bailout_big {
-            values.push([z.re.to_f64().value(), z.im.to_f64().value()]);
+        if norm_sqr(&z) > bailout_big {
+            values.push(to_f64_parts(&z));
             escape_iteration = i + 1;
             break;
         }
@@ -320,7 +235,7 @@ pub fn compute_reference_orbit_with_sa(
 
     ReferenceOrbit {
         values,
-        center: [center.re.to_f64().value(), center.im.to_f64().value()],
+        center: to_f64_parts(center),
         escape_iteration,
         computed_max_iterations: max_iterations,
         sa_coefficients,
@@ -486,7 +401,7 @@ mod tests {
         max_delta: f64,
         precision: usize,
     ) -> ReferenceOrbit {
-        let center = HighPrecisionComplex::new(
+        let center = CBig::from_parts(
             FBig::try_from(center_re).unwrap().with_precision(precision).value(),
             FBig::try_from(center_im).unwrap().with_precision(precision).value(),
         );
@@ -541,7 +456,7 @@ mod tests {
     #[test]
     fn sa_coefficients_match_brute_force() {
         let precision = 128;
-        let center = HighPrecisionComplex::new(
+        let center = CBig::from_parts(
             FBig::try_from(-0.75).unwrap().with_precision(precision).value(),
             FBig::try_from(0.1).unwrap().with_precision(precision).value(),
         );
@@ -873,7 +788,7 @@ mod tests {
 
     #[test]
     fn different_bailout_values() {
-        let center = HighPrecisionComplex::new(
+        let center = CBig::from_parts(
             FBig::try_from(0.3).unwrap().with_precision(128).value(),
             FBig::try_from(0.5).unwrap().with_precision(128).value(),
         );

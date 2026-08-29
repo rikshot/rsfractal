@@ -769,6 +769,7 @@ dependencies = [
  "dashu-int",
  "num-modular",
  "num-order",
+ "serde",
 ]
 
 [[package]]
@@ -781,6 +782,7 @@ dependencies = [
  "dashu-int",
  "num-modular",
  "num-order",
+ "serde",
  "static_assertions",
 ]
 
@@ -794,6 +796,7 @@ dependencies = [
  "dashu-base",
  "num-modular",
  "num-order",
+ "serde",
  "static_assertions",
 ]
 
@@ -824,6 +827,7 @@ dependencies = [
  "dashu-int",
  "num-modular",
  "num-order",
+ "serde",
 ]
 
 [[package]]

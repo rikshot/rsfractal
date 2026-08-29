@@ -8,11 +8,12 @@ use serde::{Deserialize, Serialize};
 use strum::{Display, EnumIter, EnumString};
 
 use crate::boundary_scanner::BoundaryScanner;
+use dashu::complex::CBig;
 use dashu::float::FBig;
 
 use crate::perturbation::{
-    HighPrecisionComplex, HighPrecisionPosition, ReferenceOrbit, compute_reference_orbit_with_sa, iterate_perturbation,
-    needs_perturbation, recompute_sa, required_precision_bits, test_orbit_f64, test_orbit_hp,
+    ReferenceOrbit, complex_from_f64, compute_reference_orbit_with_sa, iterate_perturbation, needs_perturbation,
+    recompute_sa, required_precision_bits, test_orbit_f64, test_orbit_hp, to_f64_parts,
 };
 
 use super::range::Range;
@@ -35,11 +36,11 @@ pub struct Mandelbrot {
     #[serde(skip)]
     pub(crate) palettes: Vec<(String, CatmullRomGradient)>,
     pub selected_palette: usize,
-    pub high_precision_position: Option<HighPrecisionPosition>,
+    pub high_precision_position: Option<CBig>,
     pub reference_orbit: Option<Arc<ReferenceOrbit>>,
     pub perturbation_active: bool,
     pub reference_offset: (f64, f64),
-    pub reference_point: Option<HighPrecisionComplex>,
+    pub reference_point: Option<CBig>,
     pub perturbation_dirty: bool,
     pub sa_order: usize,
 }
@@ -307,18 +308,8 @@ impl Mandelbrot {
             let offset_re = (cursor_frac_x * 2.0 - 1.0) * self.zoom.x;
             let offset_im = (cursor_frac_y * 2.0 - 1.0) * self.zoom.y;
 
-            let precision = hp.x.precision();
-            let offset_re_hp = dashu::float::FBig::try_from(offset_re)
-                .unwrap()
-                .with_precision(precision)
-                .value();
-            let offset_im_hp = dashu::float::FBig::try_from(offset_im)
-                .unwrap()
-                .with_precision(precision)
-                .value();
-
-            hp.x += offset_re_hp;
-            hp.y += offset_im_hp;
+            let precision = hp.precision();
+            *hp += complex_from_f64(offset_re, offset_im, precision);
         }
 
         let width_range = Range::new(0.0, self.width as f32);
@@ -343,21 +334,16 @@ impl Mandelbrot {
         self.position.y -= dy;
 
         if let Some(hp) = &mut self.high_precision_position {
-            let precision = hp.x.precision();
-            let dx_hp = dashu::float::FBig::try_from(screen_dx * width_f64 / 1000.0)
-                .unwrap()
-                .with_precision(precision)
-                .value();
-            let dy_hp = dashu::float::FBig::try_from(screen_dy * height_f64 / 1000.0)
-                .unwrap()
-                .with_precision(precision)
-                .value();
-            hp.x -= dx_hp;
-            hp.y -= dy_hp;
+            let precision = hp.precision();
+            *hp -= complex_from_f64(
+                screen_dx * width_f64 / 1000.0,
+                screen_dy * height_f64 / 1000.0,
+                precision,
+            );
             // Sync f32 position from HP — at deep zoom the f32 update above
             // has no effect because dx/dy underflow relative to position.
-            self.position.x = hp.x.to_f64().value() as f32;
-            self.position.y = hp.y.to_f64().value() as f32;
+            let [x, y] = to_f64_parts(hp);
+            (self.position.x, self.position.y) = (x as f32, y as f32);
             self.perturbation_dirty = true;
         }
     }
@@ -408,15 +394,8 @@ impl Mandelbrot {
         if let Some(hp) = &mut self.high_precision_position {
             let offset_re = self.zoom.x * (2.0 * cursor_frac_x - 1.0) * (1.0 - zoom_factor);
             let offset_im = self.zoom.y * (2.0 * cursor_frac_y - 1.0) * (1.0 - zoom_factor);
-            let precision = hp.x.precision();
-            hp.x += dashu::float::FBig::try_from(offset_re)
-                .unwrap()
-                .with_precision(precision)
-                .value();
-            hp.y += dashu::float::FBig::try_from(offset_im)
-                .unwrap()
-                .with_precision(precision)
-                .value();
+            let precision = hp.precision();
+            *hp += complex_from_f64(offset_re, offset_im, precision);
         }
         self.perturbation_dirty = true;
     }
@@ -429,25 +408,24 @@ impl Mandelbrot {
 
             if self.high_precision_position.is_none() {
                 let precision = required_precision_bits(self.zoom.x);
-                self.high_precision_position = Some(HighPrecisionPosition::from_f32(
-                    self.position.x,
-                    self.position.y,
+                self.high_precision_position = Some(complex_from_f64(
+                    self.position.x as f64,
+                    self.position.y as f64,
                     precision,
                 ));
             }
 
             if let Some(hp) = &mut self.high_precision_position {
                 let needed = required_precision_bits(self.zoom.x);
-                if hp.x.precision() < needed {
-                    hp.x = hp.x.clone().with_precision(needed).value();
-                    hp.y = hp.y.clone().with_precision(needed).value();
+                if hp.precision() < needed {
+                    let (re, im) = hp.clone().into_parts();
+                    *hp = CBig::from_parts(re.with_precision(needed).value(), im.with_precision(needed).value());
                 }
             }
 
             let hp = self.high_precision_position.as_ref().unwrap();
-            let center_re = hp.x.to_f64().value();
-            let center_im = hp.y.to_f64().value();
-            let precision = hp.x.precision();
+            let [center_re, center_im] = to_f64_parts(hp);
+            let precision = hp.precision();
 
             // Try to reuse existing reference point — just update the offset
             let need_new_ref = if let Some(ref rp) = self.reference_point {
@@ -455,8 +433,7 @@ impl Mandelbrot {
                 // Converting rp and hp to f64 separately and subtracting loses precision
                 // when both are near the same value (e.g., -0.67) and the difference is
                 // tiny (e.g., 1e-33) — f64 subtraction gives 0 due to catastrophic cancellation.
-                let off_re = (&rp.re - &hp.x).to_f64().value();
-                let off_im = (&rp.im - &hp.y).to_f64().value();
+                let [off_re, off_im] = to_f64_parts(&(rp - hp));
 
                 let in_viewport = off_re.abs() < 2.0 * self.zoom.x && off_im.abs() < 2.0 * self.zoom.y;
 
@@ -531,7 +508,7 @@ impl Mandelbrot {
         if center_length >= self.max_iterations {
             // f64 says center is interior — compute HP orbit to verify
             let hp = self.high_precision_position.as_ref().unwrap();
-            let ref_center = HighPrecisionComplex::new(hp.x.clone(), hp.y.clone());
+            let ref_center = hp.clone();
             let max_delta = self.zoom.x.hypot(self.zoom.y);
             let orbit = compute_reference_orbit_with_sa(
                 &ref_center,
@@ -610,10 +587,7 @@ impl Mandelbrot {
                     }
                     let fx_hp = FBig::try_from(fx).unwrap().with_precision(precision).value();
                     let fy_hp = FBig::try_from(fy).unwrap().with_precision(precision).value();
-                    let candidate = HighPrecisionComplex::new(
-                        hp.x.clone() + &fx_hp * &zoom_re_hp,
-                        hp.y.clone() + &fy_hp * &zoom_im_hp,
-                    );
+                    let candidate = hp + CBig::from_parts(&fx_hp * &zoom_re_hp, &fy_hp * &zoom_im_hp);
                     let length = test_orbit_hp(&candidate, self.max_iterations, self.bailout);
                     if length > best_length {
                         best_length = length;
@@ -629,7 +603,7 @@ impl Mandelbrot {
         let off_re_hp = FBig::try_from(best_offset.0).unwrap().with_precision(precision).value();
         let off_im_hp = FBig::try_from(best_offset.1).unwrap().with_precision(precision).value();
         let hp = self.high_precision_position.as_ref().unwrap();
-        let ref_center = HighPrecisionComplex::new(hp.x.clone() + off_re_hp, hp.y.clone() + off_im_hp);
+        let ref_center = hp + CBig::from_parts(off_re_hp, off_im_hp);
         let max_delta = (self.zoom.x + best_offset.0.abs()).hypot(self.zoom.y + best_offset.1.abs());
         let mut orbit =
             compute_reference_orbit_with_sa(&ref_center, self.max_iterations, self.bailout, max_delta, self.sa_order);

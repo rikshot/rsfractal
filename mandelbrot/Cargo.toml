@@ -19,7 +19,7 @@ image = { version = "*", default-features = false, features = [
     "png",
 ], optional = true }
 strum = { version = "*", features = ["derive"] }
-dashu = "*"
+dashu = { version = "*", features = ["serde"] }
 serde_json = "*"
 
 [dev-dependencies]
@@ -35,4 +35,8 @@ harness = false
 
 [[bench]]
 name = "rendering"
+harness = false
+
+[[bench]]
+name = "perturbation"
 harness = false

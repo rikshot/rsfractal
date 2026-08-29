@@ -294,8 +294,8 @@ impl App {
                             self.mandelbrot.position.y = (target_im + (pos_im - target_im) * zoom_factor) as f32;
 
                             if let Some(hp) = &self.mandelbrot.high_precision_position {
-                                self.mandelbrot.position.x = hp.x.to_f64().value() as f32;
-                                self.mandelbrot.position.y = hp.y.to_f64().value() as f32;
+                                let [x, y] = rsfractal_mandelbrot::perturbation::to_f64_parts(hp);
+                                (self.mandelbrot.position.x, self.mandelbrot.position.y) = (x as f32, y as f32);
                             }
                         }
                     }
