@@ -2,10 +2,7 @@ use std::collections::VecDeque;
 
 use num::complex::Complex32;
 
-use crate::{
-    mandelbrot::{Mandelbrot, rect_from_position},
-    range::Range,
-};
+use crate::{mandelbrot::Mandelbrot, range::Range};
 
 struct BitVec {
     data: Vec<u64>,
@@ -52,16 +49,16 @@ impl<'a> BoundaryScanner<'a> {
         let size = width * height;
         let queue_size = (width + height) * 2;
 
-        let rect = rect_from_position(&mandelbrot.position, &mandelbrot.zoom);
+        let [width_range, height_range, real_range, imaginary_range] = mandelbrot.ranges();
 
         Self {
             mandelbrot,
             start,
             end,
-            width_range: Range::new(0.0, mandelbrot.width as f32),
-            height_range: Range::new(0.0, mandelbrot.height as f32),
-            real_range: Range::new(rect.start.x, rect.end.x),
-            imaginary_range: Range::new(rect.start.y, rect.end.y),
+            width_range,
+            height_range,
+            real_range,
+            imaginary_range,
             data: vec![0; size],
             queued: BitVec::new(size),
             loaded: BitVec::new(size),

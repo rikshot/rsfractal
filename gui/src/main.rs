@@ -89,11 +89,7 @@ impl App {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        let dir = format!("debug_dump_{timestamp}");
-        self.debug_dump_to(&dir);
-    }
-
-    fn debug_dump_to(&mut self, dir: &str) {
+        let dir = &format!("debug_dump_{timestamp}");
         std::fs::create_dir_all(dir).unwrap();
 
         let json = serde_json::to_string_pretty(&self.mandelbrot).unwrap();

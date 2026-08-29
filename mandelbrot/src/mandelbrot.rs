@@ -1,4 +1,3 @@
-use std::fmt::Debug;
 use std::sync::Arc;
 
 use colorgrad::{CatmullRomGradient, Color, Gradient, GradientBuilder};
@@ -127,7 +126,7 @@ impl Mandelbrot {
 
     fn build_fast_lut(&self) -> Vec<[u8; 4]> {
         (0..self.max_iterations)
-            .map(|i| self.color(None, i).to_rgba8())
+            .map(|i| self.color_at(self.exponential(i as f32)).to_rgba8())
             .collect()
     }
 
@@ -149,12 +148,7 @@ impl Mandelbrot {
                 );
 
                 let (z, iterations) = self.iterate(&c);
-                if iterations < self.max_iterations {
-                    let s = self.exponential(self.smooth(&z, iterations));
-                    pixel.copy_from_slice(&Self::sample_lut(&lut, s));
-                } else {
-                    pixel.copy_from_slice(&[0, 0, 0, 0xFF]);
-                }
+                pixel.copy_from_slice(&self.shade(&lut, z.norm_sqr(), iterations));
             })
     }
 
@@ -199,7 +193,7 @@ impl Mandelbrot {
         if Self::is_interior(c) {
             (Complex32::ZERO, self.max_iterations)
         } else {
-            unsafe { self.iterate_inner(c) }
+            self.iterate_inner(c)
         }
     }
 
@@ -226,52 +220,50 @@ impl Mandelbrot {
     }
 
     #[cfg(all(target_family = "wasm", target_feature = "simd128"))]
-    pub(crate) unsafe fn iterate_inner(&self, c: &Complex32) -> (Complex32, usize) {
+    pub(crate) fn iterate_inner(&self, c: &Complex32) -> (Complex32, usize) {
         use core::arch::wasm32::*;
-        {
-            // Pack complex into lower 2 lanes of v128: [re, im, 0, 0]
-            let c = f32x4(c.re, c.im, 0.0, 0.0);
-            let mut z = f32x4_splat(0.0);
-            let mut iterations = 0;
-            let mut old = f32x4_splat(0.0);
-            let mut period = 0;
-            loop {
-                // z*z: (re*re - im*im, 2*re*im)
-                let re = f32x4_extract_lane::<0>(z);
-                let im = f32x4_extract_lane::<1>(z);
-                let re2 = re * re;
-                let im2 = im * im;
-                z = f32x4(
-                    re2 - im2 + f32x4_extract_lane::<0>(c),
-                    2.0 * re * im + f32x4_extract_lane::<1>(c),
-                    0.0,
-                    0.0,
-                );
+        // Pack complex into lower 2 lanes of v128: [re, im, 0, 0]
+        let c = f32x4(c.re, c.im, 0.0, 0.0);
+        let mut z = f32x4_splat(0.0);
+        let mut iterations = 0;
+        let mut old = f32x4_splat(0.0);
+        let mut period = 0;
+        loop {
+            // z*z: (re*re - im*im, 2*re*im)
+            let re = f32x4_extract_lane::<0>(z);
+            let im = f32x4_extract_lane::<1>(z);
+            let re2 = re * re;
+            let im2 = im * im;
+            z = f32x4(
+                re2 - im2 + f32x4_extract_lane::<0>(c),
+                2.0 * re * im + f32x4_extract_lane::<1>(c),
+                0.0,
+                0.0,
+            );
 
-                if f32x4_extract_lane::<0>(z) == f32x4_extract_lane::<0>(old)
-                    && f32x4_extract_lane::<1>(z) == f32x4_extract_lane::<1>(old)
-                {
-                    let result = Complex32::new(f32x4_extract_lane::<0>(z), f32x4_extract_lane::<1>(z));
-                    break (result, self.max_iterations);
-                }
+            if f32x4_extract_lane::<0>(z) == f32x4_extract_lane::<0>(old)
+                && f32x4_extract_lane::<1>(z) == f32x4_extract_lane::<1>(old)
+            {
+                let result = Complex32::new(f32x4_extract_lane::<0>(z), f32x4_extract_lane::<1>(z));
+                break (result, self.max_iterations);
+            }
 
-                iterations += 1;
-                period += 1;
-                if period > self.period_length {
-                    period = 0;
-                    old = z;
-                }
+            iterations += 1;
+            period += 1;
+            if period > self.period_length {
+                period = 0;
+                old = z;
+            }
 
-                if re2 + im2 >= self.bailout || iterations >= self.max_iterations {
-                    let result = Complex32::new(f32x4_extract_lane::<0>(z), f32x4_extract_lane::<1>(z));
-                    break (result, iterations);
-                }
+            if re2 + im2 >= self.bailout || iterations >= self.max_iterations {
+                let result = Complex32::new(f32x4_extract_lane::<0>(z), f32x4_extract_lane::<1>(z));
+                break (result, iterations);
             }
         }
     }
 
     #[cfg(all(target_arch = "aarch64", target_feature = "fcma"))]
-    pub(crate) unsafe fn iterate_inner(&self, c: &Complex32) -> (Complex32, usize) {
+    pub(crate) fn iterate_inner(&self, c: &Complex32) -> (Complex32, usize) {
         use core::arch::aarch64::*;
         use core::mem::transmute;
         unsafe {
@@ -348,13 +340,22 @@ impl Mandelbrot {
         }
     }
 
-    fn smooth(&self, z: &Complex32, iterations: usize) -> f32 {
+    /// Fractional iteration count from the escape magnitude. Both render paths
+    /// already hold |z|², so this takes the squared norm rather than z itself.
+    fn smooth(&self, norm_sq: f32, iterations: usize) -> f32 {
+        let zn = f32::ln(norm_sq) / 2.0;
+        let nu = f32::ln(zn / std::f32::consts::LN_2) / std::f32::consts::LN_2;
+        (iterations + 1) as f32 - nu
+    }
+
+    /// Colour for one pixel: interior points are opaque black, escaped points
+    /// are sampled from the palette LUT at their smoothed iteration count.
+    fn shade(&self, lut: &[[u8; 4]], norm_sq: f32, iterations: usize) -> [u8; 4] {
         if iterations < self.max_iterations {
-            let zn = f32::ln(z.norm_sqr()) / 2.0;
-            let nu = f32::ln(zn / std::f32::consts::LN_2) / std::f32::consts::LN_2;
-            return (iterations + 1) as f32 - nu;
+            Self::sample_lut(lut, self.exponential(self.smooth(norm_sq, iterations)))
+        } else {
+            [0, 0, 0, 0xFF]
         }
-        iterations as f32
     }
 
     fn exponential(&self, iterations: f32) -> f32 {
@@ -375,15 +376,6 @@ impl Mandelbrot {
                 Color::from_lcha(l, c, h, 1.0)
             }
         }
-    }
-
-    fn color(&self, z: Option<&Complex32>, iterations: usize) -> Color {
-        let smooth = if let Some(z) = z {
-            self.smooth(z, iterations)
-        } else {
-            iterations as f32
-        };
-        self.color_at(self.exponential(smooth))
     }
 }
 
@@ -406,24 +398,17 @@ impl Mandelbrot {
                 return;
             }
 
-            if self.high_precision_position.is_none() {
-                let precision = required_precision_bits(self.zoom.x);
-                self.high_precision_position = Some(complex_from_f64(
-                    self.position.x as f64,
-                    self.position.y as f64,
-                    precision,
-                ));
+            let needed = required_precision_bits(self.zoom.x);
+            let position = &self.position;
+            let hp = self
+                .high_precision_position
+                .get_or_insert_with(|| complex_from_f64(position.x as f64, position.y as f64, needed));
+            if hp.precision() < needed {
+                // Widening is exact, so raising the cap as we zoom keeps the value.
+                let (re, im) = hp.clone().into_parts();
+                *hp = CBig::from_parts(re.with_precision(needed).value(), im.with_precision(needed).value());
             }
-
-            if let Some(hp) = &mut self.high_precision_position {
-                let needed = required_precision_bits(self.zoom.x);
-                if hp.precision() < needed {
-                    let (re, im) = hp.clone().into_parts();
-                    *hp = CBig::from_parts(re.with_precision(needed).value(), im.with_precision(needed).value());
-                }
-            }
-
-            let hp = self.high_precision_position.as_ref().unwrap();
+            let hp = &*hp;
             let [center_re, center_im] = to_f64_parts(hp);
             let precision = hp.precision();
 
@@ -496,6 +481,24 @@ impl Mandelbrot {
         }
     }
 
+    /// Honour a caller-supplied SA skip cap by refitting — see `update_perturbation_state`.
+    fn cap_sa_skip(&self, orbit: &mut ReferenceOrbit, max_delta: f64, max_skip: Option<usize>) {
+        if let Some(cap) = max_skip
+            && orbit
+                .sa_coefficients
+                .as_ref()
+                .is_some_and(|sa| sa.skip_iterations > cap)
+        {
+            orbit.sa_coefficients = recompute_sa(orbit, max_delta, self.sa_order, Some(cap));
+        }
+    }
+
+    fn set_reference(&mut self, orbit: ReferenceOrbit, offset: (f64, f64), point: CBig) {
+        self.reference_orbit = Some(Arc::new(orbit));
+        self.reference_offset = offset;
+        self.reference_point = Some(point);
+    }
+
     fn find_and_compute_reference(
         &mut self,
         center_re: f64,
@@ -517,28 +520,17 @@ impl Mandelbrot {
                 max_delta,
                 self.sa_order,
             );
+            let mut orbit = orbit;
             if orbit.escape_iteration >= self.max_iterations {
                 // Confirmed interior in HP — use directly
-                let mut orbit = orbit;
-                if let Some(cap) = max_skip
-                    && orbit
-                        .sa_coefficients
-                        .as_ref()
-                        .is_some_and(|sa| sa.skip_iterations > cap)
-                {
-                    orbit.sa_coefficients = recompute_sa(&orbit, max_delta, self.sa_order, Some(cap));
-                }
-                self.reference_orbit = Some(Arc::new(orbit));
-                self.reference_offset = (0.0, 0.0);
-                self.reference_point = Some(ref_center);
+                self.cap_sa_skip(&mut orbit, max_delta, max_skip);
+                self.set_reference(orbit, (0.0, 0.0), ref_center);
                 return;
             }
             // f64 was wrong — HP orbit escapes. Update best_length to HP reality
             // and continue searching for a truly non-escaping reference.
             center_length = orbit.escape_iteration;
-            self.reference_orbit = Some(Arc::new(orbit));
-            self.reference_offset = (0.0, 0.0);
-            self.reference_point = Some(ref_center);
+            self.set_reference(orbit, (0.0, 0.0), ref_center);
         }
 
         let mut best_offset = (0.0, 0.0);
@@ -607,18 +599,8 @@ impl Mandelbrot {
         let max_delta = (self.zoom.x + best_offset.0.abs()).hypot(self.zoom.y + best_offset.1.abs());
         let mut orbit =
             compute_reference_orbit_with_sa(&ref_center, self.max_iterations, self.bailout, max_delta, self.sa_order);
-        // Honour the caller's skip cap — see update_perturbation_state.
-        if let Some(cap) = max_skip
-            && orbit
-                .sa_coefficients
-                .as_ref()
-                .is_some_and(|sa| sa.skip_iterations > cap)
-        {
-            orbit.sa_coefficients = recompute_sa(&orbit, max_delta, self.sa_order, Some(cap));
-        }
-        self.reference_orbit = Some(Arc::new(orbit));
-        self.reference_offset = (best_offset.0, best_offset.1);
-        self.reference_point = Some(ref_center);
+        self.cap_sa_skip(&mut orbit, max_delta, max_skip);
+        self.set_reference(orbit, best_offset, ref_center);
     }
 
     fn render_smooth_perturbation(&self, pixels: &mut [u8], orbit: &ReferenceOrbit) {
@@ -631,7 +613,6 @@ impl Mandelbrot {
         let width = self.width;
         let height = self.height;
         let max_iterations = self.max_iterations;
-        let exponent = self.exponent;
 
         pixels
             .par_chunks_exact_mut(4)
@@ -645,17 +626,7 @@ impl Mandelbrot {
                 let dc_im = (py / height as f64 * 2.0 - 1.0) * zoom_y - ref_off_im;
 
                 let (norm_sq, iterations) = iterate_perturbation(orbit, dc_re, dc_im, max_iterations, bailout);
-
-                if iterations < max_iterations {
-                    let norm_sq_f32 = norm_sq as f32;
-                    let zn = norm_sq_f32.ln() / 2.0;
-                    let nu = f32::ln(zn / std::f32::consts::LN_2) / std::f32::consts::LN_2;
-                    let smooth = (iterations + 1) as f32 - nu;
-                    let s = f32::powf(smooth / max_iterations as f32, exponent);
-                    pixel.copy_from_slice(&Self::sample_lut(&lut, s));
-                } else {
-                    pixel.copy_from_slice(&[0, 0, 0, 0xFF]);
-                }
+                pixel.copy_from_slice(&self.shade(&lut, norm_sq as f32, iterations));
             });
     }
 }

@@ -48,15 +48,21 @@ pub struct SACoefficients {
     pub skip_iterations: usize,
 }
 
-/// HP orbit test — returns the iteration at which escape occurs (or max_iterations if none).
-/// Slower than f64 but works at any zoom depth.
-pub fn test_orbit_hp(c: &CBig, max_iterations: usize, bailout: f32) -> usize {
+/// Seed for an orbit at `c`'s precision: z = 0, plus the bailout lifted to a
+/// comparable `FBig`.
+fn orbit_start(c: &CBig, bailout: f32) -> (CBig, FBig) {
     let precision = c.precision();
-    let bailout_big: FBig = FBig::try_from(bailout as f64)
+    let bailout_big = FBig::try_from(bailout as f64)
         .unwrap()
         .with_precision(precision)
         .value();
-    let mut z = complex_from_f64(0.0, 0.0, precision);
+    (complex_from_f64(0.0, 0.0, precision), bailout_big)
+}
+
+/// HP orbit test — returns the iteration at which escape occurs (or max_iterations if none).
+/// Slower than f64 but works at any zoom depth.
+pub fn test_orbit_hp(c: &CBig, max_iterations: usize, bailout: f32) -> usize {
+    let (mut z, bailout_big) = orbit_start(c, bailout);
     for i in 0..max_iterations {
         z = z.sqr() + c;
         if norm_sqr(&z) > bailout_big {
@@ -93,8 +99,7 @@ pub fn needs_perturbation(zoom_x: f64, width: usize) -> bool {
 
 pub fn required_precision_bits(zoom_x: f64) -> usize {
     let log2_zoom = -(zoom_x.ln() / std::f64::consts::LN_2);
-    let bits = log2_zoom.max(0.0) as usize + 64;
-    bits.max(64)
+    log2_zoom.max(0.0) as usize + 64
 }
 
 /// Compute SA coefficients from orbit values using the scaled recurrence.
@@ -209,12 +214,7 @@ pub fn compute_reference_orbit_with_sa(
     max_delta: f64,
     sa_order: usize,
 ) -> ReferenceOrbit {
-    let precision = center.precision();
-    let bailout_big: FBig = FBig::try_from(bailout as f64)
-        .unwrap()
-        .with_precision(precision)
-        .value();
-    let mut z = complex_from_f64(0.0, 0.0, precision);
+    let (mut z, bailout_big) = orbit_start(center, bailout);
 
     let mut values = Vec::with_capacity(max_iterations);
     let mut escape_iteration = max_iterations;
@@ -474,9 +474,7 @@ mod tests {
 
         let mut d_re = 0.0;
         let mut d_im = 0.0;
-        for n in 0..sa.skip_iterations {
-            let z_re = orbit.values[n][0];
-            let z_im = orbit.values[n][1];
+        for &[z_re, z_im] in orbit.values.iter().take(sa.skip_iterations) {
             let new_d_re = 2.0 * (z_re * d_re - z_im * d_im) + d_re * d_re - d_im * d_im + dc_re;
             let new_d_im = 2.0 * (z_re * d_im + z_im * d_re) + 2.0 * d_re * d_im + dc_im;
             d_re = new_d_re;
@@ -566,10 +564,7 @@ mod tests {
         let mut d_re = 0.0;
         let mut d_im = 0.0;
 
-        for n in 0..orbit.values.len().min(50) {
-            let ref_re = orbit.values[n][0];
-            let ref_im = orbit.values[n][1];
-
+        for (n, &[ref_re, ref_im]) in orbit.values.iter().enumerate().take(50) {
             let full_re = ref_re + d_re;
             let full_im = ref_im + d_im;
             let err = ((full_re - z_re).powi(2) + (full_im - z_im).powi(2)).sqrt();
@@ -707,10 +702,7 @@ mod tests {
 
         let mut z_re = 0.0;
         let mut z_im = 0.0;
-        for i in 0..50.min(orbit.values.len()) {
-            let ref_re = orbit.values[i][0];
-            let ref_im = orbit.values[i][1];
-
+        for (i, &[ref_re, ref_im]) in orbit.values.iter().enumerate().take(50) {
             let err = ((ref_re - z_re).powi(2) + (ref_im - z_im).powi(2)).sqrt();
             assert!(
                 err < 1e-10,
@@ -718,7 +710,7 @@ mod tests {
             );
 
             let new_re = z_re * z_re - z_im * z_im - 0.5;
-            z_im = 2.0 * z_re * z_im;
+            z_im *= 2.0 * z_re;
             z_re = new_re;
         }
     }

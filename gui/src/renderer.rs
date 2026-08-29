@@ -118,6 +118,141 @@ impl PerturbationParams {
     }
 }
 
+/// All three pipelines draw a full-screen triangle with identical fixed-function
+/// state; only the shader module and its bind group layout differ.
+fn fullscreen_pipeline(
+    device: &wgpu::Device,
+    module: &wgpu::ShaderModule,
+    bind_group_layout: &wgpu::BindGroupLayout,
+    texture_format: wgpu::TextureFormat,
+) -> wgpu::RenderPipeline {
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: None,
+        bind_group_layouts: &[Some(bind_group_layout)],
+        immediate_size: 0,
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: None,
+        layout: Some(&layout),
+        vertex: wgpu::VertexState {
+            module,
+            entry_point: Some("vs_main"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module,
+            entry_point: Some("fs_main"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: texture_format,
+                blend: Some(wgpu::BlendState {
+                    color: wgpu::BlendComponent::REPLACE,
+                    alpha: wgpu::BlendComponent::REPLACE,
+                }),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        cache: None,
+        multiview_mask: None,
+    })
+}
+
+/// Clears the target and draws one full-screen triangle through `pipeline`.
+fn draw_fullscreen(
+    encoder: &mut wgpu::CommandEncoder,
+    target: &wgpu::TextureView,
+    pipeline: &wgpu::RenderPipeline,
+    bind_group: &wgpu::BindGroup,
+    clip_rect: (u32, u32, u32, u32),
+) {
+    let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: target,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                store: wgpu::StoreOp::Store,
+            },
+            depth_slice: None,
+        })],
+        ..Default::default()
+    });
+    rpass.set_pipeline(pipeline);
+    rpass.set_bind_group(0, bind_group, &[]);
+    rpass.set_scissor_rect(clip_rect.0, clip_rect.1, clip_rect.2, clip_rect.3);
+    rpass.draw(0..3, 0..1);
+}
+
+/// Fractal shader bindings: params uniform, coloring LUT, sampler.
+fn make_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    params: &wgpu::Buffer,
+    coloring: &wgpu::TextureView,
+    sampler: &wgpu::Sampler,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: params.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(coloring),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    })
+}
+
+/// The fractal bindings plus the orbit and SA storage buffers.
+fn make_perturbation_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    params: &wgpu::Buffer,
+    coloring: &wgpu::TextureView,
+    sampler: &wgpu::Sampler,
+    orbit: &wgpu::Buffer,
+    sa: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: params.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(coloring),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: orbit.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: sa.as_entire_binding(),
+            },
+        ],
+    })
+}
+
 fn bake_coloring_data(mandelbrot: &Mandelbrot) -> Vec<u8> {
     let mut data = vec![0; (COLORING_SIZE * 4) as usize];
     for i in 0..COLORING_SIZE {
@@ -167,7 +302,6 @@ fn upload_coloring_texture(device: &wgpu::Device, queue: &wgpu::Queue, data: &[u
     texture
 }
 
-#[allow(dead_code)]
 pub(crate) struct MandelbrotRenderer {
     params_buffer: wgpu::Buffer,
     coloring_texture: wgpu::Texture,
@@ -258,59 +392,15 @@ impl MandelbrotRenderer {
             ],
         });
 
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
-            layout: &bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: params_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&coloring_texture_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&sampler),
-                },
-            ],
-        });
+        let bind_group = make_bind_group(
+            device,
+            &bind_group_layout,
+            &params_buffer,
+            &coloring_texture_view,
+            &sampler,
+        );
 
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: None,
-            bind_group_layouts: &[Some(&bind_group_layout)],
-            immediate_size: 0,
-        });
-
-        let render_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: None,
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: Some("vs_main"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some("fs_main"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: texture_format,
-                    blend: Some(wgpu::BlendState {
-                        color: wgpu::BlendComponent::REPLACE,
-                        alpha: wgpu::BlendComponent::REPLACE,
-                    }),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            cache: None,
-            multiview_mask: None,
-        });
+        let render_pipeline = fullscreen_pipeline(device, &module, &bind_group_layout, texture_format);
 
         let perturbation_params_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: None,
@@ -370,45 +460,13 @@ impl MandelbrotRenderer {
             ],
         });
 
-        let perturbation_pipeline = {
-            let perturbation_shader = wgpu::include_wgsl!("perturbation.wgsl");
-            let perturbation_module = device.create_shader_module(perturbation_shader);
-
-            let perturbation_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: None,
-                bind_group_layouts: &[Some(&perturbation_bind_group_layout)],
-                immediate_size: 0,
-            });
-
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: None,
-                layout: Some(&perturbation_pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &perturbation_module,
-                    entry_point: Some("vs_main"),
-                    compilation_options: Default::default(),
-                    buffers: &[],
-                },
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &perturbation_module,
-                    entry_point: Some("fs_main"),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: texture_format,
-                        blend: Some(wgpu::BlendState {
-                            color: wgpu::BlendComponent::REPLACE,
-                            alpha: wgpu::BlendComponent::REPLACE,
-                        }),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                cache: None,
-                multiview_mask: None,
-            })
-        };
+        let perturbation_module = device.create_shader_module(wgpu::include_wgsl!("perturbation.wgsl"));
+        let perturbation_pipeline = fullscreen_pipeline(
+            device,
+            &perturbation_module,
+            &perturbation_bind_group_layout,
+            texture_format,
+        );
 
         let blit_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Linear,
@@ -436,41 +494,8 @@ impl MandelbrotRenderer {
                 },
             ],
         });
-        let blit_shader = wgpu::include_wgsl!("blit.wgsl");
-        let blit_module = device.create_shader_module(blit_shader);
-        let blit_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: None,
-            bind_group_layouts: &[Some(&blit_bind_group_layout)],
-            immediate_size: 0,
-        });
-        let blit_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: None,
-            layout: Some(&blit_pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &blit_module,
-                entry_point: Some("vs_main"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &blit_module,
-                entry_point: Some("fs_main"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: texture_format,
-                    blend: Some(wgpu::BlendState {
-                        color: wgpu::BlendComponent::REPLACE,
-                        alpha: wgpu::BlendComponent::REPLACE,
-                    }),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            cache: None,
-            multiview_mask: None,
-        });
+        let blit_module = device.create_shader_module(wgpu::include_wgsl!("blit.wgsl"));
+        let blit_pipeline = fullscreen_pipeline(device, &blit_module, &blit_bind_group_layout, texture_format);
 
         Self {
             params_buffer,
@@ -494,56 +519,37 @@ impl MandelbrotRenderer {
         }
     }
 
+    fn build_perturbation_bind_group(
+        &self,
+        device: &wgpu::Device,
+        orbit: &wgpu::Buffer,
+        sa: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        make_perturbation_bind_group(
+            device,
+            &self.perturbation_bind_group_layout,
+            &self.perturbation_params_buffer,
+            &self.coloring_texture_view,
+            &self.sampler,
+            orbit,
+            sa,
+        )
+    }
+
     pub(crate) fn update_coloring(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, mandelbrot: &Mandelbrot) {
         let data = bake_coloring_data(mandelbrot);
         self.coloring_texture = upload_coloring_texture(device, queue, &data);
         self.coloring_texture_view = self.coloring_texture.create_view(&Default::default());
-        self.bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
-            layout: &self.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.params_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&self.coloring_texture_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
-                },
-            ],
-        });
+        self.bind_group = make_bind_group(
+            device,
+            &self.bind_group_layout,
+            &self.params_buffer,
+            &self.coloring_texture_view,
+            &self.sampler,
+        );
 
         if let (Some(orbit_buffer), Some(sa_buffer)) = (&self.reference_orbit_buffer, &self.sa_coefficient_buffer) {
-            self.perturbation_bind_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: None,
-                layout: &self.perturbation_bind_group_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: self.perturbation_params_buffer.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&self.coloring_texture_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Sampler(&self.sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: orbit_buffer.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: sa_buffer.as_entire_binding(),
-                    },
-                ],
-            }));
+            self.perturbation_bind_group = Some(self.build_perturbation_bind_group(device, orbit_buffer, sa_buffer));
         }
     }
 
@@ -564,22 +570,13 @@ impl MandelbrotRenderer {
         render_target: &wgpu::TextureView,
         clip_rect: (u32, u32, u32, u32),
     ) {
-        let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: render_target,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                    store: wgpu::StoreOp::Store,
-                },
-                depth_slice: None,
-            })],
-            ..Default::default()
-        });
-        rpass.set_pipeline(&self.render_pipeline);
-        rpass.set_bind_group(0, &self.bind_group, &[]);
-        rpass.set_scissor_rect(clip_rect.0, clip_rect.1, clip_rect.2, clip_rect.3);
-        rpass.draw(0..3, 0..1);
+        draw_fullscreen(
+            encoder,
+            render_target,
+            &self.render_pipeline,
+            &self.bind_group,
+            clip_rect,
+        );
     }
 
     pub(crate) fn update_perturbation(&mut self, device: &wgpu::Device, orbit: &ReferenceOrbit) {
@@ -601,32 +598,7 @@ impl MandelbrotRenderer {
             usage: wgpu::BufferUsages::STORAGE,
         });
 
-        self.perturbation_bind_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
-            layout: &self.perturbation_bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.perturbation_params_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&self.coloring_texture_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: orbit_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: sa_buffer.as_entire_binding(),
-                },
-            ],
-        }));
+        self.perturbation_bind_group = Some(self.build_perturbation_bind_group(device, &orbit_buffer, &sa_buffer));
 
         self.reference_orbit_buffer = Some(orbit_buffer);
         self.sa_coefficient_buffer = Some(sa_buffer);
@@ -650,22 +622,13 @@ impl MandelbrotRenderer {
         clip_rect: (u32, u32, u32, u32),
     ) {
         if let Some(bind_group) = &self.perturbation_bind_group {
-            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: render_target,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                    depth_slice: None,
-                })],
-                ..Default::default()
-            });
-            rpass.set_pipeline(&self.perturbation_pipeline);
-            rpass.set_bind_group(0, bind_group, &[]);
-            rpass.set_scissor_rect(clip_rect.0, clip_rect.1, clip_rect.2, clip_rect.3);
-            rpass.draw(0..3, 0..1);
+            draw_fullscreen(
+                encoder,
+                render_target,
+                &self.perturbation_pipeline,
+                bind_group,
+                clip_rect,
+            );
         }
     }
 
