@@ -3210,7 +3210,6 @@ dependencies = [
 name = "rsfractal-mandelbrot"
 version = "0.1.0"
 dependencies = [
- "bytemuck",
  "colorgrad",
  "dashu",
  "divan",

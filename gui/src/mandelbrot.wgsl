@@ -6,21 +6,19 @@ fn vs_main(@builtin(vertex_index) vertex_index: u32) -> @builtin(position) vec4f
     return vec4f(positions[vertex_index], 0.0, 1.0);
 }
 
-struct Range {
-    min: f32,
-    max: f32
-}
-
-fn scale(input: Range, value: f32, output: Range) -> f32 {
-    let input_size = abs(input.max - input.min);
-    let output_size = abs(output.max - output.min);
-    return (input.max * output.min - input.min * output.max + value * output_size) / input_size;
+// Ranges are (min, max) vectors rather than a struct: a struct member in a
+// uniform is quantised to 16 bytes and forces the member after it out too, so
+// nesting one here would cost padding on both sides.
+fn scale(input: vec2f, value: f32, output: vec2f) -> f32 {
+    let input_size = abs(input.y - input.x);
+    let output_size = abs(output.y - output.x);
+    return (input.y * output.x - input.x * output.y + value * output_size) / input_size;
 }
 
 struct Params {
-    real_range: Range,
-    @align(16) imaginary_range: Range,
-    @align(16) viewport: vec2f,
+    real_range: vec2f,
+    imaginary_range: vec2f,
+    viewport: vec2f,
     bailout: f32,
     max_iterations: u32,
     exponent: f32,
@@ -37,8 +35,8 @@ var color_sampler: sampler;
 
 @fragment
 fn fs_main(@builtin(position) input: vec4f) -> @location(0) vec4f {
-    let c_re = scale(Range(0.0, params.viewport.x), input.x, params.real_range);
-    let c_im = scale(Range(0.0, params.viewport.y), input.y, params.imaginary_range);
+    let c_re = scale(vec2f(0.0, params.viewport.x), input.x, params.real_range);
+    let c_im = scale(vec2f(0.0, params.viewport.y), input.y, params.imaginary_range);
 
     var z_re = 0.0;
     var z_im = 0.0;

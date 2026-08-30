@@ -18,10 +18,6 @@ struct PerturbationParams {
     bla_level0: u32,
     // Exponent of the initial scale S = 2^k.
     scale_exponent: i32,
-    // Two scalars rather than a vec2u, which would need 8-byte alignment and
-    // round the struct to 56 rather than the 48 Rust reports.
-    _pad0: u32,
-    _pad1: u32,
 }
 
 @group(0) @binding(0)

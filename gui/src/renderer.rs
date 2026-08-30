@@ -2,7 +2,6 @@ use std::sync::Arc;
 
 use rsfractal_mandelbrot::mandelbrot::Mandelbrot;
 use rsfractal_mandelbrot::perturbation::ReferenceOrbit;
-use rsfractal_mandelbrot::range::Range;
 use wgpu::{self, util::DeviceExt};
 
 const COLORING_SIZE: u32 = 4096;
@@ -10,13 +9,12 @@ const COLORING_SIZE: u32 = 4096;
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
 pub(crate) struct Params {
-    real_range: Range,
-    imaginary_range: Range,
+    real_range: [f32; 2],
+    imaginary_range: [f32; 2],
     viewport: [f32; 2],
     bailout: f32,
     max_iterations: u32,
     exponent: f32,
-    _padding: [u8; 12],
 }
 
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -32,14 +30,28 @@ pub(crate) struct PerturbationParams {
     bla_levels: u32,
     bla_level0: u32,
     scale_exponent: i32,
-    _pad: [u32; 2],
+}
+
+/// A uniform struct is bound at the size WGSL rounds it up to, which is larger
+/// than the bytes Rust packs the fields into. Only the trailing gap differs, so
+/// a short write into a buffer of this size leaves nothing the shader reads.
+const fn uniform_size<T>() -> u64 {
+    (size_of::<T>() as u64).next_multiple_of(16)
 }
 
 // WGSL gives vec2f an alignment of 8, Rust gives [f32; 2] one of 4, and the two
-// layouts agree only because both vec2f members land on an 8-aligned offset.
+// layouts agree only because every vec2f member lands on an 8-aligned offset.
 // Inserting a scalar would silently desync the shader, so pin the offsets.
 const _: () = {
     use std::mem::{offset_of, size_of};
+    assert!(offset_of!(Params, real_range) == 0);
+    assert!(offset_of!(Params, imaginary_range) == 8);
+    assert!(offset_of!(Params, viewport) == 16);
+    assert!(offset_of!(Params, bailout) == 24);
+    assert!(offset_of!(Params, max_iterations) == 28);
+    assert!(offset_of!(Params, exponent) == 32);
+    assert!(size_of::<Params>() == 36);
+
     assert!(offset_of!(PerturbationParams, d_step) == 0);
     assert!(offset_of!(PerturbationParams, d_origin) == 8);
     assert!(offset_of!(PerturbationParams, bailout) == 16);
@@ -48,8 +60,7 @@ const _: () = {
     assert!(offset_of!(PerturbationParams, bla_levels) == 28);
     assert!(offset_of!(PerturbationParams, bla_level0) == 32);
     assert!(offset_of!(PerturbationParams, scale_exponent) == 36);
-    // A uniform struct is rounded up to a multiple of 16.
-    assert!(size_of::<PerturbationParams>() == 48);
+    assert!(size_of::<PerturbationParams>() == 40);
 };
 
 fn is_bgra(format: wgpu::TextureFormat) -> bool {
@@ -73,13 +84,12 @@ impl Params {
     fn from_mandelbrot(mandelbrot: &Mandelbrot, viewport_width: f32, viewport_height: f32) -> Self {
         let ranges = mandelbrot.ranges();
         Params {
-            real_range: ranges[2],
-            imaginary_range: ranges[3],
+            real_range: ranges[2].to_array(),
+            imaginary_range: ranges[3].to_array(),
             viewport: [viewport_width, viewport_height],
             bailout: mandelbrot.bailout,
             max_iterations: mandelbrot.max_iterations as u32,
             exponent: mandelbrot.exponent,
-            _padding: [0u8; 12],
         }
     }
 }
@@ -106,7 +116,6 @@ impl PerturbationParams {
             exponent: mandelbrot.exponent,
             bla_levels: bla.map_or(0, |(levels, _)| levels as u32),
             bla_level0: bla.map_or(0, |(_, level0)| level0 as u32),
-            _pad: [0; 2],
         }
     }
 }
@@ -350,10 +359,11 @@ impl MandelbrotRenderer {
         let shader = wgpu::include_wgsl!("mandelbrot.wgsl");
         let module = device.create_shader_module(shader);
 
-        let params_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let params_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
-            contents: &[0u8; std::mem::size_of::<Params>()],
+            size: uniform_size::<Params>(),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
         });
 
         let data = bake_coloring_data(mandelbrot);
@@ -376,7 +386,7 @@ impl MandelbrotRenderer {
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(std::mem::size_of::<Params>() as u64),
+                        min_binding_size: wgpu::BufferSize::new(uniform_size::<Params>()),
                     },
                     count: None,
                 },
@@ -409,10 +419,11 @@ impl MandelbrotRenderer {
 
         let render_pipeline = fullscreen_pipeline(device, &module, &bind_group_layout, texture_format);
 
-        let perturbation_params_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let perturbation_params_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
-            contents: &[0u8; std::mem::size_of::<PerturbationParams>()],
+            size: uniform_size::<PerturbationParams>(),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
         });
 
         let perturbation_bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -424,7 +435,7 @@ impl MandelbrotRenderer {
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(std::mem::size_of::<PerturbationParams>() as u64),
+                        min_binding_size: wgpu::BufferSize::new(uniform_size::<PerturbationParams>()),
                     },
                     count: None,
                 },

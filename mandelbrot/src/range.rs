@@ -1,21 +1,19 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable, Serialize, Deserialize)]
-#[repr(C)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 pub struct Range {
     min: f32,
     max: f32,
-    #[serde(skip, default)]
-    _padding: [f32; 2],
 }
 
 impl Range {
     pub fn new(min: f32, max: f32) -> Self {
-        Self {
-            min,
-            max,
-            _padding: [0.0; 2],
-        }
+        Self { min, max }
+    }
+
+    /// `(min, max)`, the form the shaders take a range in.
+    pub fn to_array(self) -> [f32; 2] {
+        [self.min, self.max]
     }
 
     pub fn scale(input: &Self, value: f32, output: &Self) -> f32 {
