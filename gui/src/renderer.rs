@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use rsfractal_mandelbrot::mandelbrot::Mandelbrot;
 use rsfractal_mandelbrot::perturbation::ReferenceOrbit;
 use rsfractal_mandelbrot::range::Range;
@@ -20,19 +22,35 @@ pub(crate) struct Params {
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
 pub(crate) struct PerturbationParams {
-    viewport: [f32; 2],
-    zoom: [f32; 2],
-    reference_offset: [f32; 2],
-    center: [f32; 2],
+    /// `d = pixel * step + origin`, pre-divided by the initial scale
+    /// `2^scale_exponent` so both terms stay of order one at any depth.
+    d_step: [f32; 2],
+    d_origin: [f32; 2],
     bailout: f32,
     max_iterations: u32,
-    orbit_length: u32,
     exponent: f32,
-    skip_iterations: u32,
-    num_sa_terms: u32,
-    sa_zoom_norm: [f32; 2],
-    sa_ref_offset_norm: [f32; 2],
+    bla_levels: u32,
+    bla_level0: u32,
+    scale_exponent: i32,
+    _pad: [u32; 2],
 }
+
+// WGSL gives vec2f an alignment of 8, Rust gives [f32; 2] one of 4, and the two
+// layouts agree only because both vec2f members land on an 8-aligned offset.
+// Inserting a scalar would silently desync the shader, so pin the offsets.
+const _: () = {
+    use std::mem::{offset_of, size_of};
+    assert!(offset_of!(PerturbationParams, d_step) == 0);
+    assert!(offset_of!(PerturbationParams, d_origin) == 8);
+    assert!(offset_of!(PerturbationParams, bailout) == 16);
+    assert!(offset_of!(PerturbationParams, max_iterations) == 20);
+    assert!(offset_of!(PerturbationParams, exponent) == 24);
+    assert!(offset_of!(PerturbationParams, bla_levels) == 28);
+    assert!(offset_of!(PerturbationParams, bla_level0) == 32);
+    assert!(offset_of!(PerturbationParams, scale_exponent) == 36);
+    // A uniform struct is rounded up to a multiple of 16.
+    assert!(size_of::<PerturbationParams>() == 48);
+};
 
 fn is_bgra(format: wgpu::TextureFormat) -> bool {
     matches!(
@@ -67,53 +85,28 @@ impl Params {
 }
 
 impl PerturbationParams {
-    fn from_mandelbrot(mandelbrot: &Mandelbrot, viewport_width: f32, viewport_height: f32) -> Self {
-        let orbit_length = mandelbrot
-            .reference_orbit
-            .as_ref()
-            .map(|o| o.escape_iteration.min(mandelbrot.max_iterations))
-            .unwrap_or(0) as u32;
-
-        let (skip_iterations, num_sa_terms, sa_scale) = mandelbrot
-            .reference_orbit
-            .as_ref()
-            .and_then(|o| o.sa_coefficients.as_ref())
-            .map(|sa| (sa.skip_iterations as u32, sa.coefficients.len() as u32, sa.scale))
-            .unwrap_or((0, 0, 1.0));
-
-        let sa_zoom_norm = if sa_scale > 0.0 {
-            [
-                (mandelbrot.zoom.x / sa_scale) as f32,
-                (mandelbrot.zoom.y / sa_scale) as f32,
-            ]
-        } else {
-            [0.0, 0.0]
-        };
-        let sa_ref_offset_norm = if sa_scale > 0.0 {
-            [
-                (mandelbrot.reference_offset.0 / sa_scale) as f32,
-                (mandelbrot.reference_offset.1 / sa_scale) as f32,
-            ]
-        } else {
-            [0.0, 0.0]
-        };
+    /// `bla` is the uploaded table's `(levels, level-0 entry count)`, or `None`
+    /// when nothing is bound — the shader then takes every iteration exactly.
+    fn from_mandelbrot(
+        mandelbrot: &Mandelbrot,
+        viewport_width: f32,
+        viewport_height: f32,
+        bla: Option<(usize, usize)>,
+    ) -> Self {
+        // Shared with the CPU path, so the two cannot disagree about where a
+        // pixel is or how the correction is scaled.
+        let basis = mandelbrot.perturbation_basis(viewport_width as f64, viewport_height as f64);
 
         PerturbationParams {
-            viewport: [viewport_width, viewport_height],
-            zoom: [mandelbrot.zoom.x as f32, mandelbrot.zoom.y as f32],
-            reference_offset: [
-                mandelbrot.reference_offset.0 as f32,
-                mandelbrot.reference_offset.1 as f32,
-            ],
-            center: [mandelbrot.position.x, mandelbrot.position.y],
+            d_step: basis.d_step,
+            d_origin: basis.d_origin,
+            scale_exponent: basis.scale_exponent,
             bailout: mandelbrot.bailout,
             max_iterations: mandelbrot.max_iterations as u32,
-            orbit_length,
             exponent: mandelbrot.exponent,
-            skip_iterations,
-            num_sa_terms,
-            sa_zoom_norm,
-            sa_ref_offset_norm,
+            bla_levels: bla.map_or(0, |(levels, _)| levels as u32),
+            bla_level0: bla.map_or(0, |(_, level0)| level0 as u32),
+            _pad: [0; 2],
         }
     }
 }
@@ -222,8 +215,7 @@ fn make_perturbation_bind_group(
     params: &wgpu::Buffer,
     coloring: &wgpu::TextureView,
     sampler: &wgpu::Sampler,
-    orbit: &wgpu::Buffer,
-    sa: &wgpu::Buffer,
+    buffers: &PerturbationBuffers,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: None,
@@ -243,11 +235,15 @@ fn make_perturbation_bind_group(
             },
             wgpu::BindGroupEntry {
                 binding: 3,
-                resource: orbit.as_entire_binding(),
+                resource: buffers.orbit.as_entire_binding(),
             },
             wgpu::BindGroupEntry {
                 binding: 4,
-                resource: sa.as_entire_binding(),
+                resource: buffers.bla_coefficients.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: buffers.bla_radii.as_entire_binding(),
             },
         ],
     })
@@ -314,14 +310,25 @@ pub(crate) struct MandelbrotRenderer {
     perturbation_bind_group_layout: wgpu::BindGroupLayout,
     perturbation_params_buffer: wgpu::Buffer,
     perturbation_bind_group: Option<wgpu::BindGroup>,
-    reference_orbit_buffer: Option<wgpu::Buffer>,
-    sa_coefficient_buffer: Option<wgpu::Buffer>,
+    perturbation_buffers: Option<PerturbationBuffers>,
     // Render at logical resolution, then scale to surface
     offscreen: Option<OffscreenTarget>,
     blit_pipeline: wgpu::RenderPipeline,
     blit_bind_group_layout: wgpu::BindGroupLayout,
     blit_sampler: wgpu::Sampler,
     texture_format: wgpu::TextureFormat,
+}
+
+/// The orbit and its BLA table, bound together by the perturbation pipeline.
+struct PerturbationBuffers {
+    /// The orbit these were built from, so a repeat upload can be skipped and
+    /// the params can never describe a table the GPU is not holding.
+    source: Arc<ReferenceOrbit>,
+    orbit: wgpu::Buffer,
+    bla_coefficients: wgpu::Buffer,
+    bla_radii: wgpu::Buffer,
+    /// `(levels, level-0 entry count)`, or `None` for an empty table.
+    bla: Option<(usize, usize)>,
 }
 
 struct OffscreenTarget {
@@ -457,6 +464,16 @@ impl MandelbrotRenderer {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -509,8 +526,7 @@ impl MandelbrotRenderer {
             perturbation_bind_group_layout,
             perturbation_params_buffer,
             perturbation_bind_group: None,
-            reference_orbit_buffer: None,
-            sa_coefficient_buffer: None,
+            perturbation_buffers: None,
             offscreen: None,
             blit_pipeline,
             blit_bind_group_layout,
@@ -519,20 +535,14 @@ impl MandelbrotRenderer {
         }
     }
 
-    fn build_perturbation_bind_group(
-        &self,
-        device: &wgpu::Device,
-        orbit: &wgpu::Buffer,
-        sa: &wgpu::Buffer,
-    ) -> wgpu::BindGroup {
+    fn build_perturbation_bind_group(&self, device: &wgpu::Device, buffers: &PerturbationBuffers) -> wgpu::BindGroup {
         make_perturbation_bind_group(
             device,
             &self.perturbation_bind_group_layout,
             &self.perturbation_params_buffer,
             &self.coloring_texture_view,
             &self.sampler,
-            orbit,
-            sa,
+            buffers,
         )
     }
 
@@ -548,8 +558,9 @@ impl MandelbrotRenderer {
             &self.sampler,
         );
 
-        if let (Some(orbit_buffer), Some(sa_buffer)) = (&self.reference_orbit_buffer, &self.sa_coefficient_buffer) {
-            self.perturbation_bind_group = Some(self.build_perturbation_bind_group(device, orbit_buffer, sa_buffer));
+        if let Some(buffers) = &self.perturbation_buffers {
+            let bind_group = self.build_perturbation_bind_group(device, buffers);
+            self.perturbation_bind_group = Some(bind_group);
         }
     }
 
@@ -579,29 +590,42 @@ impl MandelbrotRenderer {
         );
     }
 
-    pub(crate) fn update_perturbation(&mut self, device: &wgpu::Device, orbit: &ReferenceOrbit) {
-        let orbit_values: Vec<[f32; 2]> = orbit.values.iter().map(|v| [v[0] as f32, v[1] as f32]).collect();
-        let orbit_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: None,
-            contents: bytemuck::cast_slice(&orbit_values),
-            usage: wgpu::BufferUsages::STORAGE,
-        });
-
-        let sa_coeffs: Vec<[f32; 2]> = orbit
-            .sa_coefficients
+    /// Upload `orbit` and its BLA table, unless they are already resident.
+    pub(crate) fn update_perturbation(&mut self, device: &wgpu::Device, orbit: &Arc<ReferenceOrbit>) {
+        if self
+            .perturbation_buffers
             .as_ref()
-            .map(|sa| sa.coefficients.iter().map(|c| [c[0] as f32, c[1] as f32]).collect())
-            .unwrap_or_else(|| vec![[0.0, 0.0]]);
-        let sa_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: None,
-            contents: bytemuck::cast_slice(&sa_coeffs),
-            usage: wgpu::BufferUsages::STORAGE,
-        });
+            .is_some_and(|b| Arc::ptr_eq(&b.source, orbit))
+        {
+            return;
+        }
 
-        self.perturbation_bind_group = Some(self.build_perturbation_bind_group(device, &orbit_buffer, &sa_buffer));
+        let storage = |contents: &[u8]| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: None,
+                // A zero-length storage buffer fails validation. The shader
+                // guards both cases anyway: it rejects a reference shorter than
+                // two entries, and an empty table reaches it as zero levels.
+                contents: if contents.is_empty() { &[0u8; 16] } else { contents },
+                usage: wgpu::BufferUsages::STORAGE,
+            })
+        };
 
-        self.reference_orbit_buffer = Some(orbit_buffer);
-        self.sa_coefficient_buffer = Some(sa_buffer);
+        let bla = &orbit.bla;
+        let buffers = PerturbationBuffers {
+            source: orbit.clone(),
+            orbit: storage(bytemuck::cast_slice(&orbit.values)),
+            bla_coefficients: storage(bytemuck::cast_slice(bla.coefficients())),
+            bla_radii: storage(bytemuck::cast_slice(bla.radii())),
+            bla: (bla.levels() > 0).then_some((bla.levels(), bla.level0())),
+        };
+        self.perturbation_bind_group = Some(self.build_perturbation_bind_group(device, &buffers));
+        self.perturbation_buffers = Some(buffers);
+    }
+
+    /// The table the GPU is holding, as `(levels, level-0 entry count)`.
+    pub(crate) fn uploaded_bla(&self) -> Option<(usize, usize)> {
+        self.perturbation_buffers.as_ref().and_then(|b| b.bla)
     }
 
     pub(crate) fn set_perturbation_params(
@@ -611,7 +635,8 @@ impl MandelbrotRenderer {
         viewport_width: f32,
         viewport_height: f32,
     ) {
-        let params = PerturbationParams::from_mandelbrot(mandelbrot, viewport_width, viewport_height);
+        let params =
+            PerturbationParams::from_mandelbrot(mandelbrot, viewport_width, viewport_height, self.uploaded_bla());
         queue.write_buffer(&self.perturbation_params_buffer, 0, bytemuck::bytes_of(&params));
     }
 
@@ -908,12 +933,13 @@ impl FrameRenderParams {
         logical_width: u32,
         logical_height: u32,
         cpu_pixels: Option<Vec<u8>>,
+        bla: Option<(usize, usize)>,
     ) -> Self {
         let vp_w = logical_width as f32;
         let vp_h = logical_height as f32;
 
         let params = Params::from_mandelbrot(mandelbrot, vp_w, vp_h);
-        let perturbation_params = PerturbationParams::from_mandelbrot(mandelbrot, vp_w, vp_h);
+        let perturbation_params = PerturbationParams::from_mandelbrot(mandelbrot, vp_w, vp_h, bla);
 
         Self {
             gpu_rendering,

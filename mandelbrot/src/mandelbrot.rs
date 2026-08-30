@@ -11,13 +11,60 @@ use dashu::complex::CBig;
 use dashu::float::FBig;
 
 use crate::perturbation::{
-    ReferenceOrbit, complex_from_f64, compute_reference_orbit_with_sa, iterate_perturbation, needs_perturbation,
-    recompute_sa, required_precision_bits, test_orbit_f64, test_orbit_hp, to_f64_parts,
+    BlaTable, ReferenceOrbit, complex_from_f64, compute_reference_orbit, iterate_perturbation, needs_perturbation,
+    required_precision_bits, test_orbit_f64, test_orbit_hp, to_f64_parts,
 };
+
+/// The sRGB transfer function the hardware applies when sampling an
+/// `Rgba8UnormSrgb` texture.
+fn srgb_to_linear(encoded: u8) -> f32 {
+    let c = encoded as f32 / 255.0;
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Its inverse, which an sRGB render target applies on the way out. Tabulated
+/// because it runs on every channel of every pixel; at this size the table is
+/// within a hundredth of a code value of the exact curve.
+const SRGB_ENCODE_SIZE: usize = 1 << 16;
+
+fn srgb_encode_table() -> &'static [u8; SRGB_ENCODE_SIZE] {
+    static TABLE: std::sync::OnceLock<Box<[u8; SRGB_ENCODE_SIZE]>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut table = Box::new([0u8; SRGB_ENCODE_SIZE]);
+        for (i, slot) in table.iter_mut().enumerate() {
+            let c = i as f32 / (SRGB_ENCODE_SIZE - 1) as f32;
+            let encoded = if c <= 0.0031308 {
+                12.92 * c
+            } else {
+                1.055 * c.powf(1.0 / 2.4) - 0.055
+            };
+            *slot = (encoded * 255.0 + 0.5) as u8;
+        }
+        table
+    })
+}
+
+fn linear_to_srgb(linear: f32) -> u8 {
+    let c = linear.clamp(0.0, 1.0);
+    srgb_encode_table()[(c * (SRGB_ENCODE_SIZE - 1) as f32 + 0.5) as usize]
+}
 
 use super::range::Range;
 use super::rectangle::Rectangle;
 use super::vector::Vector;
+
+/// The scaled `δc` basis the perturbation paths read, from
+/// [`Mandelbrot::perturbation_basis`].
+#[derive(Clone, Copy, Debug)]
+pub struct PerturbationBasis {
+    pub d_step: [f32; 2],
+    pub d_origin: [f32; 2],
+    pub scale_exponent: i32,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Mandelbrot {
@@ -36,12 +83,14 @@ pub struct Mandelbrot {
     pub(crate) palettes: Vec<(String, CatmullRomGradient)>,
     pub selected_palette: usize,
     pub high_precision_position: Option<CBig>,
+    /// Derived from the position, the iteration cap and the view size, so it is
+    /// rebuilt on load rather than carried in a dump it would dominate.
+    #[serde(skip)]
     pub reference_orbit: Option<Arc<ReferenceOrbit>>,
     pub perturbation_active: bool,
     pub reference_offset: (f64, f64),
     pub reference_point: Option<CBig>,
     pub perturbation_dirty: bool,
-    pub sa_order: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Display, EnumString, EnumIter, Serialize, Deserialize)]
@@ -100,27 +149,42 @@ impl Mandelbrot {
 
     const SMOOTH_LUT_SIZE: usize = 4096;
 
-    fn build_smooth_lut(&self) -> Vec<[u8; 4]> {
+    /// The palette in linear light, one entry per texel of the shader's
+    /// `Rgba8UnormSrgb` colour texture. Stored decoded because that is where
+    /// the hardware blends — blending the encoded bytes instead, as an 8-bit LUT
+    /// would, lands elsewhere wherever the palette turns sharply.
+    fn build_smooth_lut(&self) -> Vec<[f32; 4]> {
         (0..Self::SMOOTH_LUT_SIZE)
             .map(|i| {
-                let s = i as f32 / Self::SMOOTH_LUT_SIZE as f32;
-                self.color_at(s).to_rgba8()
+                let s = i as f32 / (Self::SMOOTH_LUT_SIZE - 1) as f32;
+                let c = self.color_at(s).to_rgba8();
+                [
+                    srgb_to_linear(c[0]),
+                    srgb_to_linear(c[1]),
+                    srgb_to_linear(c[2]),
+                    c[3] as f32 / 255.0,
+                ]
             })
             .collect()
     }
 
-    fn sample_lut(lut: &[[u8; 4]], s: f32) -> [u8; 4] {
+    /// Samples the way the shader's linear-filtered 1D texture does: texel
+    /// centres sit at `(i + 0.5) / len`, so `s` lands at `s * len - 0.5`, not at
+    /// `s * (len - 1)`. Blending is in linear light and the result re-encoded,
+    /// as an sRGB render target would. All three have to match for a CPU frame
+    /// and a GPU frame of the same view to be the same image.
+    fn sample_lut(lut: &[[f32; 4]], s: f32) -> [u8; 4] {
         let max_index = (lut.len() - 1) as f32;
-        let pos = (s * max_index).clamp(0.0, max_index);
-        let idx0 = (pos as usize).min(lut.len() - 2);
-        let t = pos - idx0 as f32;
-        let c0 = lut[idx0];
-        let c1 = lut[idx0 + 1];
+        let pos = (s * lut.len() as f32 - 0.5).clamp(0.0, max_index);
+        let index = (pos as usize).min(lut.len() - 2);
+        let t = pos - index as f32;
+        let (c0, c1) = (lut[index], lut[index + 1]);
+        let blend = |channel: usize| c0[channel] + t * (c1[channel] - c0[channel]);
         [
-            (c0[0] as f32 + t * (c1[0] as f32 - c0[0] as f32)) as u8,
-            (c0[1] as f32 + t * (c1[1] as f32 - c0[1] as f32)) as u8,
-            (c0[2] as f32 + t * (c1[2] as f32 - c0[2] as f32)) as u8,
-            0xFF,
+            linear_to_srgb(blend(0)),
+            linear_to_srgb(blend(1)),
+            linear_to_srgb(blend(2)),
+            (blend(3) * 255.0 + 0.5) as u8,
         ]
     }
 
@@ -139,8 +203,9 @@ impl Mandelbrot {
             .enumerate()
             .by_uniform_blocks(self.chunk_size)
             .for_each(|(index, pixel)| {
-                let x = (index % self.width) as f32;
-                let y = (index / self.width) as f32;
+                // Pixel centres, matching the shaders' @builtin(position).
+                let x = (index % self.width) as f32 + 0.5;
+                let y = (index / self.width) as f32 + 0.5;
 
                 let c = Complex32::new(
                     Range::scale(&width_range, x, &real_range),
@@ -315,6 +380,7 @@ impl Mandelbrot {
         };
         self.zoom.x *= zoom_factor as f64;
         self.zoom.y *= zoom_factor as f64;
+        self.perturbation_dirty = true;
     }
 
     pub fn pan(&mut self, screen_dx: f64, screen_dy: f64) {
@@ -345,12 +411,14 @@ impl Mandelbrot {
     fn smooth(&self, norm_sq: f32, iterations: usize) -> f32 {
         let zn = f32::ln(norm_sq) / 2.0;
         let nu = f32::ln(zn / std::f32::consts::LN_2) / std::f32::consts::LN_2;
-        (iterations + 1) as f32 - nu
+        // Clamped like the shaders: a negative count would reach `powf` as a
+        // negative base with a fractional exponent, giving NaN.
+        f32::max((iterations + 1) as f32 - nu, 0.0)
     }
 
     /// Colour for one pixel: interior points are opaque black, escaped points
     /// are sampled from the palette LUT at their smoothed iteration count.
-    fn shade(&self, lut: &[[u8; 4]], norm_sq: f32, iterations: usize) -> [u8; 4] {
+    fn shade(&self, lut: &[[f32; 4]], norm_sq: f32, iterations: usize) -> [u8; 4] {
         if iterations < self.max_iterations {
             Self::sample_lut(lut, self.exponential(self.smooth(norm_sq, iterations)))
         } else {
@@ -432,27 +500,18 @@ impl Mandelbrot {
 
                 if in_viewport && orbit_ok {
                     self.reference_offset = (off_re, off_im);
-                    // Recompute SA only when zooming OUT (max_delta exceeds SA's valid range).
-                    // When zooming IN, skip recomputation — the increasing skip count causes
-                    // visible GPU artifacts (f32 SA evaluation error varies with skip count).
+                    // Every radius is pulled back through `|δc| ≤ max_delta`, so
+                    // a view that has grown past what the table was built for
+                    // needs it rebuilt. A shrunken one is still covered, just
+                    // more conservatively than it has to be.
                     let max_delta = (self.zoom.x + self.reference_offset.0.abs())
                         .hypot(self.zoom.y + self.reference_offset.1.abs());
-                    let sa_scale = self
-                        .reference_orbit
-                        .as_ref()
-                        .and_then(|o| o.sa_coefficients.as_ref())
-                        .map(|sa| sa.scale)
-                        .unwrap_or(0.0);
-
-                    if max_delta > sa_scale
-                        && let Some(orbit) = &self.reference_orbit
+                    if let Some(orbit) = &self.reference_orbit
+                        && max_delta > orbit.bla.max_delta
                     {
-                        let new_sa = recompute_sa(orbit, max_delta, self.sa_order, None);
-                        if new_sa.is_some() || orbit.sa_coefficients.is_some() {
-                            let mut updated = (**orbit).clone();
-                            updated.sa_coefficients = new_sa;
-                            self.reference_orbit = Some(Arc::new(updated));
-                        }
+                        let mut updated = (**orbit).clone();
+                        updated.bla = BlaTable::build(&updated.values, max_delta);
+                        self.reference_orbit = Some(Arc::new(updated));
                     }
                     false
                 } else {
@@ -463,14 +522,7 @@ impl Mandelbrot {
             };
 
             if need_new_ref {
-                // Cap SA skip to previous value to prevent visual jumps from
-                // f32 precision differences at different skip depths.
-                let prev_skip = self
-                    .reference_orbit
-                    .as_ref()
-                    .and_then(|o| o.sa_coefficients.as_ref())
-                    .map(|sa| sa.skip_iterations);
-                self.find_and_compute_reference(center_re, center_im, precision, prev_skip);
+                self.find_and_compute_reference(center_re, center_im, precision);
             }
 
             self.perturbation_active = true;
@@ -481,15 +533,30 @@ impl Mandelbrot {
         }
     }
 
-    /// Honour a caller-supplied SA skip cap by refitting — see `update_perturbation_state`.
-    fn cap_sa_skip(&self, orbit: &mut ReferenceOrbit, max_delta: f64, max_skip: Option<usize>) {
-        if let Some(cap) = max_skip
-            && orbit
-                .sa_coefficients
-                .as_ref()
-                .is_some_and(|sa| sa.skip_iterations > cap)
-        {
-            orbit.sa_coefficients = recompute_sa(orbit, max_delta, self.sa_order, Some(cap));
+    /// The scaled `δc` basis both perturbation paths read: `d = pixel·step +
+    /// origin`, pre-divided by `2^scale_exponent`. Derived here rather than in
+    /// the renderer so the CPU and the shader cannot drift apart.
+    pub fn perturbation_basis(&self, viewport_width: f64, viewport_height: f64) -> PerturbationBasis {
+        // The shaders sample pixel centres, so for a fragment coordinate p,
+        //   dc = (p / viewport * 2 - 1) * zoom - reference_offset
+        //      = p * (2 * zoom / viewport) + (-zoom - reference_offset)
+        let step_re = 2.0 * self.zoom.x / viewport_width.max(1.0);
+        let step_im = 2.0 * self.zoom.y / viewport_height.max(1.0);
+        let origin_re = -self.zoom.x - self.reference_offset.0;
+        let origin_im = -self.zoom.y - self.reference_offset.1;
+
+        // The correction is iterated scaled, as δ = S·w with S = 2^k. Taking k
+        // from the view size hands the loop a δc/S of order one, clear of f32's
+        // exponent floor — δc itself is subnormal below ~1e-38, zero below
+        // ~1e-45.
+        let extent = self.zoom.x.abs().max(self.zoom.y.abs());
+        let scale_exponent = if extent > 0.0 { extent.log2().floor() as i32 } else { 0 };
+        let unscale = (2.0f64).powi(-scale_exponent.clamp(-1020, 1020));
+
+        PerturbationBasis {
+            d_step: [(step_re * unscale) as f32, (step_im * unscale) as f32],
+            d_origin: [(origin_re * unscale) as f32, (origin_im * unscale) as f32],
+            scale_exponent,
         }
     }
 
@@ -499,13 +566,7 @@ impl Mandelbrot {
         self.reference_point = Some(point);
     }
 
-    fn find_and_compute_reference(
-        &mut self,
-        center_re: f64,
-        center_im: f64,
-        precision: usize,
-        max_skip: Option<usize>,
-    ) {
+    fn find_and_compute_reference(&mut self, center_re: f64, center_im: f64, precision: usize) {
         let mut center_length = test_orbit_f64(center_re, center_im, self.max_iterations, self.bailout as f64);
 
         if center_length >= self.max_iterations {
@@ -513,17 +574,9 @@ impl Mandelbrot {
             let hp = self.high_precision_position.as_ref().unwrap();
             let ref_center = hp.clone();
             let max_delta = self.zoom.x.hypot(self.zoom.y);
-            let orbit = compute_reference_orbit_with_sa(
-                &ref_center,
-                self.max_iterations,
-                self.bailout,
-                max_delta,
-                self.sa_order,
-            );
-            let mut orbit = orbit;
+            let orbit = compute_reference_orbit(&ref_center, self.max_iterations, self.bailout, max_delta);
             if orbit.escape_iteration >= self.max_iterations {
                 // Confirmed interior in HP — use directly
-                self.cap_sa_skip(&mut orbit, max_delta, max_skip);
                 self.set_reference(orbit, (0.0, 0.0), ref_center);
                 return;
             }
@@ -597,36 +650,38 @@ impl Mandelbrot {
         let hp = self.high_precision_position.as_ref().unwrap();
         let ref_center = hp + CBig::from_parts(off_re_hp, off_im_hp);
         let max_delta = (self.zoom.x + best_offset.0.abs()).hypot(self.zoom.y + best_offset.1.abs());
-        let mut orbit =
-            compute_reference_orbit_with_sa(&ref_center, self.max_iterations, self.bailout, max_delta, self.sa_order);
-        self.cap_sa_skip(&mut orbit, max_delta, max_skip);
+        let orbit = compute_reference_orbit(&ref_center, self.max_iterations, self.bailout, max_delta);
         self.set_reference(orbit, best_offset, ref_center);
     }
 
     fn render_smooth_perturbation(&self, pixels: &mut [u8], orbit: &ReferenceOrbit) {
         let lut = self.build_smooth_lut();
-        let bailout = self.bailout as f64;
-        let zoom_x = self.zoom.x;
-        let zoom_y = self.zoom.y;
-        let ref_off_re = self.reference_offset.0;
-        let ref_off_im = self.reference_offset.1;
         let width = self.width;
-        let height = self.height;
         let max_iterations = self.max_iterations;
+
+        // The same inputs the shader gets, so either path draws the same view.
+        let basis = self.perturbation_basis(width as f64, self.height as f64);
 
         pixels
             .par_chunks_exact_mut(4)
             .enumerate()
             .by_uniform_blocks(self.chunk_size)
             .for_each(|(index, pixel)| {
-                let px = (index % width) as f64;
-                let py = (index / width) as f64;
+                // Pixel centres, matching the shaders' @builtin(position).
+                let px = (index % width) as f32 + 0.5;
+                let py = (index / width) as f32 + 0.5;
 
-                let dc_re = (px / width as f64 * 2.0 - 1.0) * zoom_x - ref_off_re;
-                let dc_im = (py / height as f64 * 2.0 - 1.0) * zoom_y - ref_off_im;
-
-                let (norm_sq, iterations) = iterate_perturbation(orbit, dc_re, dc_im, max_iterations, bailout);
-                pixel.copy_from_slice(&self.shade(&lut, norm_sq as f32, iterations));
+                let (norm_sq, iterations) = iterate_perturbation(
+                    orbit,
+                    [
+                        px * basis.d_step[0] + basis.d_origin[0],
+                        py * basis.d_step[1] + basis.d_origin[1],
+                    ],
+                    basis.scale_exponent,
+                    max_iterations,
+                    self.bailout,
+                );
+                pixel.copy_from_slice(&self.shade(&lut, norm_sq, iterations));
             });
     }
 }
@@ -637,7 +692,9 @@ impl Mandelbrot {
         let mut m: Self = serde_json::from_str(json)?;
         let defaults = Self::default();
         m.palettes = defaults.palettes;
-        m.sa_order = defaults.sa_order;
+        // The orbit is not in the dump, so the state is dirty however it saved.
+        m.perturbation_active = false;
+        m.perturbation_dirty = true;
         // A stale or hand-edited state file can name a palette that no longer exists.
         if m.selected_palette >= m.palettes.len() {
             m.selected_palette = 0;
@@ -687,7 +744,6 @@ impl Default for Mandelbrot {
             reference_offset: (0.0, 0.0),
             reference_point: None,
             perturbation_dirty: true,
-            sa_order: 16,
         }
     }
 }

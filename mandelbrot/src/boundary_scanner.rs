@@ -86,8 +86,9 @@ impl<'a> BoundaryScanner<'a> {
             return self.data[local_index];
         }
 
-        let x = (index % self.mandelbrot.width) as f32;
-        let y = (index / self.mandelbrot.width) as f32;
+        // Pixel centres, matching the shaders' @builtin(position).
+        let x = (index % self.mandelbrot.width) as f32 + 0.5;
+        let y = (index / self.mandelbrot.width) as f32 + 0.5;
 
         let c = Complex32::new(
             Range::scale(&self.width_range, x, &self.real_range),

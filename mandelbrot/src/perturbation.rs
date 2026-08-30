@@ -1,6 +1,5 @@
 use dashu::complex::CBig;
 use dashu::float::{Context as FloatContext, FBig};
-use serde::{Deserialize, Serialize};
 
 /// Lift an f64 pair into a complex value carrying a precision cap.
 pub fn complex_from_f64(re: f64, im: f64, precision: usize) -> CBig {
@@ -23,29 +22,252 @@ pub fn norm_sqr(z: &CBig) -> FBig {
     re2 + im2
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ReferenceOrbit {
-    /// Orbit values stored in f64 to avoid fixed-point traps.
-    /// Near periodic attractors, consecutive Z values can differ by less than
-    /// f32 ULP, causing the f32 orbit to get "stuck" at a constant value.
-    pub values: Vec<[f64; 2]>,
-    pub center: [f64; 2],
-    pub escape_iteration: usize,
-    /// The max_iterations used when computing this orbit.
-    /// Prevents unnecessary recomputation when orbit escapes early.
-    pub computed_max_iterations: usize,
-    pub sa_coefficients: Option<SACoefficients>,
+/// One reference orbit value as `(re_mantissa, re_exponent, im_mantissa,
+/// im_exponent)`. f32 has the precision perturbation needs but not the range —
+/// past ~1e-38 a value would fall into subnormals and then to zero, and the
+/// rebase test needs it whole — so the exponent rides alongside. This is the
+/// layout `perturbation.wgsl` binds.
+pub type OrbitValue = [f32; 4];
+
+/// `2^exponent` for `-1022..=1023`. Multiplying by it is exact in f64, so an
+/// f32 value rounds once, on the way back — where the shader's `ldexp` rounds.
+fn pow2(exponent: i32) -> f64 {
+    f64::from_bits(((exponent + 1023) as u64) << 52)
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct SACoefficients {
-    /// Pre-scaled coefficients in f64. N terms where coefficients[k] = C_k * scale^(k+1).
-    /// CPU evaluates in f64 directly. GPU casts to f32 at upload time.
-    pub coefficients: Vec<[f64; 2]>,
-    /// Scale stored as f64 — at ultra-deep zoom, scale (= max_delta ≈ zoom)
-    /// can be below f32 min subnormal (~1.4e-45) and would underflow to 0.
-    pub scale: f64,
-    pub skip_iterations: usize,
+fn split(v: f64) -> (f32, f32) {
+    if v == 0.0 || !v.is_finite() {
+        return (0.0, 0.0);
+    }
+    let exponent = v.abs().log2().floor() as i32;
+    let mantissa = v / pow2(exponent.clamp(-1020, 1020));
+    (mantissa as f32, exponent as f32)
+}
+
+fn split_parts(z: &CBig) -> OrbitValue {
+    let [re, im] = to_f64_parts(z);
+    let ((re_m, re_e), (im_m, im_e)) = (split(re), split(im));
+    [re_m, re_e, im_m, im_e]
+}
+
+/// Reassembled as f64. Exact: an f32 mantissa and a power of two both land in
+/// f64 without rounding.
+fn unsplit(v: OrbitValue) -> [f64; 2] {
+    let whole = |mantissa: f32, exponent: f32| mantissa as f64 * pow2((exponent as i32).clamp(-1020, 1020));
+    [whole(v[0], v[1]), whole(v[2], v[3])]
+}
+
+#[derive(Clone, Debug)]
+pub struct ReferenceOrbit {
+    pub values: Vec<OrbitValue>,
+    pub escape_iteration: usize,
+    /// The `max_iterations` this orbit was computed with, so an orbit that
+    /// escaped early is not recomputed for no gain.
+    pub computed_max_iterations: usize,
+    pub bla: BlaTable,
+}
+
+/// The bound the radii are derived against: `δ²` is dropped where
+/// `|δ|² ≤ ε·|2·Z·δ|`, so a level-0 radius is `2·ε·|Z|`.
+///
+/// Both renderers iterate in f32, so `f32::EPSILON` is the bound they are
+/// nominally allowed — but it costs more than it buys. At a zoom of 1e-10 it
+/// moves 8.7% of a frame against a 7.0% floor from nudging the pixel by one
+/// ulp, where this bound moves none, and it returns under a tenth of the render
+/// time. Deeper in, the two land within noise of each other.
+const EPSILON: f64 = f64::EPSILON;
+
+/// One bivariate linear approximation, as it is composed. Over a run of
+/// reference iterations it maps `δ ↦ a·δ + b·δc`, dropping the `δ²` term of the
+/// exact recurrence, and holds only while `|δ| < r` — the radius below which
+/// that term stays under the rounding of the linear one. Composed in f64 and
+/// stored as f32, which costs nothing at render time.
+#[derive(Clone, Copy, Debug)]
+struct Bla {
+    a: [f64; 2],
+    b: [f64; 2],
+    r: f64,
+}
+
+/// Zhuoran's bivariate linear approximation, in place of series approximation.
+///
+/// Level `l` covers `1 << l` iterations and its entry `i` starts at reference
+/// index `i << l`, so a run can only begin where the index is a multiple of its
+/// stride. Levels are built by merging adjacent pairs, which keeps the whole
+/// table under `2n` entries.
+///
+/// Unlike a series — one skip from iteration zero, fitted to the whole view, so
+/// bounded by the worst pixel in it — these runs start anywhere in the orbit and
+/// are picked per pixel, and they keep applying after a rebase.
+#[derive(Clone, Debug)]
+pub struct BlaTable {
+    /// `(a_re, a_im, b_re, b_im)` per entry, levels back to back, in the layout
+    /// the shader binds.
+    coefficients: Vec<[f32; 4]>,
+    radii: Vec<f32>,
+    /// Entries in level 0. Every level above holds half of the one below, so
+    /// this and `levels` walk the whole table — no offset array, and the CPU
+    /// and the shader index it the same way.
+    level0: usize,
+    levels: usize,
+    /// The `|δc|` bound the radii were derived against.
+    pub max_delta: f64,
+}
+
+fn cmul(p: [f64; 2], q: [f64; 2]) -> [f64; 2] {
+    [p[0] * q[0] - p[1] * q[1], p[0] * q[1] + p[1] * q[0]]
+}
+
+/// Compose two runs, `x` then `y`, with `y` starting where `x` ends:
+/// `δ'' = a_y·(a_x·δ + b_x·δc) + b_y·δc`. The composite is valid only where both
+/// halves are, so `y`'s radius is pulled back through `x`.
+fn merge(x: &Bla, y: &Bla, max_delta: f64) -> Bla {
+    let a_x = x.a[0].hypot(x.a[1]);
+    let b_x = x.b[0].hypot(x.b[1]);
+    let pulled = if a_x > 0.0 {
+        ((y.r - b_x * max_delta) / a_x).max(0.0)
+    } else {
+        f64::INFINITY
+    };
+    let ab = cmul(y.a, x.b);
+    Bla {
+        a: cmul(y.a, x.a),
+        b: [ab[0] + y.b[0], ab[1] + y.b[1]],
+        r: x.r.min(pulled),
+    }
+}
+
+impl BlaTable {
+    pub fn build(values: &[OrbitValue], max_delta: f64) -> Self {
+        // A level-0 entry maps index `i` to `i + 1`, so the last value has no
+        // run of its own.
+        let n = values.len().saturating_sub(1);
+        let mut level: Vec<Bla> = values[..n]
+            .iter()
+            .map(|&v| {
+                let [z_re, z_im] = unsplit(v);
+                Bla {
+                    a: [2.0 * z_re, 2.0 * z_im],
+                    b: [1.0, 0.0],
+                    r: 2.0 * EPSILON * z_re.hypot(z_im),
+                }
+            })
+            .collect();
+
+        let level0 = level.len();
+        let mut coefficients: Vec<[f32; 4]> = Vec::with_capacity(2 * n);
+        let mut radii: Vec<f32> = Vec::with_capacity(2 * n);
+        let mut levels = 0;
+        while !level.is_empty() {
+            coefficients.extend(
+                level
+                    .iter()
+                    .map(|e| [e.a[0] as f32, e.a[1] as f32, e.b[0] as f32, e.b[1] as f32]),
+            );
+            radii.extend(level.iter().map(|e| e.r as f32));
+            levels += 1;
+            // An odd trailing entry has no partner and simply stops here.
+            let merged: Vec<Bla> = level
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|p| merge(&p[0], &p[1], max_delta))
+                .collect();
+            // Once the pull-back has closed every radius the level is dead,
+            // and so is every level above it.
+            if merged.iter().all(|bla| bla.r == 0.0) {
+                break;
+            }
+            level = merged;
+        }
+
+        // Both loops decline a run of one, so a table that reaches no further
+        // than level 0 is dead weight — on the GPU, an upload and a rejected
+        // read per iteration. That is the usual case above a zoom of ~1e-16.
+        if levels < 2 {
+            return BlaTable::empty(max_delta);
+        }
+
+        BlaTable {
+            coefficients,
+            radii,
+            level0,
+            levels,
+            max_delta,
+        }
+    }
+
+    fn empty(max_delta: f64) -> Self {
+        BlaTable {
+            coefficients: Vec::new(),
+            radii: Vec::new(),
+            level0: 0,
+            levels: 0,
+            max_delta,
+        }
+    }
+
+    /// The longest run available from reference index `m` for a scaled
+    /// correction of `w_norm_sq = |w|²`, capped at `max_stride`. Merging only
+    /// ever shrinks a radius, so the first level that fails ends the search.
+    /// This is `bla_lookup` in `perturbation.wgsl`, step for step.
+    fn lookup(&self, m: usize, w_norm_sq: f32, k: i32, max_stride: usize) -> Option<(usize, [f32; 4])> {
+        let mut found = None;
+        let mut offset = 0;
+        let mut count = self.level0;
+        for level in 0..self.levels {
+            let stride = 1usize << level;
+            // A run starts only where the index is a multiple of its stride.
+            if stride > max_stride || m & (stride - 1) != 0 {
+                break;
+            }
+            let index = m >> level;
+            if index >= count {
+                break;
+            }
+            // The stored radius bounds |δ| = |S·w|, and the loop carries w, so
+            // bring it into the same units.
+            let r = scaled_radius(self.radii[offset + index], k);
+            if w_norm_sq >= r * r {
+                break;
+            }
+            found = Some((stride, self.coefficients[offset + index]));
+            offset += count;
+            count /= 2;
+        }
+        found
+    }
+
+    pub fn coefficients(&self) -> &[[f32; 4]] {
+        &self.coefficients
+    }
+
+    pub fn radii(&self) -> &[f32] {
+        &self.radii
+    }
+
+    pub fn level0(&self) -> usize {
+        self.level0
+    }
+
+    pub fn levels(&self) -> usize {
+        self.levels
+    }
+}
+
+/// `ldexp`, clamped exactly as `perturbation.wgsl` clamps it: WGSL leaves a
+/// large exponent indeterminate, and the callers want saturation rather than an
+/// infinity. The ceiling keeps a saturated value's square finite.
+fn scale_by(v: f32, exponent: i32) -> f32 {
+    (v as f64 * pow2(exponent.clamp(-149, 60))) as f32
+}
+
+/// A BLA radius in scaled units, `r/S`. Unlike [`scale_by`] this saturates the
+/// *value*, not the exponent: at depth `-k` runs past a hundred, and clamping it
+/// there would shrink the radius by many orders and reject valid runs. A radius
+/// past anything `w` can reach just means the run always applies.
+fn scaled_radius(r: f32, k: i32) -> f32 {
+    (r as f64 * pow2((-k).clamp(-149, 100))).min(1e18) as f32
 }
 
 /// Seed for an orbit at `c`'s precision: z = 0, plus the bailout lifted to a
@@ -102,285 +324,148 @@ pub fn required_precision_bits(zoom_x: f64) -> usize {
     log2_zoom.max(0.0) as usize + 64
 }
 
-/// Compute SA coefficients from orbit values using the scaled recurrence.
-///
-/// Tracks `num_terms` terms plus one guard term for tolerance checking.
-/// The recurrence for coefficient k (0-indexed) is:
-/// - k=0: c[0]_new = 2·Z·c[0] + δ
-/// - k≥1: c[k]_new = 2·Z·c[k] + Σ_{j=0}^{k-1} c[j]·c[k-1-j]  (Cauchy product)
-fn compute_sa_from_orbit(
-    orbit_values: &[[f64; 2]],
-    escape_iteration: usize,
-    delta: f64,
-    num_terms: usize,
-    max_skip: Option<usize>,
-) -> Option<SACoefficients> {
-    let total = num_terms + 1; // +1 guard term for tolerance
-    let mut coeffs: Vec<[f64; 2]> = vec![[0.0; 2]; total];
-    let mut new_coeffs: Vec<[f64; 2]> = vec![[0.0; 2]; total];
-
-    let mut skip_iterations = 0;
-    let mut final_coeffs: Vec<[f64; 2]> = vec![[0.0; 2]; num_terms];
-
-    let mut limit = escape_iteration.min(orbit_values.len());
-    if let Some(cap) = max_skip {
-        // Stop SA computation early — coefficients will be valid for the capped skip.
-        limit = limit.min(cap + 1);
-    }
-
-    for (i, value) in orbit_values.iter().enumerate().take(limit) {
-        let z_re = value[0];
-        let z_im = value[1];
-
-        if i > 0 {
-            if coeffs.iter().any(|c| !c[0].is_finite() || !c[1].is_finite()) {
-                break;
-            }
-
-            // Tolerance: |guard| / |sum of terms| < 1e-6
-            let guard_mag = coeffs[num_terms][0].hypot(coeffs[num_terms][1]);
-            let sum_re: f64 = coeffs[..num_terms].iter().map(|c| c[0]).sum();
-            let sum_im: f64 = coeffs[..num_terms].iter().map(|c| c[1]).sum();
-            let denominator = sum_re.hypot(sum_im);
-
-            if denominator > 0.0 && guard_mag / denominator < 1e-6 {
-                skip_iterations = i;
-                final_coeffs.copy_from_slice(&coeffs[..num_terms]);
-            } else {
-                break;
-            }
-        }
-
-        new_coeffs.fill([0.0, 0.0]);
-
-        for k in 0..total {
-            // 2·Z·c[k]
-            let two_z_re = 2.0 * (z_re * coeffs[k][0] - z_im * coeffs[k][1]);
-            let two_z_im = 2.0 * (z_re * coeffs[k][1] + z_im * coeffs[k][0]);
-
-            if k == 0 {
-                new_coeffs[0] = [two_z_re + delta, two_z_im];
-            } else {
-                // Cauchy product: Σ_{j=0}^{k-1} c[j]·c[k-1-j]
-                let mut cauchy_re = 0.0;
-                let mut cauchy_im = 0.0;
-                for j in 0..k {
-                    let a = coeffs[j];
-                    let b = coeffs[k - 1 - j];
-                    cauchy_re += a[0] * b[0] - a[1] * b[1];
-                    cauchy_im += a[0] * b[1] + a[1] * b[0];
-                }
-                new_coeffs[k] = [two_z_re + cauchy_re, two_z_im + cauchy_im];
-            }
-        }
-
-        std::mem::swap(&mut coeffs, &mut new_coeffs);
-    }
-
-    if skip_iterations > 0
-        && final_coeffs.iter().all(|c| c[0].is_finite() && c[1].is_finite())
-        && delta.is_finite()
-        && delta > 0.0
-    {
-        Some(SACoefficients {
-            coefficients: final_coeffs,
-            scale: delta,
-            skip_iterations,
-        })
-    } else {
-        None
-    }
-}
-
-/// Evaluate SA polynomial using Horner's method in f64.
-/// Returns (eps_re, eps_im) = u * (c[0] + u * (c[1] + ... + u * c[N-1]))
-pub fn evaluate_sa_horner(coefficients: &[[f64; 2]], u_re: f64, u_im: f64) -> (f64, f64) {
-    let n = coefficients.len();
-    let mut t_re = coefficients[n - 1][0];
-    let mut t_im = coefficients[n - 1][1];
-    for k in (0..n - 1).rev() {
-        let ut_re = u_re * t_re - u_im * t_im;
-        let ut_im = u_re * t_im + u_im * t_re;
-        t_re = coefficients[k][0] + ut_re;
-        t_im = coefficients[k][1] + ut_im;
-    }
-    (u_re * t_re - u_im * t_im, u_re * t_im + u_im * t_re)
-}
-
-pub fn compute_reference_orbit_with_sa(
-    center: &CBig,
-    max_iterations: usize,
-    bailout: f32,
-    max_delta: f64,
-    sa_order: usize,
-) -> ReferenceOrbit {
+pub fn compute_reference_orbit(center: &CBig, max_iterations: usize, bailout: f32, max_delta: f64) -> ReferenceOrbit {
     let (mut z, bailout_big) = orbit_start(center, bailout);
 
     let mut values = Vec::with_capacity(max_iterations);
     let mut escape_iteration = max_iterations;
 
     for i in 0..max_iterations {
-        values.push(to_f64_parts(&z));
+        values.push(split_parts(&z));
 
         z = z.sqr() + center;
 
         if norm_sqr(&z) > bailout_big {
-            values.push(to_f64_parts(&z));
+            values.push(split_parts(&z));
             escape_iteration = i + 1;
             break;
         }
     }
 
-    let sa_coefficients = compute_sa_from_orbit(&values, escape_iteration, max_delta, sa_order, None);
-
     ReferenceOrbit {
+        bla: BlaTable::build(&values, max_delta),
         values,
-        center: to_f64_parts(center),
         escape_iteration,
         computed_max_iterations: max_iterations,
-        sa_coefficients,
     }
 }
 
-/// Recompute SA coefficients from stored orbit values with a new max_delta.
-/// Called when the orbit is reused at a different zoom level:
-/// - Zoom-in: smaller delta → SA converges better → more skip iterations.
-/// - Zoom-out: larger delta → SA tolerance fails earlier → fewer skip iterations.
-pub fn recompute_sa(
-    orbit: &ReferenceOrbit,
-    max_delta: f64,
-    sa_order: usize,
-    max_skip: Option<usize>,
-) -> Option<SACoefficients> {
-    compute_sa_from_orbit(&orbit.values, orbit.escape_iteration, max_delta, sa_order, max_skip)
-}
-
-/// Direct f64 z²+c iteration with Brent's cycle detection (exact equality).
-/// Used by both the rebasing and orbit-escape fallback paths in iterate_perturbation.
-#[inline]
-fn direct_iterate_f64(
-    mut z_re: f64,
-    mut z_im: f64,
-    c_re: f64,
-    c_im: f64,
-    start: usize,
-    end: usize,
-    bailout: f64,
-) -> (f64, usize) {
-    let mut old_re = 0.0_f64;
-    let mut old_im = 0.0_f64;
-    let mut power = 1_usize;
-    let mut lambda = 1_usize;
-    for i in start..end {
-        let re2 = z_re * z_re;
-        let im2 = z_im * z_im;
-        let norm_sq = re2 + im2;
-        if norm_sq > bailout {
-            return (norm_sq, i);
-        }
-        let new_re = re2 - im2 + c_re;
-        z_im = 2.0 * z_re * z_im + c_im;
-        z_re = new_re;
-        if z_re == old_re && z_im == old_im {
-            return (0.0, end);
-        }
-        lambda -= 1;
-        if lambda == 0 {
-            old_re = z_re;
-            old_im = z_im;
-            power *= 2;
-            lambda = power;
-        }
-    }
-    (0.0, end)
-}
-
+/// Perturbation iteration with rebasing (Zhuoran's method), matching
+/// `perturbation.wgsl` operation for operation so the CPU and the GPU render
+/// the same image.
+///
+/// The invariant is `z_n = Z_m + δ`, where `m` indexes the reference orbit and
+/// normally advances with `n`. When the reference stops being the dominant half
+/// of that sum — either `|Z_m + δ| < |δ|`, or the stored orbit runs out — `m`
+/// resets to 0 and `δ` absorbs the full value. `Z_0 = 0`, so the reset is exact.
+///
+/// The correction is carried scaled, `δ = S·w` with `S = 2^k`, which is what
+/// lets 24 bits of mantissa reach any depth: only f32's exponent range falls
+/// short. `d` is `δc/S`, of order one, and `scale_exponent` is the initial `k`.
 pub fn iterate_perturbation(
     orbit: &ReferenceOrbit,
-    dc_re: f64,
-    dc_im: f64,
+    d: [f32; 2],
+    scale_exponent: i32,
     max_iterations: usize,
-    bailout: f64,
-) -> (f64, usize) {
-    let limit = orbit.escape_iteration.min(max_iterations);
-
-    // SA polynomial skip
-    let (mut d_re, mut d_im, start_n) = if let Some(sa) = &orbit.sa_coefficients {
-        if sa.skip_iterations > 0 && sa.skip_iterations < limit && sa.scale > 0.0 {
-            let u_re = dc_re / sa.scale;
-            let u_im = dc_im / sa.scale;
-            let (eps_re, eps_im) = evaluate_sa_horner(&sa.coefficients, u_re, u_im);
-            (eps_re, eps_im, sa.skip_iterations)
-        } else {
-            (0.0, 0.0, 0)
-        }
-    } else {
-        (0.0, 0.0, 0)
-    };
-
-    let mut iterations = start_n;
-
-    // Pre-compute c in f64 for rebasing fallback and orbit-escape fallback
-    let c_re = orbit.center[0] + dc_re;
-    let c_im = orbit.center[1] + dc_im;
-
-    let mut old_re = 0.0_f64;
-    let mut old_im = 0.0_f64;
-    let mut brent_power = 1_usize;
-    let mut brent_lambda = 1_usize;
-
-    for n in start_n..limit {
-        let z_re = orbit.values[n][0];
-        let z_im = orbit.values[n][1];
-
-        // Rebasing: when |δ|² > |Z|², perturbation has lost precision.
-        let d_norm_sq = d_re * d_re + d_im * d_im;
-        let z_norm_sq = z_re * z_re + z_im * z_im;
-        if d_norm_sq > z_norm_sq {
-            return direct_iterate_f64(z_re + d_re, z_im + d_im, c_re, c_im, n, max_iterations, bailout);
-        }
-
-        // δ(n+1) = 2·Z(n)·δ(n) + δ(n)² + δc
-        let new_d_re = 2.0 * (z_re * d_re - z_im * d_im) + d_re * d_re - d_im * d_im + dc_re;
-        let new_d_im = 2.0 * (z_re * d_im + z_im * d_re) + 2.0 * d_re * d_im + dc_im;
-        d_re = new_d_re;
-        d_im = new_d_im;
-
-        // Check escape: |Z(n+1) + δ(n+1)|²
-        if n + 1 < orbit.values.len() {
-            let full_re = orbit.values[n + 1][0] + d_re;
-            let full_im = orbit.values[n + 1][1] + d_im;
-            let norm_sq = full_re * full_re + full_im * full_im;
-            if norm_sq > bailout {
-                return (norm_sq, n + 1);
-            }
-            // Brent's cycle detection (epsilon-based for perturbation path)
-            let diff_re = full_re - old_re;
-            let diff_im = full_im - old_im;
-            let diff_sq = diff_re * diff_re + diff_im * diff_im;
-            if diff_sq < 1e-24 * norm_sq {
-                return (0.0, max_iterations);
-            }
-            brent_lambda -= 1;
-            if brent_lambda == 0 {
-                old_re = full_re;
-                old_im = full_im;
-                brent_power *= 2;
-                brent_lambda = brent_power;
-            }
-        }
-
-        iterations = n + 1;
+    bailout: f32,
+) -> (f32, usize) {
+    let values = &orbit.values;
+    let orbit_len = values.len();
+    // Rebasing restarts at Z_0 and immediately needs Z_1, so a usable reference
+    // is at least two entries long.
+    if orbit_len < 2 {
+        return (0.0, max_iterations);
     }
 
-    // Fallback: reference orbit escaped before max_iterations — direct f64 iteration
-    if iterations < max_iterations {
-        let (z_re, z_im) = if limit < orbit.values.len() {
-            (orbit.values[limit][0] + d_re, orbit.values[limit][1] + d_im)
-        } else {
-            (d_re, d_im)
+    // |Z| is bounded by the bailout, so its exponent needs no ceiling; a value
+    // far below f32's range underflows to zero, which is the right answer here.
+    let reference_at = |i: usize| {
+        let z = values[i];
+        [
+            scale_by(z[0], (z[1] as i32).max(-149)),
+            scale_by(z[2], (z[3] as i32).max(-149)),
+        ]
+    };
+    // Z/S. It only matters where it is of order one — the only place a rebase
+    // can fire — so saturating further out gives the same answer.
+    let over_scale = |i: usize, k: i32| {
+        let z = values[i];
+        [scale_by(z[0], z[1] as i32 - k), scale_by(z[2], z[3] as i32 - k)]
+    };
+
+    let (mut d_re, mut d_im) = (d[0], d[1]);
+    let (mut w_re, mut w_im) = (0.0f32, 0.0f32);
+    let mut k = scale_exponent;
+    let (mut m, mut n) = (0usize, 0usize);
+    // Both change only where they are written below, so neither is recomputed
+    // per pass; Z(m) is the value the escape test already loaded.
+    let mut s = scale_by(1.0, k);
+    let mut z = reference_at(0);
+
+    // Invariant: `m + 1 < orbit_len` on entry to each pass, so the indexing
+    // below is in bounds. The rebase test at the foot of the loop restores it.
+    while n < max_iterations {
+        // A run must stop one short of the end so the escape test below still
+        // has a reference value to read.
+        let max_stride = (max_iterations - n).min(orbit_len - 1 - m);
+        // A run of one costs what the exact step costs and drops a term.
+        let skip = orbit
+            .bla
+            .lookup(m, w_re * w_re + w_im * w_im, k, max_stride)
+            .filter(|&(stride, _)| stride > 1);
+        let stride = match skip {
+            // δ(n+l) = a·δ(n) + b·δc. Both sides carry the same factor of S, so
+            // this holds unchanged for w.
+            Some((stride, c)) => {
+                (w_re, w_im) = (
+                    c[0] * w_re - c[1] * w_im + (c[2] * d_re - c[3] * d_im),
+                    c[0] * w_im + c[1] * w_re + (c[2] * d_im + c[3] * d_re),
+                );
+                stride
+            }
+            // w(n+1) = 2·Z(n)·w(n) + S·w(n)² + d. The squared term underflows to
+            // zero exactly where it stops mattering, so it needs no guard.
+            None => {
+                let (sq_re, sq_im) = (w_re * w_re - w_im * w_im, 2.0 * w_re * w_im);
+                (w_re, w_im) = (
+                    2.0 * (z[0] * w_re - z[1] * w_im) + s * sq_re + d_re,
+                    2.0 * (z[0] * w_im + z[1] * w_re) + s * sq_im + d_im,
+                );
+                1
+            }
         };
-        return direct_iterate_f64(z_re, z_im, c_re, c_im, iterations, max_iterations, bailout);
+        n += stride;
+        m += stride;
+
+        // Escape is decided unscaled: Z is of order one there, and S·w is
+        // either of order one too or so small that z = Z, which is the answer.
+        z = reference_at(m);
+        let (full_re, full_im) = (z[0] + s * w_re, z[1] + s * w_im);
+        let norm_sq = full_re * full_re + full_im * full_im;
+        if norm_sq > bailout {
+            return (norm_sq, n);
+        }
+
+        // Rebasing is decided scaled, where both sides are of order S.
+        let zs = over_scale(m, k);
+        let (sum_re, sum_im) = (zs[0] + w_re, zs[1] + w_im);
+        if m + 1 >= orbit_len || sum_re * sum_re + sum_im * sum_im < w_re * w_re + w_im * w_im {
+            (w_re, w_im) = (sum_re, sum_im);
+            m = 0;
+            z = [0.0, 0.0];
+        }
+
+        // Keep |w| near one. |Z| is bounded, so this is rare.
+        let mag_sq = w_re * w_re + w_im * w_im;
+        if mag_sq > 1e12 || (mag_sq < 1e-12 && mag_sq > 0.0) {
+            let shift = (mag_sq.log2() * 0.5).round() as i32;
+            w_re = scale_by(w_re, -shift);
+            w_im = scale_by(w_im, -shift);
+            d_re = scale_by(d_re, -shift);
+            d_im = scale_by(d_im, -shift);
+            k += shift;
+            s = scale_by(1.0, k);
+        }
     }
 
     (0.0, max_iterations)
@@ -391,21 +476,46 @@ mod tests {
     use super::*;
 
     fn make_orbit(center_re: f64, center_im: f64, max_iterations: usize, max_delta: f64) -> ReferenceOrbit {
-        make_orbit_with_precision(center_re, center_im, max_iterations, max_delta, 128)
+        let center = CBig::from_parts(
+            FBig::try_from(center_re).unwrap().with_precision(128).value(),
+            FBig::try_from(center_im).unwrap().with_precision(128).value(),
+        );
+        compute_reference_orbit(&center, max_iterations, 4.0, max_delta)
     }
 
-    fn make_orbit_with_precision(
-        center_re: f64,
-        center_im: f64,
+    /// The same orbit with approximation switched off, for A/B comparisons.
+    fn without_bla(orbit: &ReferenceOrbit) -> ReferenceOrbit {
+        ReferenceOrbit {
+            bla: BlaTable::build(&[], orbit.bla.max_delta),
+            ..orbit.clone()
+        }
+    }
+
+    /// One table entry, found the way [`BlaTable::lookup`] finds it.
+    fn entry(table: &BlaTable, level: usize, index: usize) -> (OrbitValue, f32) {
+        let (mut offset, mut count) = (0usize, table.level0);
+        for _ in 0..level {
+            offset += count;
+            count /= 2;
+        }
+        assert!(index < count, "level {level} holds only {count} entries");
+        (table.coefficients[offset + index], table.radii[offset + index])
+    }
+
+    /// `δc` handed over the way the renderers hand it over: divided by the view
+    /// scale `S = 2^k`, so the loop sees a correction of order one.
+    fn iterate(
+        orbit: &ReferenceOrbit,
+        dc_re: f64,
+        dc_im: f64,
+        extent: f64,
         max_iterations: usize,
-        max_delta: f64,
-        precision: usize,
-    ) -> ReferenceOrbit {
-        let center = CBig::from_parts(
-            FBig::try_from(center_re).unwrap().with_precision(precision).value(),
-            FBig::try_from(center_im).unwrap().with_precision(precision).value(),
-        );
-        compute_reference_orbit_with_sa(&center, max_iterations, 4.0, max_delta, 6)
+        bailout: f32,
+    ) -> (f32, usize) {
+        let k = if extent > 0.0 { extent.log2().floor() as i32 } else { 0 };
+        let unscale = (2.0f64).powi(-k);
+        let d = [(dc_re * unscale) as f32, (dc_im * unscale) as f32];
+        iterate_perturbation(orbit, d, k, max_iterations, bailout)
     }
 
     fn direct_iterate(c_re: f64, c_im: f64, max_iterations: usize, bailout: f64) -> (f64, usize) {
@@ -425,6 +535,10 @@ mod tests {
         (0.0, max_iterations)
     }
 
+    /// Perturbation must reproduce direct iteration pixel for pixel — except on
+    /// the boundary, which a one-ULP nudge of `c` reveals: where that alone
+    /// moves the direct count, no f32 loop can be held to an exact answer, and
+    /// the perturbed one only has to land inside the spread the nudge shows.
     fn assert_grid_matches_direct(
         orbit: &ReferenceOrbit,
         center_re: f64,
@@ -432,63 +546,104 @@ mod tests {
         grid_size: usize,
         dc_half_range: f64,
         max_iter: usize,
-        bailout: f64,
+        bailout: f32,
     ) {
-        let mut mismatches = 0;
-        let total = grid_size * grid_size;
         for i in 0..grid_size {
             for j in 0..grid_size {
                 let dc_re = (i as f64 / (grid_size - 1) as f64 * 2.0 - 1.0) * dc_half_range;
                 let dc_im = (j as f64 / (grid_size - 1) as f64 * 2.0 - 1.0) * dc_half_range;
-                let (_, pert_iter) = iterate_perturbation(orbit, dc_re, dc_im, max_iter, bailout);
-                let (_, direct_iter) = direct_iterate(center_re + dc_re, center_im + dc_im, max_iter, bailout);
-                if pert_iter != direct_iter {
-                    mismatches += 1;
-                }
+                let (_, pert) = iterate(orbit, dc_re, dc_im, dc_half_range, max_iter, bailout);
+
+                let (c_re, c_im) = (center_re + dc_re, center_im + dc_im);
+                let (_, direct) = direct_iterate(c_re, c_im, max_iter, bailout as f64);
+                let ulp = c_re.abs() * f32::EPSILON as f64;
+                let (_, nudged) = direct_iterate(c_re + ulp, c_im, max_iter, bailout as f64);
+
+                let spread = direct.abs_diff(nudged);
+                assert!(
+                    pert.abs_diff(direct) <= spread,
+                    "dc=({dc_re}, {dc_im}): perturbed {pert} vs direct {direct}, \
+                     which one f32 ULP of c moves only to {nudged}"
+                );
             }
         }
+    }
+
+    #[test]
+    fn bla_run_matches_exact_iteration() {
+        // Radii are 2·ε·|Z|, so a run survives the pull-back through |δc| only
+        // once the view is smaller than that — the regime perturbation is for.
+        let max_delta = 1e-24;
+        let orbit = make_orbit(-0.75, 0.1, 1000, max_delta);
+
+        let level = 4usize;
+        let stride = 1usize << level;
+        assert!(orbit.bla.levels() > level, "orbit is too short for a level-{level} run");
+        let m = stride;
+        let (c, r) = entry(&orbit.bla, level, m >> level);
+        assert!(r > 0.0, "run should have a usable radius");
+
+        let (dc_re, dc_im) = (3e-25, 5e-25);
+        let (start_re, start_im) = (r as f64 * 0.5, 0.0);
+        let (mut d_re, mut d_im) = (start_re, start_im);
+        for v in &orbit.values[m..m + stride] {
+            let [z_re, z_im] = unsplit(*v);
+            let a_re = 2.0 * z_re + d_re;
+            let a_im = 2.0 * z_im + d_im;
+            (d_re, d_im) = (a_re * d_re - a_im * d_im + dc_re, a_re * d_im + a_im * d_re + dc_im);
+        }
+
+        let a = [c[0] as f64, c[1] as f64];
+        let b = [c[2] as f64, c[3] as f64];
+        let ad = cmul(a, [start_re, start_im]);
+        let bc = cmul(b, [dc_re, dc_im]);
+        let error = (ad[0] + bc[0] - d_re).hypot(ad[1] + bc[1] - d_im);
+        let exact = d_re.hypot(d_im);
         assert!(
-            mismatches == 0,
-            "Grid {grid_size}x{grid_size}: {mismatches}/{total} mismatches"
+            error < 1e-6 * exact,
+            "linear run should track the exact one over {stride} iterations: error {error}, exact {exact}"
         );
     }
 
     #[test]
-    fn sa_coefficients_match_brute_force() {
-        let precision = 128;
-        let center = CBig::from_parts(
-            FBig::try_from(-0.75).unwrap().with_precision(precision).value(),
-            FBig::try_from(0.1).unwrap().with_precision(precision).value(),
-        );
-
-        let max_delta = 1e-6;
-        let orbit = compute_reference_orbit_with_sa(&center, 1000, 65536.0, max_delta, 6);
-        let sa = orbit.sa_coefficients.as_ref().expect("SA should be computed");
-        assert!(sa.skip_iterations > 0, "Should skip at least some iterations");
-
-        let dc_re = 3e-7;
-        let dc_im = 5e-7;
-        let u_re = dc_re / sa.scale;
-        let u_im = dc_im / sa.scale;
-        let (eps_re, eps_im) = evaluate_sa_horner(&sa.coefficients, u_re, u_im);
-
-        let mut d_re = 0.0;
-        let mut d_im = 0.0;
-        for &[z_re, z_im] in orbit.values.iter().take(sa.skip_iterations) {
-            let new_d_re = 2.0 * (z_re * d_re - z_im * d_im) + d_re * d_re - d_im * d_im + dc_re;
-            let new_d_im = 2.0 * (z_re * d_im + z_im * d_re) + 2.0 * d_re * d_im + dc_im;
-            d_re = new_d_re;
-            d_im = new_d_im;
+    fn bla_radius_shrinks_with_level() {
+        let orbit = make_orbit(-0.75, 0.1, 1000, 1e-24);
+        // The lookup stops at the first level that fails, which is only correct
+        // because merging never widens a radius.
+        let mut count = orbit.bla.level0() / 2;
+        for level in 1..orbit.bla.levels() {
+            for i in 0..count {
+                let (_, merged) = entry(&orbit.bla, level, i);
+                let (_, half) = entry(&orbit.bla, level - 1, 2 * i);
+                assert!(merged <= half, "level {level} entry {i} widened its radius");
+            }
+            count /= 2;
         }
+    }
 
-        let err_re = (eps_re - d_re).abs();
-        let err_im = (eps_im - d_im).abs();
-        let brute_mag = (d_re * d_re + d_im * d_im).sqrt();
-        let rel_err = ((err_re * err_re + err_im * err_im).sqrt()) / brute_mag.max(1e-30);
-        assert!(
-            rel_err < 0.05,
-            "SA f64 should approximate brute force within 5%, got relative error {rel_err}"
-        );
+    #[test]
+    fn bla_reaches_deeper_at_smaller_delta() {
+        let values: Vec<OrbitValue> = std::iter::once([0.0, 0.0])
+            .chain(std::iter::repeat_n([-0.46113, -0.33428], 1499))
+            .map(|[re, im]: [f64; 2]| {
+                let ((re_m, re_e), (im_m, im_e)) = (split(re), split(im));
+                [re_m, re_e, im_m, im_e]
+            })
+            .collect();
+        let longest = |max_delta: f64| {
+            let table = BlaTable::build(&values, max_delta);
+            (0..table.levels())
+                .rev()
+                .find_map(|level| {
+                    let stride = 1usize << level;
+                    table.lookup(stride, 0.0, 0, stride).map(|(stride, _)| stride)
+                })
+                .unwrap_or(0)
+        };
+        // A narrower view leaves more room in the pull-back.
+        let wide = longest(1e-10);
+        let deep = longest(1e-20);
+        assert!(deep > wide, "deeper zoom should skip further: wide={wide}, deep={deep}");
     }
 
     #[test]
@@ -496,7 +651,7 @@ mod tests {
         let orbit = make_orbit(-0.5, 0.0, 100, 0.01);
         assert_eq!(orbit.escape_iteration, 100, "Reference should not escape");
 
-        let (_, iterations) = iterate_perturbation(&orbit, 0.0, 0.0, 100, 4.0);
+        let (_, iterations) = iterate(&orbit, 0.0, 0.0, 0.01, 100, 4.0);
         assert_eq!(
             iterations, 100,
             "dc=0 with non-escaping reference should give max_iterations"
@@ -515,7 +670,7 @@ mod tests {
             "Reference orbit escape should match direct iteration"
         );
 
-        let (norm, pert_iter) = iterate_perturbation(&orbit, 0.0, 0.0, 100, 4.0);
+        let (norm, pert_iter) = iterate(&orbit, 0.0, 0.0, 0.01, 100, 4.0);
         assert_eq!(
             pert_iter, direct_iter,
             "Perturbation dc=0 should match direct: pert={pert_iter}, direct={direct_iter}"
@@ -531,7 +686,7 @@ mod tests {
         let test_cases: &[(f64, f64)] = &[(0.001, 0.001), (-0.005, 0.003), (0.0, 0.008), (0.009, 0.0)];
 
         for &(dc_re, dc_im) in test_cases {
-            let (pert_norm, pert_iter) = iterate_perturbation(&orbit, dc_re, dc_im, 200, 4.0);
+            let (pert_norm, pert_iter) = iterate(&orbit, dc_re, dc_im, 0.01, 200, 4.0);
             let (direct_norm, direct_iter) = direct_iterate(-0.5 + dc_re, dc_im, 200, 4.0);
 
             assert_eq!(
@@ -539,9 +694,9 @@ mod tests {
                 "Iteration mismatch for dc=({dc_re}, {dc_im}): pert={pert_iter}, direct={direct_iter}"
             );
             if direct_iter < 200 {
-                let rel_diff = (pert_norm - direct_norm).abs() / direct_norm.max(1e-30);
+                let rel_diff = (pert_norm as f64 - direct_norm).abs() / direct_norm.max(1e-30);
                 assert!(
-                    rel_diff < 1e-6,
+                    rel_diff < 1e-5,
                     "Norm mismatch for dc=({dc_re}, {dc_im}): pert={pert_norm}, direct={direct_norm}"
                 );
             }
@@ -564,7 +719,8 @@ mod tests {
         let mut d_re = 0.0;
         let mut d_im = 0.0;
 
-        for (n, &[ref_re, ref_im]) in orbit.values.iter().enumerate().take(50) {
+        for (n, v) in orbit.values.iter().enumerate().take(50) {
+            let [ref_re, ref_im] = unsplit(*v);
             let full_re = ref_re + d_re;
             let full_im = ref_im + d_im;
             let err = ((full_re - z_re).powi(2) + (full_im - z_im).powi(2)).sqrt();
@@ -594,9 +750,8 @@ mod tests {
             orbit.escape_iteration + 1,
             "Orbit should store Z_0 through Z_escape"
         );
-        let last = orbit.values[orbit.escape_iteration];
-        let norm_sq = last[0] * last[0] + last[1] * last[1];
-        assert!(norm_sq > 4.0, "Last orbit value should be escaped");
+        let [re, im] = unsplit(orbit.values[orbit.escape_iteration]);
+        assert!(re * re + im * im > 4.0, "Last orbit value should be escaped");
     }
 
     #[test]
@@ -607,14 +762,14 @@ mod tests {
         let dc_re = -0.8;
         let dc_im = 0.0;
 
-        let (pert_norm, pert_iter) = iterate_perturbation(&orbit, dc_re, dc_im, 200, 4.0);
+        let (pert_norm, pert_iter) = iterate(&orbit, dc_re, dc_im, 0.5, 200, 4.0);
         let (direct_norm, direct_iter) = direct_iterate(0.3 + dc_re, dc_im, 200, 4.0);
 
         assert_eq!(
             pert_iter, direct_iter,
             "Interior pixel: pert={pert_iter}, direct={direct_iter}"
         );
-        assert_eq!(pert_norm, direct_norm, "Both should be 0.0 for interior");
+        assert_eq!(pert_norm as f64, direct_norm, "Both should be 0.0 for interior");
     }
 
     #[test]
@@ -641,43 +796,29 @@ mod tests {
     #[test]
     fn grid_perturbation_vs_direct_large_dc() {
         // dc up to magnitude 1.0 — tests regime where delta dominates the reference
-        let mut orbit = make_orbit(-0.5, 0.0, 200, 1.0);
-        orbit.sa_coefficients = None;
+        let orbit = make_orbit(-0.5, 0.0, 200, 1.0);
         assert_eq!(orbit.escape_iteration, 200);
         assert_grid_matches_direct(&orbit, -0.5, 0.0, 16, 1.0, 200, 4.0);
     }
 
     #[test]
-    fn sa_skip_matches_no_skip() {
-        let center_re = -0.75;
-        let center_im = 0.1;
+    fn bla_matches_exact_loop() {
+        let max_delta = 1e-24;
+        let orbit = make_orbit(-0.75, 0.1, 500, max_delta);
+        let exact = without_bla(&orbit);
 
-        let orbit_sa = make_orbit(center_re, center_im, 500, 1e-4);
-        assert!(
-            orbit_sa.sa_coefficients.is_some(),
-            "SA should be computed for this orbit"
+        let (dc_re, dc_im) = (5e-25, 3e-25);
+        let (norm_bla, iter_bla) = iterate(&orbit, dc_re, dc_im, max_delta, 500, 4.0);
+        let (norm_exact, iter_exact) = iterate(&exact, dc_re, dc_im, max_delta, 500, 4.0);
+
+        assert_eq!(
+            iter_bla, iter_exact,
+            "approximated run should not change the escape iteration"
         );
-
-        let mut orbit_no_sa = orbit_sa.clone();
-        orbit_no_sa.sa_coefficients = None;
-
-        let dc_re = 5e-5;
-        let dc_im = 3e-5;
-
-        let (norm_sa, iter_sa) = iterate_perturbation(&orbit_sa, dc_re, dc_im, 500, 4.0);
-        let (norm_no_sa, iter_no_sa) = iterate_perturbation(&orbit_no_sa, dc_re, dc_im, 500, 4.0);
-
         assert!(
-            (iter_sa as i64 - iter_no_sa as i64).unsigned_abs() <= 1,
-            "SA skip should match no-skip: sa={iter_sa}, no_sa={iter_no_sa}"
+            (norm_bla - norm_exact).abs() <= 0.01 * norm_exact.max(1e-30),
+            "approximated run should not change the escape norm: bla={norm_bla}, exact={norm_exact}"
         );
-        if iter_sa < 500 && iter_no_sa < 500 {
-            let rel_diff = (norm_sa - norm_no_sa).abs() / norm_no_sa.max(1e-30);
-            assert!(
-                rel_diff < 0.01,
-                "Norm with SA should match no-SA: sa={norm_sa}, no_sa={norm_no_sa}"
-            );
-        }
     }
 
     #[test]
@@ -687,7 +828,7 @@ mod tests {
         assert!(ref_escape < 20);
 
         let (_, direct_5) = direct_iterate(0.3, 0.0, 5, 4.0);
-        let (_, pert_5) = iterate_perturbation(&orbit, 0.0, 0.0, 5, 4.0);
+        let (_, pert_5) = iterate(&orbit, 0.0, 0.0, 0.01, 5, 4.0);
 
         if ref_escape > 5 {
             assert_eq!(pert_5, 5, "Should be capped at max_iterations=5");
@@ -697,15 +838,16 @@ mod tests {
     }
 
     #[test]
-    fn orbit_values_match_direct_f64() {
+    fn orbit_values_match_direct() {
         let orbit = make_orbit(-0.5, 0.0, 50, 0.01);
 
         let mut z_re = 0.0;
         let mut z_im = 0.0;
-        for (i, &[ref_re, ref_im]) in orbit.values.iter().enumerate().take(50) {
+        for (i, v) in orbit.values.iter().enumerate().take(50) {
+            let [ref_re, ref_im] = unsplit(*v);
             let err = ((ref_re - z_re).powi(2) + (ref_im - z_im).powi(2)).sqrt();
             assert!(
-                err < 1e-10,
+                err < 1e-6,
                 "Orbit value mismatch at step {i}: orbit=({ref_re},{ref_im}) vs direct=({z_re},{z_im})"
             );
 
@@ -740,7 +882,7 @@ mod tests {
         let dc_re = 0.06;
         let dc_im = 0.06;
 
-        let (_, pert_iter) = iterate_perturbation(&orbit, dc_re, dc_im, 50, 4.0);
+        let (_, pert_iter) = iterate(&orbit, dc_re, dc_im, 0.1, 50, 4.0);
         let (_, direct_iter) = direct_iterate(-0.5 + dc_re, dc_im, 50, 4.0);
 
         assert_eq!(
@@ -757,7 +899,7 @@ mod tests {
         let dc_re = 0.001;
         let dc_im = 0.001;
 
-        let (_, pert_iter) = iterate_perturbation(&orbit, dc_re, dc_im, 100, 4.0);
+        let (_, pert_iter) = iterate(&orbit, dc_re, dc_im, 0.01, 100, 4.0);
         let (_, direct_iter) = direct_iterate(-0.5 + dc_re, dc_im, 100, 4.0);
 
         assert_eq!(
@@ -767,28 +909,16 @@ mod tests {
     }
 
     #[test]
-    fn sa_disabled_when_skip_equals_limit() {
-        let mut orbit = make_orbit(-0.75, 0.1, 100, 1e-6);
-        if let Some(ref mut sa) = orbit.sa_coefficients {
-            sa.skip_iterations = 100;
-        }
-
-        let (_, iter) = iterate_perturbation(&orbit, 0.0, 0.0, 100, 4.0);
-        let (_, direct) = direct_iterate(-0.75, 0.1, 100, 4.0);
-        assert_eq!(iter, direct);
-    }
-
-    #[test]
     fn different_bailout_values() {
         let center = CBig::from_parts(
             FBig::try_from(0.3).unwrap().with_precision(128).value(),
             FBig::try_from(0.5).unwrap().with_precision(128).value(),
         );
-        let orbit = compute_reference_orbit_with_sa(&center, 200, 65536.0, 0.01, 6);
+        let orbit = compute_reference_orbit(&center, 200, 65536.0, 0.01);
 
         for bailout in [4.0, 16.0, 256.0, 65536.0] {
-            let (_, pert_iter) = iterate_perturbation(&orbit, 0.0, 0.0, 200, bailout);
-            let (_, direct_iter) = direct_iterate(0.3, 0.5, 200, bailout);
+            let (_, pert_iter) = iterate(&orbit, 0.0, 0.0, 0.01, 200, bailout);
+            let (_, direct_iter) = direct_iterate(0.3, 0.5, 200, bailout as f64);
 
             assert_eq!(
                 pert_iter, direct_iter,
@@ -798,79 +928,21 @@ mod tests {
     }
 
     #[test]
-    fn recompute_sa_increases_skip_at_deeper_zoom() {
-        let z_re = -0.46113;
-        let z_im = -0.33428;
-        let orbit_len = 1500;
-        let mut values = Vec::with_capacity(orbit_len);
-        values.push([0.0, 0.0]);
-        for _ in 1..orbit_len {
-            values.push([z_re, z_im]);
-        }
-
-        let wide_delta = 1e-10;
-        let deep_delta = 1e-16;
-
-        let mut orbit = ReferenceOrbit {
-            values,
-            center: [z_re, z_im],
-            escape_iteration: orbit_len,
-            computed_max_iterations: orbit_len,
-            sa_coefficients: None,
-        };
-
-        let original_sa = recompute_sa(&orbit, wide_delta, 6, None);
-        let original_skip = original_sa.as_ref().map_or(0, |sa| sa.skip_iterations);
-        orbit.sa_coefficients = original_sa;
-
-        let new_sa = recompute_sa(&orbit, deep_delta, 6, None);
-        let new_skip = new_sa.as_ref().map_or(0, |sa| sa.skip_iterations);
-
-        assert!(
-            original_skip > 100,
-            "Original SA should skip meaningfully: {original_skip}"
-        );
-        assert!(
-            new_skip > original_skip + 50,
-            "Deeper zoom should skip more: original={original_skip}, recomputed={new_skip}"
-        );
-    }
-
-    #[test]
-    fn sa_accuracy_at_high_skip_count() {
-        let center_re = -0.6748093390464783;
-        let center_im = -0.4372471585273743;
-
-        let max_iter = 2000;
+    fn bla_grid_matches_exact_loop_at_deep_zoom() {
+        let max_iterations = 2000;
         let max_delta = 3e-20;
+        let orbit = make_orbit(-0.6748093390464783, -0.4372471585273743, max_iterations, max_delta);
+        let exact = without_bla(&orbit);
 
-        let orbit_sa = make_orbit(center_re, center_im, max_iter, max_delta);
-        let mut orbit_no_sa = orbit_sa.clone();
-        orbit_no_sa.sa_coefficients = None;
-
-        let skip = orbit_sa.sa_coefficients.as_ref().map_or(0, |sa| sa.skip_iterations);
-        let grid_size = 16;
-        let dc_scale = max_delta;
-        let mut mismatches = 0;
-        let total = grid_size * grid_size;
-
-        for py in 0..grid_size {
-            for px in 0..grid_size {
-                let dc_re = (px as f64 / (grid_size - 1) as f64 * 2.0 - 1.0) * dc_scale;
-                let dc_im = (py as f64 / (grid_size - 1) as f64 * 2.0 - 1.0) * dc_scale;
-
-                let (_, iter_sa) = iterate_perturbation(&orbit_sa, dc_re, dc_im, max_iter, 65536.0);
-                let (_, iter_no_sa) = iterate_perturbation(&orbit_no_sa, dc_re, dc_im, max_iter, 65536.0);
-
-                if (iter_sa as i64 - iter_no_sa as i64).unsigned_abs() > 1 {
-                    mismatches += 1;
-                }
+        let grid = 16;
+        for py in 0..grid {
+            for px in 0..grid {
+                let dc_re = (px as f64 / (grid - 1) as f64 * 2.0 - 1.0) * max_delta;
+                let dc_im = (py as f64 / (grid - 1) as f64 * 2.0 - 1.0) * max_delta;
+                let (_, with) = iterate(&orbit, dc_re, dc_im, max_delta, max_iterations, 65536.0);
+                let (_, without) = iterate(&exact, dc_re, dc_im, max_delta, max_iterations, 65536.0);
+                assert_eq!(with, without, "pixel ({px}, {py}) diverged from the exact loop");
             }
         }
-
-        assert!(
-            mismatches * 100 / total < 5,
-            "SA skip {skip}: {mismatches}/{total} mismatches vs brute-force perturbation"
-        );
     }
 }

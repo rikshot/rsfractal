@@ -207,9 +207,7 @@ impl App {
                         ui.colored_label(egui::Color32::LIGHT_GREEN, "Perturbation: active");
                         if let Some(orbit) = &self.mandelbrot.reference_orbit {
                             ui.label(format!("  Orbit: {} iters", orbit.escape_iteration));
-                            if let Some(sa) = &orbit.sa_coefficients {
-                                ui.label(format!("  SA skip: {}", sa.skip_iterations));
-                            }
+                            ui.label(format!("  BLA: {} levels", orbit.bla.levels()));
                         }
                     }
 
@@ -488,21 +486,19 @@ impl ApplicationHandler for App {
 
                 // Update perturbation and coloring AFTER egui has applied zoom/pan/settings
                 {
-                    let was_dirty = self.mandelbrot.perturbation_dirty;
-                    let was_active = self.mandelbrot.perturbation_active;
                     self.mandelbrot.update_perturbation_state();
 
                     let coloring_changed =
                         self.mandelbrot.coloring != prev_coloring || self.mandelbrot.selected_palette != prev_palette;
 
                     let current_hash = self.render_state_hash();
+                    let gpu_rendering = self.gpu_rendering;
 
                     let gpu = self.gpu.as_ref().unwrap();
                     let egui_renderer = self.egui_renderer.as_mut().unwrap();
                     let resources = egui_renderer.callback_resources.get_mut::<FractalResources>().unwrap();
 
                     if self.mandelbrot.perturbation_active
-                        && (!was_active || was_dirty)
                         && let Some(orbit) = &self.mandelbrot.reference_orbit
                     {
                         resources.renderer.update_perturbation(&gpu.device, orbit);
@@ -526,7 +522,7 @@ impl ApplicationHandler for App {
 
                     // After the perturbation update, which sets reference_offset. Gated like
                     // the GPU path, or every egui repaint would force a full CPU render.
-                    let cpu_pixels = if !self.gpu_rendering && state_changed {
+                    let cpu_pixels = if !gpu_rendering && state_changed {
                         let (lw, lh) = self.fractal_logical_size;
                         let w = (lw as usize).max(1);
                         let h = (lh as usize).max(1);
@@ -546,10 +542,11 @@ impl ApplicationHandler for App {
                         let (lw, lh) = self.fractal_logical_size;
                         resources.frame_params = Some(FrameRenderParams::from_mandelbrot(
                             &self.mandelbrot,
-                            self.gpu_rendering,
+                            gpu_rendering,
                             lw,
                             lh,
                             cpu_pixels,
+                            resources.renderer.uploaded_bla(),
                         ));
                         resources.needs_render = true;
                     }
@@ -694,8 +691,6 @@ fn rerender_dump(arg: &str) -> Result<()> {
     );
 
     let t = std::time::Instant::now();
-    mandelbrot.reference_point = None;
-    mandelbrot.perturbation_dirty = true;
     mandelbrot.update_perturbation_state();
     let mut cpu_buf = vec![0u8; (width * height * 4) as usize];
     mandelbrot.render(&mut cpu_buf);

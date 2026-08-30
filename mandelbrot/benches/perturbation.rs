@@ -1,7 +1,7 @@
 use dashu::complex::CBig;
 use dashu::float::FBig;
 use divan::Bencher;
-use rsfractal_mandelbrot::perturbation::{compute_reference_orbit_with_sa, test_orbit_hp};
+use rsfractal_mandelbrot::perturbation::{compute_reference_orbit, test_orbit_hp};
 
 fn main() {
     divan::main();
@@ -39,5 +39,5 @@ fn orbit_test(bencher: Bencher, precision: usize) {
 #[divan::bench(args = PRECISIONS)]
 fn reference_orbit(bencher: Bencher, precision: usize) {
     let c = center(precision);
-    bencher.bench_local(|| compute_reference_orbit_with_sa(divan::black_box(&c), ITERATIONS, 4.0, 1e-9, 6));
+    bencher.bench_local(|| compute_reference_orbit(divan::black_box(&c), ITERATIONS, 4.0, 1e-9));
 }
