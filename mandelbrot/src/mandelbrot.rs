@@ -262,8 +262,7 @@ impl Mandelbrot {
         }
     }
 
-    #[cfg(all(not(target_arch = "aarch64"), not(target_family = "wasm")))]
-    pub(crate) fn iterate_inner(&self, c: &Complex32) -> (Complex32, usize) {
+    fn iterate_inner(&self, c: &Complex32) -> (Complex32, usize) {
         use num::traits::MulAddAssign;
         let mut z: Complex32 = Complex32::ZERO;
         let mut iterations = 0;
@@ -282,80 +281,6 @@ impl Mandelbrot {
             }
         }
         (z, iterations)
-    }
-
-    #[cfg(all(target_family = "wasm", target_feature = "simd128"))]
-    pub(crate) fn iterate_inner(&self, c: &Complex32) -> (Complex32, usize) {
-        use core::arch::wasm32::*;
-        // Pack complex into lower 2 lanes of v128: [re, im, 0, 0]
-        let c = f32x4(c.re, c.im, 0.0, 0.0);
-        let mut z = f32x4_splat(0.0);
-        let mut iterations = 0;
-        let mut old = f32x4_splat(0.0);
-        let mut period = 0;
-        loop {
-            // z*z: (re*re - im*im, 2*re*im)
-            let re = f32x4_extract_lane::<0>(z);
-            let im = f32x4_extract_lane::<1>(z);
-            let re2 = re * re;
-            let im2 = im * im;
-            z = f32x4(
-                re2 - im2 + f32x4_extract_lane::<0>(c),
-                2.0 * re * im + f32x4_extract_lane::<1>(c),
-                0.0,
-                0.0,
-            );
-
-            if f32x4_extract_lane::<0>(z) == f32x4_extract_lane::<0>(old)
-                && f32x4_extract_lane::<1>(z) == f32x4_extract_lane::<1>(old)
-            {
-                let result = Complex32::new(f32x4_extract_lane::<0>(z), f32x4_extract_lane::<1>(z));
-                break (result, self.max_iterations);
-            }
-
-            iterations += 1;
-            period += 1;
-            if period > self.period_length {
-                period = 0;
-                old = z;
-            }
-
-            if re2 + im2 >= self.bailout || iterations >= self.max_iterations {
-                let result = Complex32::new(f32x4_extract_lane::<0>(z), f32x4_extract_lane::<1>(z));
-                break (result, iterations);
-            }
-        }
-    }
-
-    #[cfg(all(target_arch = "aarch64", target_feature = "fcma"))]
-    pub(crate) fn iterate_inner(&self, c: &Complex32) -> (Complex32, usize) {
-        use core::arch::aarch64::*;
-        use core::mem::transmute;
-        unsafe {
-            let c: float32x2_t = transmute(*c);
-            let mut z = vmov_n_f32(0.0);
-            let mut iterations = 0;
-            let mut old = vmov_n_f32(0.0);
-            let mut period = 0;
-            loop {
-                z = vcmla_rot90_f32(vcmla_f32(c, z, z), z, z);
-
-                if u64::MAX == transmute::<uint32x2_t, u64>(vceq_f32(z, old)) {
-                    break (transmute::<float32x2_t, Complex32>(z), self.max_iterations);
-                }
-
-                iterations += 1;
-                period += 1;
-                if period > self.period_length {
-                    period = 0;
-                    old = z;
-                }
-
-                if vaddv_f32(vmul_f32(z, z)) >= self.bailout || iterations >= self.max_iterations {
-                    break (transmute::<float32x2_t, Complex32>(z), iterations);
-                }
-            }
-        }
     }
 
     pub fn zoom(&mut self, x: f32, y: f32, zoom_factor: f32) {
