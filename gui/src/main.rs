@@ -1,11 +1,11 @@
-#![recursion_limit = "256"]
-
 use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::Result;
-use renderer::{FractalCallback, FractalResources, FrameRenderParams, MandelbrotRenderer};
+use num_complex::Complex64;
+use renderer::{FractalCallback, FractalResources, Frame, FrameContent, MandelbrotRenderer, Uniforms};
 use rsfractal_mandelbrot::mandelbrot::{Coloring, Mandelbrot, Rendering};
+use rsfractal_mandelbrot::perturbation::ReferenceOrbit;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, StartCause, WindowEvent};
@@ -21,16 +21,52 @@ struct GpuContext {
     surface_config: wgpu::SurfaceConfiguration,
 }
 
+/// Everything that exists once there is a window, created together in
+/// `resumed` and so present or absent together.
+struct Graphics {
+    window: Arc<Window>,
+    gpu: GpuContext,
+    egui_state: egui_winit::State,
+    egui_renderer: egui_wgpu::Renderer,
+}
+
+impl Graphics {
+    /// The GPU, and the fractal's resources egui holds for its paint callback.
+    fn gpu_and_fractal(&mut self) -> (&GpuContext, &mut FractalResources) {
+        let resources = self
+            .egui_renderer
+            .callback_resources
+            .get_mut::<FractalResources>()
+            .expect("inserted in resumed");
+        (&self.gpu, resources)
+    }
+}
+
+/// Everything a frame of the fractal is drawn from. Equal keys draw the same
+/// image, so a frame is re-rendered exactly when this changes. It is built from
+/// what is actually handed to the renderer, not listed field by field, so an
+/// input added to the uniforms is covered without anyone remembering to.
+#[derive(PartialEq)]
+struct FrameKey {
+    /// The view, iteration cap, exponent, bailout, reference offset and table
+    /// depth: what a GPU frame is drawn from, and a CPU frame's inputs too.
+    uniforms: Uniforms,
+    /// The orbit the uniforms index into. A rebuilt table changes the image
+    /// with no change to the uniforms.
+    orbit: Option<*const ReferenceOrbit>,
+    /// What the palette texture was baked from.
+    coloring: (Coloring, usize),
+    /// `None` on the GPU; on the CPU, the quality it renders at.
+    cpu: Option<Rendering>,
+    size: (u32, u32),
+}
+
 struct App {
     mandelbrot: Mandelbrot,
-    gpu: Option<GpuContext>,
-    window: Option<Arc<Window>>,
+    graphics: Option<Graphics>,
     egui_ctx: egui::Context,
-    egui_state: Option<egui_winit::State>,
-    egui_renderer: Option<egui_wgpu::Renderer>,
-    fractal_logical_size: (u32, u32),
     cpu_pixels: Vec<u8>,
-    last_render_hash: u64,
+    last_frame_key: Option<FrameKey>,
     gpu_rendering: bool,
     last_frame: Option<Instant>,
     fps: f64,
@@ -44,14 +80,10 @@ impl Default for App {
     fn default() -> Self {
         Self {
             mandelbrot: Mandelbrot::default(),
-            gpu: None,
-            window: None,
+            graphics: None,
             egui_ctx: egui::Context::default(),
-            egui_state: None,
-            egui_renderer: None,
-            fractal_logical_size: (1280, 720),
             cpu_pixels: Vec::new(),
-            last_render_hash: 0,
+            last_frame_key: None,
             gpu_rendering: true,
             last_frame: None,
             fps: 0.0,
@@ -138,11 +170,11 @@ struct Flight {
     /// `zoom.x`. Zooming towards it leaves it in place on screen and shrinks the
     /// offset and `zoom.x` by the same factor, so the number is unchanged from
     /// one frame to the next without needing to be re-derived.
-    aim: (f64, f64),
+    aim: Complex64,
     /// The aim's velocity, in the same units per frame. Carried because the
     /// follow is second-order: a filter with no memory of its own motion cannot
     /// arrive anywhere smoothly.
-    velocity: (f64, f64),
+    velocity: Complex64,
     /// Last probe, for the panel readout.
     deepest: usize,
     capped: f64,
@@ -153,8 +185,8 @@ impl Flight {
         Self {
             started: Instant::now(),
             frames: 0,
-            aim: (0.0, 0.0),
-            velocity: (0.0, 0.0),
+            aim: Complex64::ZERO,
+            velocity: Complex64::ZERO,
             deepest: 0,
             capped: 0.0,
         }
@@ -168,7 +200,7 @@ impl Flight {
     /// same frame number is the same view on every machine, which is the whole
     /// point of a benchmark.
     fn advance(&mut self, mandelbrot: &mut Mandelbrot) -> bool {
-        let probe = mandelbrot.probe(FLIGHT_PROBE_GRID, self.aim);
+        let probe = mandelbrot.probe(FLIGHT_PROBE_GRID, (self.aim.re, self.aim.im));
         self.frames += 1;
 
         let Some(probe) = probe else {
@@ -178,8 +210,8 @@ impl Flight {
             // recovering beats both stopping and zooming blindly into black.
             self.deepest = 0;
             self.capped = 1.0;
-            self.aim = (0.0, 0.0);
-            self.velocity = (0.0, 0.0);
+            self.aim = Complex64::ZERO;
+            self.velocity = Complex64::ZERO;
             mandelbrot.zoom_toward_offset((0.0, 0.0), 1.0 / FLIGHT_ZOOM_PER_FRAME);
             return true;
         };
@@ -191,79 +223,45 @@ impl Flight {
         // a spring with its damping set exactly at the value that reaches the
         // target in the least time without crossing it. No overshoot means no
         // ringing, and ringing at a steering rate is the shake.
-        let pull = |target: f64, at: f64, velocity: f64| {
-            FLIGHT_AIM_RESPONSE * FLIGHT_AIM_RESPONSE * (target - at) - 2.0 * FLIGHT_AIM_RESPONSE * velocity
-        };
-        self.velocity.0 += pull(probe.focus.0, self.aim.0, self.velocity.0);
-        self.velocity.1 += pull(probe.focus.1, self.aim.1, self.velocity.1);
-        let speed = self.velocity.0.hypot(self.velocity.1);
+        let focus = Complex64::new(probe.focus.0, probe.focus.1);
+        self.velocity += (focus - self.aim) * (FLIGHT_AIM_RESPONSE * FLIGHT_AIM_RESPONSE)
+            - self.velocity * (2.0 * FLIGHT_AIM_RESPONSE);
+        let speed = self.velocity.norm();
         if speed > FLIGHT_AIM_SPEED {
-            let scale = FLIGHT_AIM_SPEED / speed;
-            self.velocity.0 *= scale;
-            self.velocity.1 *= scale;
+            self.velocity *= FLIGHT_AIM_SPEED / speed;
         }
-        self.aim.0 += self.velocity.0;
-        self.aim.1 += self.velocity.1;
+        self.aim += self.velocity;
 
         let zoom = mandelbrot.zoom.x;
-        mandelbrot.zoom_toward_offset((self.aim.0 * zoom, self.aim.1 * zoom), FLIGHT_ZOOM_PER_FRAME);
-
-        let wanted = mandelbrot.suggested_max_iterations(FLIGHT_REFERENCE_WIDTH);
-        if wanted != mandelbrot.max_iterations {
-            mandelbrot.max_iterations = wanted;
-            mandelbrot.perturbation_dirty = true;
-        }
+        mandelbrot.zoom_toward_offset((self.aim.re * zoom, self.aim.im * zoom), FLIGHT_ZOOM_PER_FRAME);
+        mandelbrot.max_iterations = mandelbrot.suggested_max_iterations(FLIGHT_REFERENCE_WIDTH);
 
         mandelbrot.zoom.x > FLIGHT_FLOOR
     }
 }
 
-impl App {
-    fn render_state_hash(&self) -> u64 {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        self.mandelbrot.position.x.to_bits().hash(&mut h);
-        self.mandelbrot.position.y.to_bits().hash(&mut h);
-        self.mandelbrot.zoom.x.to_bits().hash(&mut h);
-        self.mandelbrot.rotation.to_bits().hash(&mut h);
-        // The perturbation uniforms are measured from the reference, so either
-        // a new reference or the centre moving under the old one has to redraw.
-        // At depth the second leaves the f32 position above bit-for-bit
-        // unchanged — a pan is far below its resolution — and only the offset,
-        // derived from the high-precision centre, sees it.
-        self.mandelbrot.reference_offset.0.to_bits().hash(&mut h);
-        self.mandelbrot.reference_offset.1.to_bits().hash(&mut h);
-        self.mandelbrot.max_iterations.hash(&mut h);
-        self.mandelbrot.exponent.to_bits().hash(&mut h);
-        std::mem::discriminant(&self.mandelbrot.coloring).hash(&mut h);
-        std::mem::discriminant(&self.mandelbrot.rendering).hash(&mut h);
-        self.mandelbrot.selected_palette.hash(&mut h);
-        self.gpu_rendering.hash(&mut h);
-        self.show_ui.hash(&mut h);
-        self.fractal_logical_size.hash(&mut h);
-        h.finish()
-    }
+/// A CPU render of `mandelbrot` at its own resolution, as RGBA bytes.
+fn render_cpu(mandelbrot: &Mandelbrot) -> Vec<u8> {
+    let mut pixels = vec![0u8; mandelbrot.width * mandelbrot.height * 4];
+    mandelbrot.render(&mut pixels);
+    pixels
+}
 
+/// Saves `pixels`, a render of `mandelbrot` at its own resolution, as a PNG.
+fn save_png(path: &str, mandelbrot: &Mandelbrot, pixels: Vec<u8>) {
+    image::RgbaImage::from_raw(mandelbrot.width as u32, mandelbrot.height as u32, pixels)
+        .expect("a render fills its buffer")
+        .save(path)
+        .unwrap_or_else(|e| panic!("Failed to write {path}: {e}"));
+}
+
+impl App {
     /// Starts the flight from the default view, so a run is reproducible: the
     /// steering is a function of the render state alone.
     fn start_flight(&mut self) {
-        let defaults = Mandelbrot::default();
-        self.mandelbrot.position = defaults.position;
-        self.mandelbrot.zoom = defaults.zoom;
-        self.mandelbrot.rotation = defaults.rotation;
-        self.mandelbrot.max_iterations = defaults.max_iterations;
-        self.mandelbrot.high_precision_position = None;
-        self.mandelbrot.reference_point = None;
-        self.mandelbrot.reference_orbit = None;
-        self.mandelbrot.perturbation_active = false;
-        self.mandelbrot.perturbation_dirty = true;
+        self.mandelbrot.reset_view();
+        self.mandelbrot.max_iterations = Mandelbrot::default().max_iterations;
         self.flight = Some(Flight::new());
-    }
-
-    fn fractal_resources(&self) -> Option<&FractalResources> {
-        self.egui_renderer
-            .as_ref()
-            .and_then(|r| r.callback_resources.get::<FractalResources>())
     }
 
     fn debug_dump(&mut self) {
@@ -277,37 +275,28 @@ impl App {
         let json = serde_json::to_string_pretty(&self.mandelbrot).unwrap();
         std::fs::write(format!("{dir}/state.json"), &json).unwrap();
 
-        // Use the fractal viewport size (CentralPanel), not the full window
-        let (width, height) = (self.fractal_logical_size.0.max(1), self.fractal_logical_size.1.max(1));
-
-        let saved_size = (self.mandelbrot.width, self.mandelbrot.height);
-        self.mandelbrot.set_resolution(width as usize, height as usize);
-        let mut cpu_buf = vec![0u8; (width * height * 4) as usize];
-        self.mandelbrot.render(&mut cpu_buf);
-        self.mandelbrot.set_resolution(saved_size.0, saved_size.1);
-
-        let img = image::RgbaImage::from_raw(width, height, cpu_buf).unwrap();
-        img.save(format!("{dir}/cpu_render.png")).unwrap();
-
-        if let (Some(gpu), Some(resources)) = (&self.gpu, self.fractal_resources()) {
-            let gpu_buf = resources.renderer.render_to_image(
-                &gpu.device,
-                &gpu.queue,
-                &self.mandelbrot,
-                width,
-                height,
-                self.mandelbrot.perturbation_active,
-            );
-            let img = image::RgbaImage::from_raw(width, height, gpu_buf).unwrap();
-            img.save(format!("{dir}/gpu_render.png")).unwrap();
+        // At the fractal viewport's size, which the panel keeps the state at.
+        save_png(
+            &format!("{dir}/cpu_render.png"),
+            &self.mandelbrot,
+            render_cpu(&self.mandelbrot),
+        );
+        if let Some(graphics) = &mut self.graphics {
+            let (gpu, resources) = graphics.gpu_and_fractal();
+            let pixels = resources
+                .renderer
+                .render_to_image(&gpu.device, &gpu.queue, &self.mandelbrot);
+            save_png(&format!("{dir}/gpu_render.png"), &self.mandelbrot, pixels);
         }
 
         eprintln!("Debug dump saved to {dir}/");
     }
 
-    fn run_egui(&mut self, window: &Window) -> egui::FullOutput {
-        let egui_state = self.egui_state.as_mut().unwrap();
-        let raw_input = egui_state.take_egui_input(window);
+    fn run_egui(&mut self) -> egui::FullOutput {
+        let raw_input = {
+            let graphics = self.graphics.as_mut().expect("only called with a window");
+            graphics.egui_state.take_egui_input(&graphics.window)
+        };
 
         let mut do_debug_dump = false;
         let mut do_reset = false;
@@ -376,7 +365,6 @@ impl App {
                         .changed()
                     {
                         self.mandelbrot.max_iterations = 1 << log_iter;
-                        self.mandelbrot.perturbation_dirty = true;
                     }
                     ui.label(format!("  = {}", self.mandelbrot.max_iterations));
 
@@ -416,12 +404,10 @@ impl App {
                         self.mandelbrot.replace_reference();
                     }
 
-                    if self.mandelbrot.perturbation_active {
+                    if let Some(orbit) = self.mandelbrot.active_orbit() {
                         ui.colored_label(egui::Color32::LIGHT_GREEN, "Perturbation: active");
-                        if let Some(orbit) = &self.mandelbrot.reference_orbit {
-                            ui.label(format!("  Orbit: {} iters", orbit.escape_iteration));
-                            ui.label(format!("  BLA: {} levels", orbit.bla.levels()));
-                        }
+                        ui.label(format!("  Orbit: {} iters", orbit.escape_iteration));
+                        ui.label(format!("  BLA: {} levels", orbit.bla.levels()));
                     }
 
                     ui.separator();
@@ -472,14 +458,13 @@ impl App {
 
                     let (rect, response) = ui.allocate_exact_size(available, egui::Sense::drag());
 
-                    // Sync mandelbrot dimensions and zoom.y to the actual viewport
-                    // so all coordinate mappings are consistent.
+                    // The fractal renders at the viewport's size, and every
+                    // coordinate mapping reads it from here.
                     let vp_w = (available.x as usize).max(1);
                     let vp_h = (available.y as usize).max(1);
                     if self.mandelbrot.width != vp_w || self.mandelbrot.height != vp_h {
                         self.mandelbrot.set_resolution(vp_w, vp_h);
                     }
-                    self.mandelbrot.zoom.y = self.mandelbrot.zoom.x * (vp_h as f64 / vp_w as f64);
 
                     if response.dragged() {
                         let delta = response.drag_delta();
@@ -517,8 +502,6 @@ impl App {
                         }
                     }
 
-                    self.fractal_logical_size = (rect.width() as u32, rect.height() as u32);
-
                     ui.painter()
                         .add(egui_wgpu::Callback::new_paint_callback(rect, FractalCallback));
                 });
@@ -535,18 +518,75 @@ impl App {
             }
         }
         if do_reset {
-            let defaults = Mandelbrot::default();
             self.flight = None;
-            self.mandelbrot.position = defaults.position;
-            self.mandelbrot.zoom = defaults.zoom;
-            self.mandelbrot.rotation = defaults.rotation;
-            self.mandelbrot.high_precision_position = None;
-            self.mandelbrot.reference_point = None;
-            self.mandelbrot.perturbation_dirty = true;
+            self.mandelbrot.reset_view();
         }
 
         output
     }
+
+    /// Prepares this frame of the fractal for [`FractalCallback::prepare`] to
+    /// draw, after egui has applied this frame's input. Re-renders only when
+    /// the [`FrameKey`] changed: on the CPU path a render is the whole cost.
+    fn prepare_fractal(&mut self) {
+        self.mandelbrot.update_perturbation_state();
+
+        let (gpu, resources) = self
+            .graphics
+            .as_mut()
+            .expect("only called with a window")
+            .gpu_and_fractal();
+        resources.renderer.sync(&gpu.device, &gpu.queue, &self.mandelbrot);
+
+        let (width, height) = (self.mandelbrot.width as u32, self.mandelbrot.height as u32);
+        let key = FrameKey {
+            uniforms: resources.renderer.uniforms(&self.mandelbrot, width, height),
+            orbit: self.mandelbrot.active_orbit().map(Arc::as_ptr),
+            coloring: (self.mandelbrot.coloring, self.mandelbrot.selected_palette),
+            cpu: (!self.gpu_rendering).then_some(self.mandelbrot.rendering),
+            size: (width, height),
+        };
+        if resources.frame.is_some() && self.last_frame_key.as_ref() == Some(&key) {
+            return;
+        }
+
+        // Reclaim last frame's buffer so the two ping-pong.
+        if let Some(Frame {
+            content: FrameContent::Cpu(previous),
+            ..
+        }) = resources.frame.take()
+        {
+            self.cpu_pixels = previous;
+        }
+        let content = if self.gpu_rendering {
+            FrameContent::Gpu(key.uniforms)
+        } else {
+            let mut buffer = std::mem::take(&mut self.cpu_pixels);
+            buffer.resize(width as usize * height as usize * 4, 0);
+            self.mandelbrot.render(&mut buffer);
+            FrameContent::Cpu(buffer)
+        };
+        resources.frame = Some(Frame { width, height, content });
+        resources.needs_render = true;
+        self.last_frame_key = Some(key);
+    }
+}
+
+/// The adapter both entry points render with, and a device on it. `surface`,
+/// when there is a window, is one the adapter has to be able to present to.
+fn request_device(
+    instance: &wgpu::Instance,
+    surface: Option<&wgpu::Surface>,
+) -> (wgpu::Adapter, wgpu::Device, wgpu::Queue) {
+    let adapter = wgpu_block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        compatible_surface: surface,
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        ..Default::default()
+    }))
+    .expect("No GPU adapter found");
+    let (device, queue) =
+        wgpu_block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).expect("Failed to create device");
+    (adapter, device, queue)
 }
 
 impl ApplicationHandler for App {
@@ -554,9 +594,9 @@ impl ApplicationHandler for App {
     /// tooltip delays, text cursor blink); turn them back into a redraw.
     fn new_events(&mut self, _event_loop: &winit::event_loop::ActiveEventLoop, cause: StartCause) {
         if matches!(cause, StartCause::ResumeTimeReached { .. })
-            && let Some(window) = &self.window
+            && let Some(graphics) = &self.graphics
         {
-            window.request_redraw();
+            graphics.window.request_redraw();
         }
     }
 
@@ -577,15 +617,7 @@ impl ApplicationHandler for App {
         let window_size = window.inner_size();
         let instance = wgpu::Instance::default();
         let surface = instance.create_surface(window.clone()).unwrap();
-        let adapter = wgpu_block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            compatible_surface: Some(&surface),
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            ..Default::default()
-        }))
-        .expect("No GPU adapter found");
-
-        let (device, queue) =
-            wgpu_block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).expect("Failed to create device");
+        let (adapter, device, queue) = request_device(&instance, Some(&surface));
 
         let surface_caps = surface.get_capabilities(&adapter);
         let surface_format = surface_caps
@@ -622,20 +654,22 @@ impl ApplicationHandler for App {
 
         egui_renderer.callback_resources.insert(FractalResources {
             renderer: fractal_renderer,
-            frame_params: None,
+            frame: None,
             needs_render: true,
         });
 
-        self.egui_state = Some(egui_state);
-        self.egui_renderer = Some(egui_renderer);
-        self.gpu = Some(GpuContext {
-            device,
-            queue,
-            surface,
-            surface_config,
+        window.request_redraw();
+        self.graphics = Some(Graphics {
+            window,
+            gpu: GpuContext {
+                device,
+                queue,
+                surface,
+                surface_config,
+            },
+            egui_state,
+            egui_renderer,
         });
-        self.window = Some(window);
-        self.window.as_ref().unwrap().request_redraw();
     }
 
     fn window_event(
@@ -646,33 +680,28 @@ impl ApplicationHandler for App {
     ) {
         // Feed events to egui (skip RedrawRequested to avoid infinite repaint loop)
         if !matches!(event, WindowEvent::RedrawRequested)
-            && let Some(egui_state) = &mut self.egui_state
-            && let Some(window) = &self.window
+            && let Some(graphics) = &mut self.graphics
         {
-            let response = egui_state.on_window_event(window, &event);
+            let response = graphics.egui_state.on_window_event(&graphics.window, &event);
             let is_cursor_move = matches!(event, WindowEvent::CursorMoved { .. });
             if response.repaint
                 && (!is_cursor_move || self.egui_ctx.is_pointer_over_egui() || self.egui_ctx.egui_is_using_pointer())
             {
-                window.request_redraw();
+                graphics.window.request_redraw();
             }
         }
-
-        let prev_coloring = self.mandelbrot.coloring;
-        let prev_palette = self.mandelbrot.selected_palette;
 
         match event {
             WindowEvent::CloseRequested => {
                 event_loop.exit();
             }
             WindowEvent::Resized(size) => {
-                if let Some(gpu) = &mut self.gpu {
+                if let Some(graphics) = &mut self.graphics {
+                    let gpu = &mut graphics.gpu;
                     gpu.surface_config.width = size.width.max(1);
                     gpu.surface_config.height = size.height.max(1);
                     gpu.surface.configure(&gpu.device, &gpu.surface_config);
-                    if let Some(window) = &self.window {
-                        window.request_redraw();
-                    }
+                    graphics.window.request_redraw();
                 }
             }
             WindowEvent::KeyboardInput {
@@ -687,8 +716,8 @@ impl ApplicationHandler for App {
                 winit::keyboard::KeyCode::Escape => event_loop.exit(),
                 winit::keyboard::KeyCode::KeyH => {
                     self.show_ui = !self.show_ui;
-                    if let Some(window) = &self.window {
-                        window.request_redraw();
+                    if let Some(graphics) = &self.graphics {
+                        graphics.window.request_redraw();
                     }
                 }
                 _ => (),
@@ -711,13 +740,12 @@ impl ApplicationHandler for App {
                     self.flight = alive.then_some(flight);
                 }
 
-                if self.gpu.is_none() || self.window.is_none() || self.egui_renderer.is_none() {
+                if self.graphics.is_none() {
                     return;
                 }
 
                 // Run egui FIRST (processes scroll/drag input, modifies mandelbrot state)
-                let window = self.window.clone().unwrap();
-                let full_output = self.run_egui(&window);
+                let full_output = self.run_egui();
                 let repaint_delay = full_output
                     .viewport_output
                     .get(&egui::ViewportId::ROOT)
@@ -725,81 +753,18 @@ impl ApplicationHandler for App {
                     .unwrap_or(std::time::Duration::MAX);
 
                 // Update perturbation and coloring AFTER egui has applied zoom/pan/settings
-                {
-                    self.mandelbrot.update_perturbation_state();
+                self.prepare_fractal();
 
-                    let coloring_changed =
-                        self.mandelbrot.coloring != prev_coloring || self.mandelbrot.selected_palette != prev_palette;
-
-                    let current_hash = self.render_state_hash();
-                    let gpu_rendering = self.gpu_rendering;
-
-                    let gpu = self.gpu.as_ref().unwrap();
-                    let egui_renderer = self.egui_renderer.as_mut().unwrap();
-                    let resources = egui_renderer.callback_resources.get_mut::<FractalResources>().unwrap();
-
-                    if self.mandelbrot.perturbation_active
-                        && let Some(orbit) = &self.mandelbrot.reference_orbit
-                    {
-                        resources.renderer.update_perturbation(&gpu.device, orbit);
-                    }
-
-                    if coloring_changed {
-                        resources
-                            .renderer
-                            .update_coloring(&gpu.device, &gpu.queue, &self.mandelbrot);
-                    }
-
-                    let state_changed = current_hash != self.last_render_hash || resources.frame_params.is_none();
-
-                    // Reclaim last frame's buffer so the two ping-pong; safe because
-                    // frame_params is replaced wholesale whenever state changed.
-                    if state_changed
-                        && let Some(previous) = resources.frame_params.as_mut().and_then(|p| p.cpu_pixels.take())
-                    {
-                        self.cpu_pixels = previous;
-                    }
-
-                    // After the perturbation update, which sets reference_offset. Gated like
-                    // the GPU path, or every egui repaint would force a full CPU render.
-                    let cpu_pixels = if !gpu_rendering && state_changed {
-                        let (lw, lh) = self.fractal_logical_size;
-                        let w = (lw as usize).max(1);
-                        let h = (lh as usize).max(1);
-                        if self.mandelbrot.width != w || self.mandelbrot.height != h {
-                            self.mandelbrot.set_resolution(w, h);
-                        }
-                        let mut buffer = std::mem::take(&mut self.cpu_pixels);
-                        buffer.resize(w * h * 4, 0);
-                        self.mandelbrot.render(&mut buffer);
-                        Some(buffer)
-                    } else {
-                        None
-                    };
-
-                    if state_changed {
-                        self.last_render_hash = current_hash;
-                        let (lw, lh) = self.fractal_logical_size;
-                        resources.frame_params = Some(FrameRenderParams::from_mandelbrot(
-                            &self.mandelbrot,
-                            gpu_rendering,
-                            lw,
-                            lh,
-                            cpu_pixels,
-                            resources.renderer.uploaded_bla(),
-                        ));
-                        resources.needs_render = true;
-                    }
-                }
-
-                let gpu = self.gpu.as_ref().unwrap();
-                let egui_state = self.egui_state.as_mut().unwrap();
-                egui_state.handle_platform_output(&window, full_output.platform_output);
+                let graphics = self.graphics.as_mut().expect("checked above");
+                let (window, gpu) = (&graphics.window, &graphics.gpu);
+                graphics
+                    .egui_state
+                    .handle_platform_output(window, full_output.platform_output);
                 let paint_jobs = self
                     .egui_ctx
                     .tessellate(full_output.shapes, full_output.pixels_per_point);
 
-                let egui_renderer = self.egui_renderer.as_mut().unwrap();
+                let egui_renderer = &mut graphics.egui_renderer;
                 // `TexturesDelta` asserts on drop that every delta was applied, so drain it.
                 let mut textures_delta = full_output.textures_delta;
                 for (id, deltas) in textures_delta.set.drain() {
@@ -923,64 +888,29 @@ fn rerender_dump(arg: &str) -> Result<()> {
     let json = std::fs::read_to_string(&state_path).unwrap_or_else(|e| panic!("Failed to read {state_path}: {e}"));
     let mut mandelbrot = Mandelbrot::load_state(&json).unwrap_or_else(|e| panic!("Failed to parse {state_path}: {e}"));
 
-    let width = mandelbrot.width as u32;
-    let height = mandelbrot.height as u32;
     eprintln!(
-        "Re-rendering {dir}/ at {width}x{height}, max_iter={}",
-        mandelbrot.max_iterations
+        "Re-rendering {dir}/ at {}x{}, max_iter={}",
+        mandelbrot.width, mandelbrot.height, mandelbrot.max_iterations
     );
 
     let t = std::time::Instant::now();
     mandelbrot.update_perturbation_state();
-    let mut cpu_buf = vec![0u8; (width * height * 4) as usize];
-    mandelbrot.render(&mut cpu_buf);
+    let cpu = render_cpu(&mandelbrot);
     eprintln!("  CPU: {:.1}ms", t.elapsed().as_secs_f64() * 1000.0);
-    image::RgbaImage::from_raw(width, height, cpu_buf)
-        .unwrap()
-        .save(format!("{dir}/cpu_render.png"))
-        .unwrap();
+    save_png(&format!("{dir}/cpu_render.png"), &mandelbrot, cpu);
 
-    let instance = wgpu::Instance::default();
-    let adapter = wgpu_block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::HighPerformance,
-        ..Default::default()
-    }))
-    .expect("No GPU adapter");
-    let (device, queue) =
-        wgpu_block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).expect("Failed to create device");
-
-    let texture_format = wgpu::TextureFormat::Bgra8UnormSrgb;
-    let mut renderer = MandelbrotRenderer::new(&device, &queue, &mandelbrot, texture_format);
-
-    if mandelbrot.perturbation_active
-        && let Some(orbit) = &mandelbrot.reference_orbit
-    {
-        renderer.update_perturbation(&device, orbit);
-    }
+    let (_, device, queue) = request_device(&wgpu::Instance::default(), None);
+    // No window, so no surface format: the blit is never drawn here.
+    let mut renderer = MandelbrotRenderer::new(&device, &queue, &mandelbrot, wgpu::TextureFormat::Rgba8UnormSrgb);
 
     let t = std::time::Instant::now();
-    let gpu_buf = renderer.render_to_image(
-        &device,
-        &queue,
-        &mandelbrot,
-        width,
-        height,
-        mandelbrot.perturbation_active,
-    );
-    let _ = device.poll(wgpu::PollType::Wait {
-        submission_index: None,
-        timeout: None,
-    });
+    let gpu = renderer.render_to_image(&device, &queue, &mandelbrot);
     eprintln!(
         "  GPU: {:.1}ms (perturbation={})",
         t.elapsed().as_secs_f64() * 1000.0,
         mandelbrot.perturbation_active
     );
-
-    image::RgbaImage::from_raw(width, height, gpu_buf)
-        .unwrap()
-        .save(format!("{dir}/gpu_render.png"))
-        .unwrap();
+    save_png(&format!("{dir}/gpu_render.png"), &mandelbrot, gpu);
 
     eprintln!("Done. Images written to {dir}/");
     Ok(())

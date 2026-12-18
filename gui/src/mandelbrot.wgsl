@@ -1,11 +1,3 @@
-const LN2: f32 = 0.6931471805599453;
-
-@vertex
-fn vs_main(@builtin(vertex_index) vertex_index: u32) -> @builtin(position) vec4f {
-    var positions = array(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
-    return vec4f(positions[vertex_index], 0.0, 1.0);
-}
-
 // One affine map from pixel to c, rather than a pair of independent ranges: a
 // rotated view no longer steps along the axes, so x and y each contribute to
 // both components. The viewport size is already divided out of the steps.
@@ -20,12 +12,6 @@ struct Params {
 
 @group(0) @binding(0)
 var<uniform> params: Params;
-
-@group(0) @binding(1)
-var color_texture: texture_2d<f32>;
-
-@group(0) @binding(2)
-var color_sampler: sampler;
 
 @fragment
 fn fs_main(@builtin(position) input: vec4f) -> @location(0) vec4f {
@@ -84,11 +70,5 @@ fn fs_main(@builtin(position) input: vec4f) -> @location(0) vec4f {
         return vec4f(0.0, 0.0, 0.0, 1.0);
     }
 
-    let zn = log(re2 + im2) / 2.0;
-    let nu = log(zn / LN2) / LN2;
-    let smoothed = max(f32(iterations) + 1.0 - nu, 0.0);
-
-    let s = pow(smoothed / f32(params.max_iterations), params.exponent);
-
-    return textureSampleLevel(color_texture, color_sampler, vec2f(s, 0.5), 0.0);
+    return color_pixel(re2 + im2, iterations, params.max_iterations, params.exponent);
 }

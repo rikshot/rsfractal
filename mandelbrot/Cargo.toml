@@ -13,7 +13,7 @@ license.workspace = true
 num = "*"
 rayon = "*"
 colorgrad = { version = "*", features = ["lab"] }
-serde = { version = "*", features = ["derive", "rc"] }
+serde = { version = "*", features = ["derive"] }
 image = { version = "*", default-features = false, features = [
     "png",
 ], optional = true }

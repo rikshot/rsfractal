@@ -1,5 +1,7 @@
+use std::sync::{Arc, OnceLock};
+
 use dashu::complex::CBig;
-use dashu::float::{Context as FloatContext, FBig};
+use dashu::float::FBig;
 
 /// Lift an f64 pair into a complex value carrying a precision cap.
 pub fn complex_from_f64(re: f64, im: f64, precision: usize) -> CBig {
@@ -9,17 +11,23 @@ pub fn complex_from_f64(re: f64, im: f64, precision: usize) -> CBig {
 
 /// Both parts as f64. Reads the `Repr`s directly, so this costs the same single
 /// significand clone per part as `FBig::to_f64` would.
-pub fn to_f64_parts(z: &CBig) -> [f64; 2] {
+pub(crate) fn to_f64_parts(z: &CBig) -> [f64; 2] {
     [z.re().to_f64().value(), z.im().to_f64().value()]
 }
 
-/// `|z|²`, hand-rolled rather than `CBig::norm` because this only feeds the
-/// bailout comparison — the guard digits `norm` adds are wasted work here.
-pub fn norm_sqr(z: &CBig) -> FBig {
-    let ctx = FloatContext::new(z.precision());
-    let re2 = ctx.sqr(z.re()).unwrap().value();
-    let im2 = ctx.sqr(z.im()).unwrap().value();
-    re2 + im2
+/// `|z|²` in f64. Enough for every bailout test, high-precision orbits
+/// included: both renderers decide escape in f32, and the f64 parts are already
+/// in hand where the orbit is stored.
+pub(crate) fn norm_sqr_f64([re, im]: [f64; 2]) -> f64 {
+    re * re + im * im
+}
+
+/// The orbit of 0 under `z² + c` in f64 — `Z_0 = 0`, `Z_1 = c`, and so on —
+/// without end: every caller stops it at the bailout or its own budget.
+pub(crate) fn orbit_f64(c_re: f64, c_im: f64) -> impl Iterator<Item = [f64; 2]> {
+    std::iter::successors(Some([0.0f64, 0.0]), move |&[re, im]| {
+        Some([re * re - im * im + c_re, 2.0 * re * im + c_im])
+    })
 }
 
 /// One reference orbit value as `(re_mantissa, re_exponent, im_mantissa,
@@ -44,8 +52,7 @@ fn split(v: f64) -> (f32, f32) {
     (mantissa as f32, exponent as f32)
 }
 
-fn split_parts(z: &CBig) -> OrbitValue {
-    let [re, im] = to_f64_parts(z);
+fn split_pair([re, im]: [f64; 2]) -> OrbitValue {
     let ((re_m, re_e), (im_m, im_e)) = (split(re), split(im));
     [re_m, re_e, im_m, im_e]
 }
@@ -59,36 +66,75 @@ fn unsplit(v: OrbitValue) -> [f64; 2] {
 
 #[derive(Clone, Debug)]
 pub struct ReferenceOrbit {
-    pub values: Vec<OrbitValue>,
+    /// The point the orbit is of. Kept with the orbit rather than beside it, so
+    /// dropping the one drops the other and nothing can name a reference whose
+    /// orbit is gone.
+    pub(crate) center: CBig,
+    /// Shared rather than owned, so a table rebuilt for a wider view
+    /// ([`Self::with_bla`]) neither copies the orbit nor makes the renderer
+    /// upload it again.
+    pub values: Arc<Vec<OrbitValue>>,
     pub escape_iteration: usize,
     /// The `max_iterations` this orbit was computed with, so an orbit that
     /// escaped early is not recomputed for no gain.
-    pub computed_max_iterations: usize,
+    pub(crate) computed_max_iterations: usize,
     pub bla: BlaTable,
+    /// [`derivative_profile`] of `values`, built the first time the steered
+    /// zoom asks and shared like the values it is derived from.
+    detail_profile: Arc<OnceLock<Vec<f64>>>,
 }
 
 impl ReferenceOrbit {
-    /// Reference value `Z_n`, reassembled from the stored mantissa/exponent pair.
-    pub fn value(&self, index: usize) -> [f64; 2] {
-        unsplit(self.values[index])
+    /// The same orbit with its table rebuilt for a view whose `|δc|` reaches
+    /// `max_delta`. Shares the values, and with them the GPU's copy of them.
+    pub(crate) fn with_bla(&self, max_delta: f64) -> Self {
+        Self {
+            center: self.center.clone(),
+            values: self.values.clone(),
+            escape_iteration: self.escape_iteration,
+            computed_max_iterations: self.computed_max_iterations,
+            bla: BlaTable::build(&self.values, max_delta),
+            detail_profile: self.detail_profile.clone(),
+        }
     }
 
     /// How many iterations the view around this reference can spend usefully.
-    /// See [`DetailTracker`], which this drives over the stored orbit.
-    pub fn iterations_for_detail(&self, pixel_spacing: f64, bailout: f32, detail: f64) -> DetailIterations {
-        let Some(mut tracker) = DetailTracker::new(pixel_spacing, bailout, detail) else {
+    /// See [`Derivative`].
+    ///
+    /// The steered zoom asks this every frame with a target that moves a little
+    /// each time, so the running maximum of `log2|D|` along the orbit — which
+    /// depends on the orbit alone — is built once and searched, rather than the
+    /// derivative being re-run from the start each frame.
+    pub(crate) fn iterations_for_detail(&self, pixel_spacing: f64, bailout: f32) -> DetailIterations {
+        let Some(target) = detail_target(pixel_spacing, bailout) else {
             return DetailIterations::Bounded;
         };
-        for index in 0..self.values.len() {
-            if tracker.step(self.value(index)) {
-                return DetailIterations::Sufficient(index + 1);
-            }
+        let profile = self.detail_profile.get_or_init(|| derivative_profile(&self.values));
+        // Non-decreasing, so this is the first index the sequential walk would
+        // have stopped at.
+        let fired = profile.partition_point(|&reached| reached <= target);
+        if fired < profile.len() {
+            return DetailIterations::Sufficient(fired + 1);
         }
-        tracker.verdict(
+        verdict(
+            target,
+            profile.last().copied().unwrap_or(f64::NEG_INFINITY),
             (self.escape_iteration < self.computed_max_iterations).then_some(self.escape_iteration),
             self.values.len(),
         )
     }
+}
+
+/// Sub-pixel headroom the iteration budget is sized for. An eighth of a pixel
+/// keeps the escape-time bands from crawling under a supersampled edge.
+const DETAIL: f64 = 8.0;
+
+/// `log2` of the derivative that puts a one-pixel step past the bailout, at
+/// [`DETAIL`]'s sub-pixel headroom; `None` for a spacing nothing can be sized
+/// against.
+fn detail_target(pixel_spacing: f64, bailout: f32) -> Option<f64> {
+    (pixel_spacing > 0.0 && !pixel_spacing.is_nan())
+        .then(|| (bailout as f64).sqrt().log2() - (pixel_spacing / DETAIL).log2())
 }
 
 /// Decides how many iterations a view can spend before nothing it draws can
@@ -99,39 +145,37 @@ impl ReferenceOrbit {
 /// `|δ·D_n|` passes the bailout radius. Once that holds for a `δ` of one pixel,
 /// every pixel but the centre's own has escaped and every band still to come is
 /// finer than the screen — which makes this the largest iteration count the view
-/// can spend and still show something new.
+/// can spend and still show something new: the first `n` at which the running
+/// maximum of `log2|D|` passes [`detail_target`].
 ///
 /// No function of the zoom alone can stand in for it: at one and the same zoom a
 /// dendrite needs 66 iterations and the inside of a minibrot a quarter million.
 /// Nor can the deepest pixel on screen, which is unbounded — there is always a
 /// pixel closer to the boundary — and says nothing about what is visible.
-pub struct DetailTracker {
-    /// `log2` of the derivative that puts a one-pixel step past the bailout.
-    target: f64,
+struct Derivative {
     /// `D`, carried as `(re, im) · 2^exponent` so it can outgrow f64's range: at
     /// a zoom of 1e-300 the derivative it has to reach is of order 1e300.
     re: f64,
     im: f64,
     exponent: i32,
+    /// The running maximum of `log2|D|`.
     reached: f64,
 }
 
-impl DetailTracker {
-    /// `detail` buys sub-pixel headroom: 1.0 resolves to the pixel grid, 8.0 to
-    /// an eighth of a pixel.
-    pub fn new(pixel_spacing: f64, bailout: f32, detail: f64) -> Option<Self> {
-        (pixel_spacing > 0.0 && !pixel_spacing.is_nan()).then(|| Self {
-            target: (bailout as f64).sqrt().log2() - (pixel_spacing / detail.max(1.0)).log2(),
+impl Derivative {
+    fn new() -> Self {
+        Self {
             re: 0.0,
             im: 0.0,
             exponent: 0,
             reached: f64::NEG_INFINITY,
-        })
+        }
     }
 
-    /// Feeds `Z_n`, advancing `D` by `D <- 2·Z·D + 1`. True once the bands around
-    /// the orbit are finer than a pixel, so `n + 1` iterations are enough.
-    pub fn step(&mut self, z: [f64; 2]) -> bool {
+    /// Feeds `Z_n`, advancing `D` by `D <- 2·Z·D + 1`, and returns the running
+    /// maximum of `log2|D|` — infinite once `D` has overflowed, which passes any
+    /// target.
+    fn step(&mut self, z: [f64; 2]) -> f64 {
         const RENORM: i32 = 512;
         // The `+ 1` is scaled into D's current exponent; once that underflows the
         // term is genuinely negligible beside D itself.
@@ -143,53 +187,93 @@ impl DetailTracker {
         self.im = im;
         let magnitude = re.hypot(im);
         if !magnitude.is_finite() {
-            return true;
+            return f64::INFINITY;
         }
         if magnitude > 0.0 {
             self.reached = self.reached.max(magnitude.log2() + self.exponent as f64);
-            if self.reached > self.target {
-                return true;
-            }
         }
         if magnitude > pow2_or_zero(RENORM) {
             self.re *= pow2_or_zero(-RENORM);
             self.im *= pow2_or_zero(-RENORM);
             self.exponent += RENORM;
         }
-        false
-    }
-
-    /// What to conclude when the orbit ended without [`Self::step`] firing, after
-    /// `length` values. `escaped_at` is the iteration it left the set, if it did.
-    pub fn verdict(&self, escaped_at: Option<usize>, length: usize) -> DetailIterations {
-        // An orbit that left the set bounds its view on its own: it did not run
-        // out of budget, it ended, and nothing near it outlives it.
-        if let Some(n) = escaped_at {
-            return DetailIterations::Sufficient(n);
-        }
-        // A derivative this small after a whole orbit was not merely cut short:
-        // the parameter is on a superattracting cycle, where `Z_p` is zero and
-        // `D` cannot grow, so the view is descending into solid interior.
-        if self.reached < 24.0 {
-            return DetailIterations::Bounded;
-        }
-        // `log|D|` grows about linearly in n along a bounded orbit, so how far
-        // short it fell scales into how much further it had to run. Estimating
-        // that beats doubling the budget every frame until the criterion fires,
-        // which overshoots by up to a factor of two and takes several frames of
-        // visibly jumping numbers to get there.
-        let estimate = length as f64 * (self.target / self.reached);
-        DetailIterations::Truncated(if estimate.is_finite() {
-            (estimate as usize).max(length + 1)
-        } else {
-            length * 2
-        })
+        self.reached
     }
 }
 
-/// What [`DetailTracker`] could conclude.
+/// [`Derivative::step`]'s answer after every value of `values`, ending early at
+/// the first infinite one.
+fn derivative_profile(values: &[OrbitValue]) -> Vec<f64> {
+    let mut derivative = Derivative::new();
+    let mut profile = Vec::with_capacity(values.len());
+    for &value in values {
+        let reached = derivative.step(unsplit(value));
+        profile.push(reached);
+        if reached.is_infinite() {
+            break;
+        }
+    }
+    profile
+}
+
+/// [`ReferenceOrbit::iterations_for_detail`] for a view too shallow for
+/// perturbation, where there is no stored reference to read: the orbit of `c`
+/// itself, iterated in f64 up to `max_iterations`.
+pub(crate) fn detail_iterations_f64(
+    c: [f64; 2],
+    max_iterations: usize,
+    pixel_spacing: f64,
+    bailout: f32,
+) -> DetailIterations {
+    let Some(target) = detail_target(pixel_spacing, bailout) else {
+        return DetailIterations::Bounded;
+    };
+    let mut derivative = Derivative::new();
+    for (n, z) in orbit_f64(c[0], c[1]).enumerate() {
+        if n > 0 && norm_sqr_f64(z) > bailout as f64 {
+            return verdict(target, derivative.reached, Some(n), n);
+        }
+        if n == max_iterations {
+            break;
+        }
+        if derivative.step(z) > target {
+            return DetailIterations::Sufficient(n + 1);
+        }
+    }
+    verdict(target, derivative.reached, None, max_iterations)
+}
+
+/// What to conclude when an orbit of `length` values ended without its
+/// derivative reaching `target`, having got as far as `reached`. `escaped_at`
+/// is the iteration it left the set, if it did.
+fn verdict(target: f64, reached: f64, escaped_at: Option<usize>, length: usize) -> DetailIterations {
+    // An orbit that left the set bounds its view on its own: it did not run
+    // out of budget, it ended, and nothing near it outlives it.
+    if let Some(n) = escaped_at {
+        return DetailIterations::Sufficient(n);
+    }
+    // A derivative this small after a whole orbit was not merely cut short:
+    // the parameter is on a superattracting cycle, where `Z_p` is zero and
+    // `D` cannot grow, so the view is descending into solid interior.
+    if reached < 24.0 {
+        return DetailIterations::Bounded;
+    }
+    // `log|D|` grows about linearly in n along a bounded orbit, so how far
+    // short it fell scales into how much further it had to run. Estimating
+    // that beats doubling the budget every frame until the criterion fires,
+    // which overshoots by up to a factor of two and takes several frames of
+    // visibly jumping numbers to get there.
+    let estimate = length as f64 * (target / reached);
+    DetailIterations::Truncated(if estimate.is_finite() {
+        (estimate as usize).max(length + 1)
+    } else {
+        length * 2
+    })
+}
+
+/// What [`Derivative`] could conclude about a view.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DetailIterations {
+pub(crate) enum DetailIterations {
     /// The escape-time bands fell below a pixel here, so this is the largest
     /// iteration count the view can spend and still show something new.
     Sufficient(usize),
@@ -239,10 +323,16 @@ struct Bla {
 
 /// Zhuoran's bivariate linear approximation, in place of series approximation.
 ///
-/// Level `l` covers `1 << l` iterations and its entry `i` starts at reference
-/// index `i << l`, so a run can only begin where the index is a multiple of its
-/// stride. Levels are built by merging adjacent pairs, which keeps the whole
-/// table under `2n` entries.
+/// Level `l` covers `2 << l` iterations and its entry `i` starts at reference
+/// index `i << (l + 1)`, so a run can only begin where the index is a multiple
+/// of its stride. Levels are built by merging adjacent pairs, which keeps the
+/// whole table under `n` entries.
+///
+/// The single-iteration runs everything is merged from are not stored. A run
+/// of one costs what the exact step costs and drops a term, so neither loop
+/// would take one; and merging never widens a radius, so wherever a run of two
+/// applies, the single step it starts with would have too. Testing that step
+/// first, as storing it would mean, could never change the answer.
 ///
 /// Unlike a series — one skip from iteration zero, fitted to the whole view, so
 /// bounded by the worst pixel in it — these runs start anywhere in the orbit and
@@ -253,13 +343,13 @@ pub struct BlaTable {
     /// the shader binds.
     coefficients: Vec<[f32; 4]>,
     radii: Vec<f32>,
-    /// Entries in level 0. Every level above holds half of the one below, so
-    /// this and `levels` walk the whole table — no offset array, and the CPU
-    /// and the shader index it the same way.
+    /// Entries in level 0, the runs of two. Every level above holds half of the
+    /// one below, so this and `levels` walk the whole table — no offset array,
+    /// and the CPU and the shader index it the same way.
     level0: usize,
     levels: usize,
     /// The `|δc|` bound the radii were derived against.
-    pub max_delta: f64,
+    pub(crate) max_delta: f64,
 }
 
 fn cmul(p: [f64; 2], q: [f64; 2]) -> [f64; 2] {
@@ -286,8 +376,8 @@ fn merge(x: &Bla, y: &Bla, max_delta: f64) -> Bla {
 }
 
 impl BlaTable {
-    pub fn build(values: &[OrbitValue], max_delta: f64) -> Self {
-        // A level-0 entry maps index `i` to `i + 1`, so the last value has no
+    pub(crate) fn build(values: &[OrbitValue], max_delta: f64) -> Self {
+        // A single step maps index `i` to `i + 1`, so the last value has no
         // run of its own.
         let n = values.len().saturating_sub(1);
         let mut level: Vec<Bla> = values[..n]
@@ -302,18 +392,11 @@ impl BlaTable {
             })
             .collect();
 
-        let level0 = level.len();
-        let mut coefficients: Vec<[f32; 4]> = Vec::with_capacity(2 * n);
-        let mut radii: Vec<f32> = Vec::with_capacity(2 * n);
+        let mut coefficients: Vec<[f32; 4]> = Vec::with_capacity(n);
+        let mut radii: Vec<f32> = Vec::with_capacity(n);
+        let mut level0 = 0;
         let mut levels = 0;
-        while !level.is_empty() {
-            coefficients.extend(
-                level
-                    .iter()
-                    .map(|e| [e.a[0] as f32, e.a[1] as f32, e.b[0] as f32, e.b[1] as f32]),
-            );
-            radii.extend(level.iter().map(|e| e.r as f32));
-            levels += 1;
+        loop {
             // An odd trailing entry has no partner and simply stops here.
             let merged: Vec<Bla> = level
                 .as_chunks::<2>()
@@ -322,18 +405,22 @@ impl BlaTable {
                 .map(|p| merge(&p[0], &p[1], max_delta))
                 .collect();
             // Once the pull-back has closed every radius the level is dead,
-            // and so is every level above it.
+            // and so is every level above it. A table that dies at its first
+            // level is empty, which is the usual case above a zoom of ~1e-16.
             if merged.iter().all(|bla| bla.r == 0.0) {
                 break;
             }
+            coefficients.extend(
+                merged
+                    .iter()
+                    .map(|e| [e.a[0] as f32, e.a[1] as f32, e.b[0] as f32, e.b[1] as f32]),
+            );
+            radii.extend(merged.iter().map(|e| e.r as f32));
+            if levels == 0 {
+                level0 = merged.len();
+            }
+            levels += 1;
             level = merged;
-        }
-
-        // Both loops decline a run of one, so a table that reaches no further
-        // than level 0 is dead weight — on the GPU, an upload and a rejected
-        // read per iteration. That is the usual case above a zoom of ~1e-16.
-        if levels < 2 {
-            return BlaTable::empty(max_delta);
         }
 
         BlaTable {
@@ -341,16 +428,6 @@ impl BlaTable {
             radii,
             level0,
             levels,
-            max_delta,
-        }
-    }
-
-    fn empty(max_delta: f64) -> Self {
-        BlaTable {
-            coefficients: Vec::new(),
-            radii: Vec::new(),
-            level0: 0,
-            levels: 0,
             max_delta,
         }
     }
@@ -364,12 +441,12 @@ impl BlaTable {
         let mut offset = 0;
         let mut count = self.level0;
         for level in 0..self.levels {
-            let stride = 1usize << level;
+            let stride = 2usize << level;
             // A run starts only where the index is a multiple of its stride.
             if stride > max_stride || m & (stride - 1) != 0 {
                 break;
             }
-            let index = m >> level;
+            let index = m >> (level + 1);
             if index >= count {
                 break;
             }
@@ -403,6 +480,14 @@ impl BlaTable {
     }
 }
 
+/// The initial `k` of the scaled correction `δ = S·w`, `S = 2^k`, for a view
+/// whose `|δc|` reaches `extent`: taken from the view's size so the loop starts
+/// with a `δc/S` of order one, clear of f32's exponent floor — `δc` itself is
+/// subnormal below ~1e-38, zero below ~1e-45.
+pub(crate) fn scale_exponent_for(extent: f64) -> i32 {
+    if extent > 0.0 { extent.log2().floor() as i32 } else { 0 }
+}
+
 /// `ldexp`, clamped exactly as `perturbation.wgsl` clamps it: WGSL leaves a
 /// large exponent indeterminate, and the callers want saturation rather than an
 /// infinity. The ceiling keeps a saturated value's square finite.
@@ -418,24 +503,13 @@ fn scaled_radius(r: f32, k: i32) -> f32 {
     (r as f64 * pow2((-k).clamp(-149, 100))).min(1e18) as f32
 }
 
-/// Seed for an orbit at `c`'s precision: z = 0, plus the bailout lifted to a
-/// comparable `FBig`.
-fn orbit_start(c: &CBig, bailout: f32) -> (CBig, FBig) {
-    let precision = c.precision();
-    let bailout_big = FBig::try_from(bailout as f64)
-        .unwrap()
-        .with_precision(precision)
-        .value();
-    (complex_from_f64(0.0, 0.0, precision), bailout_big)
-}
-
 /// HP orbit test — returns the iteration at which escape occurs (or max_iterations if none).
 /// Slower than f64 but works at any zoom depth.
 pub fn test_orbit_hp(c: &CBig, max_iterations: usize, bailout: f32) -> usize {
-    let (mut z, bailout_big) = orbit_start(c, bailout);
+    let mut z = complex_from_f64(0.0, 0.0, c.precision());
     for i in 0..max_iterations {
         z = z.sqr() + c;
-        if norm_sqr(&z) > bailout_big {
+        if norm_sqr_f64(to_f64_parts(&z)) > bailout as f64 {
             return i + 1;
         }
     }
@@ -443,22 +517,14 @@ pub fn test_orbit_hp(c: &CBig, max_iterations: usize, bailout: f32) -> usize {
 }
 
 /// Quick f64 orbit test — returns the iteration at which escape occurs (or max_iterations if none).
-pub fn test_orbit_f64(c_re: f64, c_im: f64, max_iterations: usize, bailout: f64) -> usize {
-    let mut z_re = 0.0;
-    let mut z_im = 0.0;
-    for i in 0..max_iterations {
-        let re2 = z_re * z_re;
-        let im2 = z_im * z_im;
-        if re2 + im2 > bailout {
-            return i;
-        }
-        z_im = 2.0 * z_re * z_im + c_im;
-        z_re = re2 - im2 + c_re;
-    }
-    max_iterations
+pub(crate) fn test_orbit_f64(c_re: f64, c_im: f64, max_iterations: usize, bailout: f64) -> usize {
+    orbit_f64(c_re, c_im)
+        .take(max_iterations)
+        .position(|z| norm_sqr_f64(z) > bailout)
+        .unwrap_or(max_iterations)
 }
 
-pub fn needs_perturbation(zoom_x: f64, width: usize) -> bool {
+pub(crate) fn needs_perturbation(zoom_x: f64, width: usize) -> bool {
     let pixel_spacing = (2.0 * zoom_x) / width as f64;
     // Perturbation is only needed once pixel spacing approaches f32 ULP
     // (≈2.4e-7 at |c|~2), where adjacent pixels' c values stop being
@@ -467,34 +533,39 @@ pub fn needs_perturbation(zoom_x: f64, width: usize) -> bool {
     pixel_spacing < 1e-7
 }
 
-pub fn required_precision_bits(zoom_x: f64) -> usize {
+pub(crate) fn required_precision_bits(zoom_x: f64) -> usize {
     let log2_zoom = -(zoom_x.ln() / std::f64::consts::LN_2);
     log2_zoom.max(0.0) as usize + 64
 }
 
 pub fn compute_reference_orbit(center: &CBig, max_iterations: usize, bailout: f32, max_delta: f64) -> ReferenceOrbit {
-    let (mut z, bailout_big) = orbit_start(center, bailout);
+    let mut z = complex_from_f64(0.0, 0.0, center.precision());
+    // One conversion per step serves both the stored value and the bailout test.
+    let mut parts = [0.0, 0.0];
 
     let mut values = Vec::with_capacity(max_iterations);
     let mut escape_iteration = max_iterations;
 
     for i in 0..max_iterations {
-        values.push(split_parts(&z));
+        values.push(split_pair(parts));
 
         z = z.sqr() + center;
+        parts = to_f64_parts(&z);
 
-        if norm_sqr(&z) > bailout_big {
-            values.push(split_parts(&z));
+        if norm_sqr_f64(parts) > bailout as f64 {
+            values.push(split_pair(parts));
             escape_iteration = i + 1;
             break;
         }
     }
 
     ReferenceOrbit {
+        center: center.clone(),
         bla: BlaTable::build(&values, max_delta),
-        values,
+        values: Arc::new(values),
         escape_iteration,
         computed_max_iterations: max_iterations,
+        detail_profile: Arc::default(),
     }
 }
 
@@ -510,7 +581,7 @@ pub fn compute_reference_orbit(center: &CBig, max_iterations: usize, bailout: f3
 /// The correction is carried scaled, `δ = S·w` with `S = 2^k`, which is what
 /// lets 24 bits of mantissa reach any depth: only f32's exponent range falls
 /// short. `d` is `δc/S`, of order one, and `scale_exponent` is the initial `k`.
-pub fn iterate_perturbation(
+pub(crate) fn iterate_perturbation(
     orbit: &ReferenceOrbit,
     d: [f32; 2],
     scale_exponent: i32,
@@ -556,11 +627,7 @@ pub fn iterate_perturbation(
         // A run must stop one short of the end so the escape test below still
         // has a reference value to read.
         let max_stride = (max_iterations - n).min(orbit_len - 1 - m);
-        // A run of one costs what the exact step costs and drops a term.
-        let skip = orbit
-            .bla
-            .lookup(m, w_re * w_re + w_im * w_im, k, max_stride)
-            .filter(|&(stride, _)| stride > 1);
+        let skip = orbit.bla.lookup(m, w_re * w_re + w_im * w_im, k, max_stride);
         let stride = match skip {
             // δ(n+l) = a·δ(n) + b·δc. Both sides carry the same factor of S, so
             // this holds unchanged for w.
@@ -624,11 +691,12 @@ mod tests {
     use super::*;
 
     fn make_orbit(center_re: f64, center_im: f64, max_iterations: usize, max_delta: f64) -> ReferenceOrbit {
-        let center = CBig::from_parts(
-            FBig::try_from(center_re).unwrap().with_precision(128).value(),
-            FBig::try_from(center_im).unwrap().with_precision(128).value(),
-        );
-        compute_reference_orbit(&center, max_iterations, 4.0, max_delta)
+        compute_reference_orbit(
+            &complex_from_f64(center_re, center_im, 128),
+            max_iterations,
+            4.0,
+            max_delta,
+        )
     }
 
     /// The same orbit with approximation switched off, for A/B comparisons.
@@ -660,27 +728,19 @@ mod tests {
         max_iterations: usize,
         bailout: f32,
     ) -> (f32, usize) {
-        let k = if extent > 0.0 { extent.log2().floor() as i32 } else { 0 };
+        let k = scale_exponent_for(extent);
         let unscale = (2.0f64).powi(-k);
         let d = [(dc_re * unscale) as f32, (dc_im * unscale) as f32];
         iterate_perturbation(orbit, d, k, max_iterations, bailout)
     }
 
     fn direct_iterate(c_re: f64, c_im: f64, max_iterations: usize, bailout: f64) -> (f64, usize) {
-        let mut z_re = 0.0;
-        let mut z_im = 0.0;
-        for i in 0..max_iterations {
-            let re2 = z_re * z_re;
-            let im2 = z_im * z_im;
-            let norm = re2 + im2;
-            if norm > bailout {
-                return (norm, i);
-            }
-            let new_re = re2 - im2 + c_re;
-            z_im = 2.0 * z_re * z_im + c_im;
-            z_re = new_re;
-        }
-        (0.0, max_iterations)
+        orbit_f64(c_re, c_im)
+            .take(max_iterations)
+            .enumerate()
+            .map(|(i, z)| (norm_sqr_f64(z), i))
+            .find(|&(norm, _)| norm > bailout)
+            .unwrap_or((0.0, max_iterations))
     }
 
     /// Perturbation must reproduce direct iteration pixel for pixel — except on
@@ -724,11 +784,11 @@ mod tests {
         let max_delta = 1e-24;
         let orbit = make_orbit(-0.75, 0.1, 1000, max_delta);
 
-        let level = 4usize;
-        let stride = 1usize << level;
+        let level = 3usize;
+        let stride = 2usize << level;
         assert!(orbit.bla.levels() > level, "orbit is too short for a level-{level} run");
         let m = stride;
-        let (c, r) = entry(&orbit.bla, level, m >> level);
+        let (c, r) = entry(&orbit.bla, level, m >> (level + 1));
         assert!(r > 0.0, "run should have a usable radius");
 
         let (dc_re, dc_im) = (3e-25, 5e-25);
@@ -773,17 +833,14 @@ mod tests {
     fn bla_reaches_deeper_at_smaller_delta() {
         let values: Vec<OrbitValue> = std::iter::once([0.0, 0.0])
             .chain(std::iter::repeat_n([-0.46113, -0.33428], 1499))
-            .map(|[re, im]: [f64; 2]| {
-                let ((re_m, re_e), (im_m, im_e)) = (split(re), split(im));
-                [re_m, re_e, im_m, im_e]
-            })
+            .map(split_pair)
             .collect();
         let longest = |max_delta: f64| {
             let table = BlaTable::build(&values, max_delta);
             (0..table.levels())
                 .rev()
                 .find_map(|level| {
-                    let stride = 1usize << level;
+                    let stride = 2usize << level;
                     table.lookup(stride, 0.0, 0, stride).map(|(stride, _)| stride)
                 })
                 .unwrap_or(0)
@@ -1058,11 +1115,7 @@ mod tests {
 
     #[test]
     fn different_bailout_values() {
-        let center = CBig::from_parts(
-            FBig::try_from(0.3).unwrap().with_precision(128).value(),
-            FBig::try_from(0.5).unwrap().with_precision(128).value(),
-        );
-        let orbit = compute_reference_orbit(&center, 200, 65536.0, 0.01);
+        let orbit = compute_reference_orbit(&complex_from_f64(0.3, 0.5, 128), 200, 65536.0, 0.01);
 
         for bailout in [4.0, 16.0, 256.0, 65536.0] {
             let (_, pert_iter) = iterate(&orbit, 0.0, 0.0, 0.01, 200, bailout);

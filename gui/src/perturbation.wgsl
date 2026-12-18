@@ -1,9 +1,3 @@
-@vertex
-fn vs_main(@builtin(vertex_index) vertex_index: u32) -> @builtin(position) vec4f {
-    var positions = array(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
-    return vec4f(positions[vertex_index], 0.0, 1.0);
-}
-
 struct PerturbationParams {
     // d = pixel.x * d_step_x + pixel.y * d_step_y + d_origin, already divided by
     // the initial scale 2^k so every term is of order one however deep the view
@@ -14,8 +8,9 @@ struct PerturbationParams {
     bailout: f32,
     max_iterations: u32,
     exponent: f32,
-    // Levels of the BLA table, and how many entries the lowest one holds.
-    // Each level above it is half the size, so those two walk the whole table.
+    // Levels of the BLA table, and how many entries the lowest one -- the runs
+    // of two -- holds. Each level above it is half the size, so those two walk
+    // the whole table.
     bla_levels: u32,
     bla_level0: u32,
     // Exponent of the initial scale S = 2^k.
@@ -24,12 +19,6 @@ struct PerturbationParams {
 
 @group(0) @binding(0)
 var<uniform> params: PerturbationParams;
-
-@group(0) @binding(1)
-var color_texture: texture_2d<f32>;
-
-@group(0) @binding(2)
-var color_sampler: sampler;
 
 // (re_mantissa, re_exponent, im_mantissa, im_exponent). The exponents carry
 // the reference past f32's range, which the rebase test below needs.
@@ -42,16 +31,6 @@ var<storage, read> bla_coefficients: array<vec4f>;
 
 @group(0) @binding(5)
 var<storage, read> bla_radii: array<f32>;
-
-const LN2: f32 = 0.6931471805599453;
-
-fn color_pixel(norm_sq: f32, iterations: u32) -> vec4f {
-    let zn = log(norm_sq) / 2.0;
-    let nu = log(zn / LN2) / LN2;
-    let smoothed = max(f32(iterations) + 1.0 - nu, 0.0);
-    let s = pow(smoothed / f32(params.max_iterations), params.exponent);
-    return textureSampleLevel(color_texture, color_sampler, vec2f(s, 0.5), 0.0);
-}
 
 // ldexp, clamped. WGSL leaves the result indeterminate for a large exponent,
 // and the callers want saturation rather than an infinity -- which the spec
@@ -95,12 +74,12 @@ fn bla_lookup(m: u32, w_norm_sq: f32, k: i32, max_stride: u32) -> vec2u {
     var offset = 0u;
     var count = params.bla_level0;
     for (var level = 0u; level < params.bla_levels; level++) {
-        let stride = 1u << level;
+        let stride = 2u << level;
         // A run starts only where the index is a multiple of its stride.
         if stride > max_stride || (m & (stride - 1u)) != 0u {
             break;
         }
-        let index = m >> level;
+        let index = m >> (level + 1u);
         if index >= count {
             break;
         }
@@ -177,7 +156,7 @@ fn fs_main(@builtin(position) input: vec4f) -> @location(0) vec4f {
         let full = z + s * w;
         let norm_sq = dot(full, full);
         if norm_sq > params.bailout {
-            return color_pixel(norm_sq, n);
+            return color_pixel(norm_sq, n, params.max_iterations, params.exponent);
         }
         // Rebasing is decided scaled, where both sides are of order S.
         let sum = reference_over_scale(m, k) + w;

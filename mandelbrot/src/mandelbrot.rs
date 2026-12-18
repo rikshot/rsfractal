@@ -10,13 +10,10 @@ use crate::boundary_scanner::BoundaryScanner;
 use dashu::complex::CBig;
 
 use crate::perturbation::{
-    BlaTable, DetailIterations, DetailTracker, ReferenceOrbit, complex_from_f64, compute_reference_orbit,
-    iterate_perturbation, needs_perturbation, required_precision_bits, test_orbit_f64, test_orbit_hp, to_f64_parts,
+    DetailIterations, ReferenceOrbit, complex_from_f64, compute_reference_orbit, detail_iterations_f64,
+    iterate_perturbation, needs_perturbation, required_precision_bits, scale_exponent_for, test_orbit_f64,
+    test_orbit_hp, to_f64_parts,
 };
-
-/// Sub-pixel headroom the iteration budget is sized for. An eighth of a pixel
-/// keeps the escape-time bands from crawling under a supersampled edge.
-const DETAIL: f64 = 8.0;
 
 /// Factor on the criterion's answer, covering the frame it cannot see — it
 /// follows the reference's orbit alone. Two rather than the four that clears
@@ -63,18 +60,11 @@ const PROBE_SHARPNESS: f64 = 4.0;
 /// promise on opposite sides, which without it trade the camera back and forth.
 const PROBE_PROXIMITY: f64 = 0.4;
 
-/// The sRGB transfer function the hardware applies when sampling an
-/// `Rgba8UnormSrgb` texture.
-fn srgb_to_linear(encoded: u8) -> f32 {
-    let c = encoded as f32 / 255.0;
-    if c <= 0.04045 {
-        c / 12.92
-    } else {
-        ((c + 0.055) / 1.055).powf(2.4)
-    }
-}
+/// Entries in the palette table both renderers sample: texels of the shader's
+/// `Rgba8UnormSrgb` colour texture, and the CPU's decoded copy of the same.
+pub const COLORING_LUT_SIZE: usize = 4096;
 
-/// Its inverse, which an sRGB render target applies on the way out. Tabulated
+/// The sRGB encoding an sRGB render target applies on the way out. Tabulated
 /// because it runs on every channel of every pixel; at this size the table is
 /// within a hundredth of a code value of the exact curve.
 const SRGB_ENCODE_SIZE: usize = 1 << 16;
@@ -85,12 +75,7 @@ fn srgb_encode_table() -> &'static [u8; SRGB_ENCODE_SIZE] {
         let mut table = Box::new([0u8; SRGB_ENCODE_SIZE]);
         for (i, slot) in table.iter_mut().enumerate() {
             let c = i as f32 / (SRGB_ENCODE_SIZE - 1) as f32;
-            let encoded = if c <= 0.0031308 {
-                12.92 * c
-            } else {
-                1.055 * c.powf(1.0 / 2.4) - 0.055
-            };
-            *slot = (encoded * 255.0 + 0.5) as u8;
+            *slot = Color::from_linear_rgba(c, c, c, 1.0).to_rgba8()[0];
         }
         table
     })
@@ -131,9 +116,9 @@ pub struct ViewProbe {
     /// own axes, in units of `zoom.x`, which [`Mandelbrot::zoom_toward_offset`]
     /// takes directly once scaled by `zoom.x`.
     pub focus: (f64, f64),
-    /// Escape iteration near the top of the escaping samples. A percentile and
-    /// not the maximum, so one freak sample beside the boundary cannot set the
-    /// iteration budget for the whole frame.
+    /// Escape iteration near the top of the escaping samples, for the steered
+    /// zoom's readout. A percentile and not the maximum, so one freak sample
+    /// beside the boundary does not make the number jump about.
     pub deep: usize,
     /// Share of samples that reached the cap without escaping.
     pub capped: f64,
@@ -150,15 +135,47 @@ pub struct PerturbationBasis {
     pub scale_exponent: i32,
 }
 
+impl PerturbationBasis {
+    /// `δc/S` at pixel `(x, y)`: what [`iterate_perturbation`] takes.
+    #[inline]
+    pub fn at(&self, x: f32, y: f32) -> [f32; 2] {
+        [
+            x * self.d_step_x[0] + y * self.d_step_y[0] + self.d_origin[0],
+            x * self.d_step_x[1] + y * self.d_step_y[1] + self.d_origin[1],
+        ]
+    }
+}
+
+/// Where a pixel's escape count comes from: the direct loop for a shallow view,
+/// or the perturbation loop around the active reference for a deep one. Built
+/// once per frame, so the per-pixel loops neither re-derive a basis nor decide
+/// again which path they are on.
+enum Sampler<'a> {
+    Direct(ViewBasis),
+    Perturbed(&'a ReferenceOrbit, PerturbationBasis),
+}
+
+/// The centre of pixel `index` in a row-major grid `width` wide: the coordinate
+/// a shader's `@builtin(position)` reports for it.
+#[inline]
+pub(crate) fn pixel_centre(index: usize, width: usize) -> (f32, f32) {
+    ((index % width) as f32 + 0.5, (index / width) as f32 + 0.5)
+}
+
+/// Fields a dump lacks take their defaults, so a dump from before a field
+/// existed still loads — and the derived state skipped below is rebuilt.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Mandelbrot {
     pub width: usize,
     pub height: usize,
     pub position: Vector,
+    /// Half the view's extent along each axis. Only `x` is free: `y` follows it
+    /// and the aspect ratio, through [`Self::set_zoom`] and
+    /// [`Self::set_resolution`], so the pixels stay square.
     pub zoom: Vector<f64>,
     /// View rotation in radians, counter-clockwise in the complex plane. Older
     /// dumps predate it and were all axis-aligned, so it defaults to none.
-    #[serde(default)]
     pub rotation: f64,
     pub rendering: Rendering,
     pub bailout: f32,
@@ -172,13 +189,16 @@ pub struct Mandelbrot {
     pub selected_palette: usize,
     pub high_precision_position: Option<CBig>,
     /// Derived from the position, the iteration cap and the view size, so it is
-    /// rebuilt on load rather than carried in a dump it would dominate.
+    /// rebuilt on load rather than carried in a dump it would dominate. Read it
+    /// through [`Self::active_orbit`].
     #[serde(skip)]
-    pub reference_orbit: Option<Arc<ReferenceOrbit>>,
+    pub(crate) reference_orbit: Option<Arc<ReferenceOrbit>>,
+    #[serde(skip)]
     pub perturbation_active: bool,
+    /// Where the reference sits relative to the view centre, in the complex
+    /// plane. Re-measured on every [`Self::update_perturbation_state`].
+    #[serde(skip)]
     pub reference_offset: (f64, f64),
-    pub reference_point: Option<CBig>,
-    pub perturbation_dirty: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Display, EnumString, EnumIter, Serialize, Deserialize)]
@@ -197,6 +217,14 @@ impl Mandelbrot {
     pub fn set_resolution(&mut self, width: usize, height: usize) {
         self.width = width;
         self.height = height;
+        self.set_zoom(self.zoom.x);
+    }
+
+    /// Sets the view's half-width, and the half-height to match the aspect
+    /// ratio. Every change of zoom goes through here.
+    fn set_zoom(&mut self, half_width: f64) {
+        let aspect = self.height as f64 / self.width.max(1) as f64;
+        self.zoom = Vector::new(half_width, half_width * aspect);
     }
 
     pub fn palettes(&self) -> &[(String, CatmullRomGradient)] {
@@ -222,27 +250,33 @@ impl Mandelbrot {
         (cos * re + sin * im, -sin * re + cos * im)
     }
 
-    /// The pixel → `c` map for a `viewport`-sized grid laid over a rectangle of
-    /// half-size `half` about the view centre. The view itself is one such
-    /// rectangle; the steering probe asks for a smaller, square one.
-    fn basis_for(&self, half: (f64, f64), viewport_width: f64, viewport_height: f64) -> ViewBasis {
-        let (cos, sin) = self.rotor();
-        // Unrotated, a pixel step is `2·half / viewport` along its own axis and
-        // pixel (0, 0) sits at `-half` from the centre. Rotating a step by θ
-        // turns `(a, b)` into `(a·cos - b·sin, a·sin + b·cos)`.
+    /// A `viewport`-sized grid laid over a rectangle of half-size `half` about
+    /// the view centre, in f64 and turned into the complex plane: the step one
+    /// pixel takes along x, the step along y, and pixel (0, 0)'s corner as an
+    /// offset from the centre. Unrotated, a step is `2·half / viewport` along its
+    /// own axis and the corner sits at `-half`. Both bases are this, narrowed to
+    /// f32 their own way.
+    fn frame_for(&self, half: (f64, f64), viewport_width: f64, viewport_height: f64) -> [(f64, f64); 3] {
         let step = (
             2.0 * half.0 / viewport_width.max(1.0),
             2.0 * half.1 / viewport_height.max(1.0),
         );
-        let corner = (-half.0, -half.1);
+        [
+            self.view_to_plane((step.0, 0.0)),
+            self.view_to_plane((0.0, step.1)),
+            self.view_to_plane((-half.0, -half.1)),
+        ]
+    }
 
+    /// The pixel → `c` map for a `viewport`-sized grid over a rectangle of
+    /// half-size `half` about the view centre. The view itself is one such
+    /// rectangle; the steering probe asks for a smaller, square one.
+    fn basis_for(&self, half: (f64, f64), viewport_width: f64, viewport_height: f64) -> ViewBasis {
+        let [step_x, step_y, corner] = self.frame_for(half, viewport_width, viewport_height);
         ViewBasis {
-            step_x: [(cos * step.0) as f32, (sin * step.0) as f32],
-            step_y: [(-sin * step.1) as f32, (cos * step.1) as f32],
-            origin: [
-                self.position.x + (cos * corner.0 - sin * corner.1) as f32,
-                self.position.y + (sin * corner.0 + cos * corner.1) as f32,
-            ],
+            step_x: [step_x.0 as f32, step_x.1 as f32],
+            step_y: [step_y.0 as f32, step_y.1 as f32],
+            origin: [self.position.x + corner.0 as f32, self.position.y + corner.1 as f32],
         }
     }
 
@@ -274,32 +308,13 @@ impl Mandelbrot {
     pub fn probe(&self, grid: usize, aim: (f64, f64)) -> Option<ViewProbe> {
         let grid = grid.max(4);
         let half = (PROBE_EXTENT * self.zoom.x, PROBE_EXTENT * self.zoom.x);
-        // Hoisted: this runs every frame of a steered zoom, and rebuilding the
-        // basis per sample would cost more than the iteration it guards.
-        let perturbed = self
-            .perturbation_active
-            .then_some(self.reference_orbit.as_ref())
-            .flatten()
-            .map(|orbit| (orbit, self.perturbation_basis_for(half, grid as f64, grid as f64)));
-        let direct = perturbed
-            .is_none()
-            .then(|| self.basis_for(half, grid as f64, grid as f64));
+        let sampler = self.sampler_for(half, grid as f64, grid as f64);
 
         let counts: Vec<usize> = (0..grid * grid)
             .into_par_iter()
             .map(|index| {
-                let (x, y) = ((index % grid) as f32 + 0.5, (index / grid) as f32 + 0.5);
-                match (&perturbed, &direct) {
-                    (Some((orbit, basis)), _) => {
-                        let d = [
-                            x * basis.d_step_x[0] + y * basis.d_step_y[0] + basis.d_origin[0],
-                            x * basis.d_step_x[1] + y * basis.d_step_y[1] + basis.d_origin[1],
-                        ];
-                        iterate_perturbation(orbit, d, basis.scale_exponent, self.max_iterations, self.bailout).1
-                    }
-                    (_, Some(basis)) => self.iterate(&basis.at(x, y)).1,
-                    _ => self.max_iterations,
-                }
+                let (x, y) = pixel_centre(index, grid);
+                self.sample(&sampler, x, y).1
             })
             .collect();
 
@@ -323,15 +338,17 @@ impl Mandelbrot {
         // but black. Dividing by the local count instead prefers filigree, whose
         // bands are close together wherever they sit, over a smooth deep edge,
         // whose counts are large but locally flat.
-        let at =
-            |i: i64, j: i64| counts[j.clamp(0, grid as i64 - 1) as usize * grid + i.clamp(0, grid as i64 - 1) as usize];
+        // Cell (i, j) of a `grid × grid` field, with the edge cells repeated past
+        // the border.
+        let clamped =
+            |i: i64, j: i64| j.clamp(0, grid as i64 - 1) as usize * grid + i.clamp(0, grid as i64 - 1) as usize;
         let scores: Vec<f64> = (0..grid * grid)
             .map(|index| {
                 let (i, j) = ((index % grid) as i64, (index / grid) as i64);
                 let here = counts[index] as f64;
                 let spread: f64 = [(1i64, 0i64), (-1, 0), (0, 1), (0, -1)]
                     .iter()
-                    .map(|(di, dj)| (at(i + di, j + dj) as f64 - here).abs())
+                    .map(|(di, dj)| (counts[clamped(i + di, j + dj)] as f64 - here).abs())
                     .sum();
                 spread / (1.0 + here)
             })
@@ -347,10 +364,7 @@ impl Mandelbrot {
                 let (i, j) = ((index % grid) as i64, (index / grid) as i64);
                 let sum: f64 = (-1i64..=1)
                     .flat_map(|dj| (-1i64..=1).map(move |di| (di, dj)))
-                    .map(|(di, dj)| {
-                        let (ni, nj) = ((i + di).clamp(0, grid as i64 - 1), (j + dj).clamp(0, grid as i64 - 1));
-                        scores[nj as usize * grid + ni as usize]
-                    })
+                    .map(|(di, dj)| scores[clamped(i + di, j + dj)])
                     .sum();
                 sum / 9.0
             })
@@ -395,30 +409,33 @@ impl Mandelbrot {
         })
     }
 
+    /// Moves the view centre by `delta`, given in the complex plane — the only
+    /// writer of the centre. Once there is a high-precision centre it is the
+    /// truth and the f32 position is re-derived from it: at depth a step is far
+    /// below f32's resolution, and adding it to the f32 value would do nothing.
+    fn translate(&mut self, (re, im): (f64, f64)) {
+        match &mut self.high_precision_position {
+            Some(hp) => {
+                *hp += complex_from_f64(re, im, hp.precision());
+                let [x, y] = to_f64_parts(hp);
+                self.position = Vector::new(x as f32, y as f32);
+            }
+            None => {
+                self.position = Vector::new(
+                    (self.position.x as f64 + re) as f32,
+                    (self.position.y as f64 + im) as f32,
+                );
+            }
+        }
+    }
+
     /// Zooms by `factor` about the point `offset` from the view centre, given
     /// along the view's own axes and before the rotation is applied. That point
-    /// keeps its place on screen. Moves the f32 position and the high-precision
-    /// one together, so the two cannot drift apart.
+    /// keeps its place on screen, so the centre travels `1 - factor` of the way
+    /// to it.
     pub fn zoom_toward_offset(&mut self, offset: (f64, f64), factor: f64) {
-        let (cos, sin) = self.rotor();
-        let target = (
-            self.position.x as f64 + cos * offset.0 - sin * offset.1,
-            self.position.y as f64 + sin * offset.0 + cos * offset.1,
-        );
-
-        // Before the zoom is applied: this reads the view size it is shrinking.
-        self.zoom_hp_offset(offset, factor);
-        self.zoom.x *= factor;
-        self.zoom.y *= factor;
-        self.position.x = (target.0 + (self.position.x as f64 - target.0) * factor) as f32;
-        self.position.y = (target.1 + (self.position.y as f64 - target.1) * factor) as f32;
-
-        // At depth the f32 update above is a no-op, the step having underflowed
-        // relative to the position, so the high-precision value is the truth.
-        if let Some(hp) = &self.high_precision_position {
-            let [x, y] = to_f64_parts(hp);
-            (self.position.x, self.position.y) = (x as f32, y as f32);
-        }
+        self.translate(self.view_to_plane((offset.0 * (1.0 - factor), offset.1 * (1.0 - factor))));
+        self.set_zoom(self.zoom.x * factor);
     }
 
     /// The same, naming the point as a viewport fraction: `(0.5, 0.5)` is the
@@ -429,33 +446,12 @@ impl Mandelbrot {
         self.zoom_toward_offset(offset, factor);
     }
 
-    /// The same question as [`ReferenceOrbit::iterations_for_detail`] for a view
-    /// too shallow for perturbation, where there is no stored reference to read:
-    /// iterate the centre's own orbit in f64 instead.
-    fn detail_iterations_direct(&self, pixel_spacing: f64) -> DetailIterations {
-        let Some(mut tracker) = DetailTracker::new(pixel_spacing, self.bailout, DETAIL) else {
-            return DetailIterations::Bounded;
-        };
-        let (cre, cim) = (self.position.x as f64, self.position.y as f64);
-        let (mut zre, mut zim) = (0.0f64, 0.0f64);
-        for n in 0..self.max_iterations {
-            if tracker.step([zre, zim]) {
-                return DetailIterations::Sufficient(n + 1);
-            }
-            let next = zre * zre - zim * zim + cre;
-            zim = 2.0 * zre * zim + cim;
-            zre = next;
-            if zre * zre + zim * zim > self.bailout as f64 {
-                return tracker.verdict(Some(n + 1), n + 1);
-            }
-        }
-        tracker.verdict(None, self.max_iterations)
-    }
-
     /// The iteration cap for the current view.
     ///
-    /// The three answers [`DetailTracker`] can give are exactly the three cases:
-    /// enough, not enough, and no amount would help.
+    /// The three answers [`DetailIterations`] can give are exactly the three
+    /// cases: enough, not enough, and no amount would help. A deep view reads
+    /// them off the reference orbit; a shallow one, which has none, off the
+    /// centre's own orbit in f64.
     ///
     /// The result is held inside a deadband rather than tracked exactly. It is
     /// re-derived every frame from a criterion that moves a few percent as the
@@ -466,9 +462,14 @@ impl Mandelbrot {
     /// made this oscillate between 65536 and 131072 eleven times in one descent.
     pub fn suggested_max_iterations(&self, viewport_width: f64) -> usize {
         let spacing = 2.0 * self.zoom.x / viewport_width.max(1.0);
-        let verdict = match self.reference_orbit.as_ref().filter(|_| self.perturbation_active) {
-            Some(orbit) => orbit.iterations_for_detail(spacing, self.bailout, DETAIL),
-            None => self.detail_iterations_direct(spacing),
+        let verdict = match self.active_orbit() {
+            Some(orbit) => orbit.iterations_for_detail(spacing, self.bailout),
+            None => detail_iterations_f64(
+                [self.position.x as f64, self.position.y as f64],
+                self.max_iterations,
+                spacing,
+                self.bailout,
+            ),
         };
 
         let needed = match verdict {
@@ -507,38 +508,69 @@ impl Mandelbrot {
         offset.0.hypot(offset.1) + self.zoom.x.hypot(self.zoom.y)
     }
 
-    pub fn render(&self, pixels: &mut [u8]) {
-        if self.perturbation_active
-            && let Some(orbit) = &self.reference_orbit
-        {
-            self.render_smooth_perturbation(pixels, orbit);
-            return;
-        }
+    /// The reference both renderers iterate around, when the view is deep enough
+    /// to be drawn by perturbation.
+    pub fn active_orbit(&self) -> Option<&Arc<ReferenceOrbit>> {
+        self.reference_orbit.as_ref().filter(|_| self.perturbation_active)
+    }
 
-        match self.rendering {
-            Rendering::Smooth => self.render_smooth(pixels),
-            Rendering::Fast => self.render_fast(pixels),
+    /// The [`Sampler`] for a `viewport`-sized grid over a rectangle of
+    /// half-size `half` about the view centre.
+    fn sampler_for(&self, half: (f64, f64), viewport_width: f64, viewport_height: f64) -> Sampler<'_> {
+        match self.active_orbit() {
+            Some(orbit) => Sampler::Perturbed(
+                orbit,
+                self.perturbation_basis_for(half, viewport_width, viewport_height),
+            ),
+            None => Sampler::Direct(self.basis_for(half, viewport_width, viewport_height)),
         }
     }
 
-    const SMOOTH_LUT_SIZE: usize = 4096;
+    /// `(|z|², iterations)` at pixel `(x, y)` of the sampler's grid.
+    #[inline]
+    fn sample(&self, sampler: &Sampler, x: f32, y: f32) -> (f32, usize) {
+        match sampler {
+            Sampler::Direct(basis) => {
+                let (z, iterations) = self.iterate(&basis.at(x, y));
+                (z.norm_sqr(), iterations)
+            }
+            Sampler::Perturbed(orbit, basis) => iterate_perturbation(
+                orbit,
+                basis.at(x, y),
+                basis.scale_exponent,
+                self.max_iterations,
+                self.bailout,
+            ),
+        }
+    }
 
-    /// The palette in linear light, one entry per texel of the shader's
-    /// `Rgba8UnormSrgb` colour texture. Stored decoded because that is where
-    /// the hardware blends — blending the encoded bytes instead, as an 8-bit LUT
+    /// Fast quality traces boundaries with the direct loop, so a deep view —
+    /// which only perturbation can draw — renders smooth whatever is selected.
+    pub fn render(&self, pixels: &mut [u8]) {
+        if self.active_orbit().is_none() && self.rendering == Rendering::Fast {
+            self.render_fast(pixels);
+        } else {
+            self.render_smooth(pixels);
+        }
+    }
+
+    /// The palette at [`COLORING_LUT_SIZE`] evenly spaced points from 0 to 1,
+    /// as the sRGB bytes of the shader's colour texture. The CPU decodes the
+    /// same bytes, so the two renderers sample one table.
+    pub fn coloring_lut(&self) -> Vec<[u8; 4]> {
+        (0..COLORING_LUT_SIZE)
+            .map(|i| self.color_at(i as f32 / (COLORING_LUT_SIZE - 1) as f32).to_rgba8())
+            .collect()
+    }
+
+    /// [`Self::coloring_lut`] in linear light, decoded as the hardware decodes
+    /// an `Rgba8UnormSrgb` texel. Stored decoded because that is where the
+    /// hardware blends — blending the encoded bytes instead, as an 8-bit LUT
     /// would, lands elsewhere wherever the palette turns sharply.
     fn build_smooth_lut(&self) -> Vec<[f32; 4]> {
-        (0..Self::SMOOTH_LUT_SIZE)
-            .map(|i| {
-                let s = i as f32 / (Self::SMOOTH_LUT_SIZE - 1) as f32;
-                let c = self.color_at(s).to_rgba8();
-                [
-                    srgb_to_linear(c[0]),
-                    srgb_to_linear(c[1]),
-                    srgb_to_linear(c[2]),
-                    c[3] as f32 / 255.0,
-                ]
-            })
+        self.coloring_lut()
+            .into_iter()
+            .map(|[r, g, b, a]| Color::from_rgba8(r, g, b, a).to_linear_rgba())
             .collect()
     }
 
@@ -562,14 +594,19 @@ impl Mandelbrot {
         ]
     }
 
+    /// One colour per iteration count. Built in parallel: it is as long as the
+    /// iteration cap, which reaches millions, and is rebuilt on every render.
     fn build_fast_lut(&self) -> Vec<[u8; 4]> {
         (0..self.max_iterations)
+            .into_par_iter()
             .map(|i| self.color_at(self.exponential(i as f32)).to_rgba8())
             .collect()
     }
 
+    /// Every pixel through the [`Sampler`], shaded from the smooth palette —
+    /// what the shaders draw, direct and perturbed alike.
     fn render_smooth(&self, pixels: &mut [u8]) {
-        let basis = self.view_basis(self.width as f64, self.height as f64);
+        let sampler = self.sampler_for((self.zoom.x, self.zoom.y), self.width as f64, self.height as f64);
         let lut = self.build_smooth_lut();
 
         pixels
@@ -577,12 +614,9 @@ impl Mandelbrot {
             .enumerate()
             .by_uniform_blocks(self.chunk_size)
             .for_each(|(index, pixel)| {
-                // Pixel centres, matching the shaders' @builtin(position).
-                let x = (index % self.width) as f32 + 0.5;
-                let y = (index / self.width) as f32 + 0.5;
-
-                let (z, iterations) = self.iterate(&basis.at(x, y));
-                pixel.copy_from_slice(&self.shade(&lut, z.norm_sqr(), iterations));
+                let (x, y) = pixel_centre(index, self.width);
+                let (norm_sq, iterations) = self.sample(&sampler, x, y);
+                pixel.copy_from_slice(&self.shade(&lut, norm_sq, iterations));
             })
     }
 
@@ -652,51 +686,38 @@ impl Mandelbrot {
         (z, iterations)
     }
 
+    /// Re-centres on pixel `(x, y)` and zooms by `zoom_factor` about the new
+    /// centre.
     pub fn zoom(&mut self, x: f32, y: f32, zoom_factor: f32) {
-        let basis = self.view_basis(self.width as f64, self.height as f64);
-        let (cos, sin) = self.rotor();
         let offset = (
             (x as f64 / self.width as f64 * 2.0 - 1.0) * self.zoom.x,
             (y as f64 / self.height as f64 * 2.0 - 1.0) * self.zoom.y,
         );
-
-        if let Some(hp) = &mut self.high_precision_position {
-            let precision = hp.precision();
-            *hp += complex_from_f64(
-                cos * offset.0 - sin * offset.1,
-                sin * offset.0 + cos * offset.1,
-                precision,
-            );
-        }
-
-        let center = basis.at(x, y);
-        self.position = Vector::new(center.re, center.im);
-        self.zoom.x *= zoom_factor as f64;
-        self.zoom.y *= zoom_factor as f64;
-        self.perturbation_dirty = true;
+        self.translate(self.view_to_plane(offset));
+        self.set_zoom(self.zoom.x * zoom_factor as f64);
     }
 
     pub fn pan(&mut self, screen_dx: f64, screen_dy: f64) {
-        let (cos, sin) = self.rotor();
         // A drag is given in the rotated frame the viewer sees, so turn it before
         // it moves a position that is not rotated.
-        let screen = (
+        let (re, im) = self.view_to_plane((
             screen_dx * 2.0 * self.zoom.x / 1000.0,
             screen_dy * 2.0 * self.zoom.y / 1000.0,
-        );
-        let delta = (cos * screen.0 - sin * screen.1, sin * screen.0 + cos * screen.1);
-        self.position.x -= delta.0 as f32;
-        self.position.y -= delta.1 as f32;
+        ));
+        self.translate((-re, -im));
+    }
 
-        if let Some(hp) = &mut self.high_precision_position {
-            let precision = hp.precision();
-            *hp -= complex_from_f64(delta.0, delta.1, precision);
-            // Sync f32 position from HP — at deep zoom the f32 update above
-            // has no effect because dx/dy underflow relative to position.
-            let [x, y] = to_f64_parts(hp);
-            (self.position.x, self.position.y) = (x as f32, y as f32);
-            self.perturbation_dirty = true;
-        }
+    /// Back to the default view — centre, zoom and rotation — dropping the
+    /// high-precision centre and the reference built for the old one. The
+    /// iteration cap and the colouring are left as they are.
+    pub fn reset_view(&mut self) {
+        let defaults = Self::default();
+        self.position = defaults.position;
+        self.rotation = defaults.rotation;
+        self.set_zoom(defaults.zoom.x);
+        self.high_precision_position = None;
+        self.reference_orbit = None;
+        self.perturbation_active = false;
     }
 
     /// Fractional iteration count from the escape magnitude. Both render paths
@@ -741,20 +762,6 @@ impl Mandelbrot {
 }
 
 impl Mandelbrot {
-    /// Carries the high-precision centre through a zoom, `offset` being the
-    /// fixed point in the view's own axes as [`Self::zoom_toward_offset`] takes
-    /// it. The centre travels `(1 - factor)` of the way to it. Call before
-    /// modifying zoom.
-    fn zoom_hp_offset(&mut self, offset: (f64, f64), zoom_factor: f64) {
-        let (cos, sin) = self.rotor();
-        if let Some(hp) = &mut self.high_precision_position {
-            let step = (offset.0 * (1.0 - zoom_factor), offset.1 * (1.0 - zoom_factor));
-            let precision = hp.precision();
-            *hp += complex_from_f64(cos * step.0 - sin * step.1, sin * step.0 + cos * step.1, precision);
-        }
-        self.perturbation_dirty = true;
-    }
-
     /// Makes the next [`Self::update_perturbation_state`] search for a reference
     /// from scratch instead of keeping the current one.
     ///
@@ -765,83 +772,75 @@ impl Mandelbrot {
     /// because it accepts anything within twice the view's extents. Cleared
     /// rather than rebuilt here, so a run of calls costs only the one search.
     pub fn replace_reference(&mut self) {
-        self.reference_point = None;
-        self.perturbation_dirty = true;
+        self.reference_orbit = None;
     }
 
+    /// Brings the perturbation state up to date with the view: switches it on or
+    /// off with the depth, widens the high-precision centre as the zoom needs,
+    /// and keeps or replaces the reference. Cheap to call every frame — when
+    /// nothing moved, it re-measures the reference's offset and finds it the same.
     pub fn update_perturbation_state(&mut self) {
-        if needs_perturbation(self.zoom.x, self.width) {
-            if self.perturbation_active && !self.perturbation_dirty {
-                return;
-            }
-
-            let needed = required_precision_bits(self.zoom.x);
-            let position = &self.position;
-            let hp = self
-                .high_precision_position
-                .get_or_insert_with(|| complex_from_f64(position.x as f64, position.y as f64, needed));
-            if hp.precision() < needed {
-                // Widening is exact, so raising the cap as we zoom keeps the value.
-                let (re, im) = hp.clone().into_parts();
-                *hp = CBig::from_parts(re.with_precision(needed).value(), im.with_precision(needed).value());
-            }
-            let hp = &*hp;
-            let [center_re, center_im] = to_f64_parts(hp);
-            let precision = hp.precision();
-
-            // Try to reuse existing reference point — just update the offset
-            let need_new_ref = if let Some(ref rp) = self.reference_point {
-                // Compute offset in HIGH PRECISION first, then convert to f64.
-                // Converting rp and hp to f64 separately and subtracting loses precision
-                // when both are near the same value (e.g., -0.67) and the difference is
-                // tiny (e.g., 1e-33) — f64 subtraction gives 0 due to catastrophic cancellation.
-                let [off_re, off_im] = to_f64_parts(&(rp - hp));
-
-                // Measured along the view's own axes: a rotated view's extents are
-                // not the complex plane's.
-                let (along_x, along_y) = self.plane_to_view((off_re, off_im));
-                let in_viewport = along_x.abs() < 2.0 * self.zoom.x && along_y.abs() < 2.0 * self.zoom.y;
-
-                // Check if orbit was computed with at least current max_iterations.
-                // An orbit that escapes early is fine — pixels past that point use fallback.
-                // Recomputing won't produce a longer orbit at the same reference point.
-                let orbit_ok = self
-                    .reference_orbit
-                    .as_ref()
-                    .is_some_and(|o| o.computed_max_iterations >= self.max_iterations);
-
-                if in_viewport && orbit_ok {
-                    self.reference_offset = (off_re, off_im);
-                    // Every radius is pulled back through `|δc| ≤ max_delta`, so
-                    // a view that has grown past what the table was built for
-                    // needs it rebuilt. A shrunken one is still covered, just
-                    // more conservatively than it has to be.
-                    let max_delta = self.max_delta(self.reference_offset);
-                    if let Some(orbit) = &self.reference_orbit
-                        && max_delta > orbit.bla.max_delta
-                    {
-                        let mut updated = (**orbit).clone();
-                        updated.bla = BlaTable::build(&updated.values, max_delta);
-                        self.reference_orbit = Some(Arc::new(updated));
-                    }
-                    false
-                } else {
-                    true
-                }
-            } else {
-                true
-            };
-
-            if need_new_ref {
-                self.find_and_compute_reference(center_re, center_im, precision);
-            }
-
-            self.perturbation_active = true;
-            self.perturbation_dirty = false;
-        } else {
-            self.perturbation_active = false;
+        if !needs_perturbation(self.zoom.x, self.width) {
             // Keep HP position to avoid precision loss if we zoom back in
+            self.perturbation_active = false;
+            return;
         }
+
+        let needed = required_precision_bits(self.zoom.x);
+        let position = self.position;
+        let hp = self
+            .high_precision_position
+            .get_or_insert_with(|| complex_from_f64(position.x as f64, position.y as f64, needed));
+        if hp.precision() < needed {
+            // Widening is exact, so raising the cap as we zoom keeps the value.
+            let (re, im) = hp.clone().into_parts();
+            *hp = CBig::from_parts(re.with_precision(needed).value(), im.with_precision(needed).value());
+        }
+
+        if !self.reuse_reference() {
+            self.find_and_compute_reference();
+        }
+        self.perturbation_active = true;
+    }
+
+    /// Keeps the current reference if it still serves the view, re-measuring
+    /// where it sits; false when there is none, when it has fallen more than
+    /// twice the view's extents from the centre, or when it was computed with
+    /// fewer iterations than the view now asks for.
+    fn reuse_reference(&mut self) -> bool {
+        let (Some(orbit), Some(hp)) = (self.reference_orbit.clone(), &self.high_precision_position) else {
+            return false;
+        };
+        // Compute offset in HIGH PRECISION first, then convert to f64.
+        // Converting rp and hp to f64 separately and subtracting loses precision
+        // when both are near the same value (e.g., -0.67) and the difference is
+        // tiny (e.g., 1e-33) — f64 subtraction gives 0 due to catastrophic cancellation.
+        let offset = to_f64_parts(&(&orbit.center - hp));
+        let offset = (offset[0], offset[1]);
+
+        // Measured along the view's own axes: a rotated view's extents are
+        // not the complex plane's.
+        let (along_x, along_y) = self.plane_to_view(offset);
+        let in_viewport = along_x.abs() < 2.0 * self.zoom.x && along_y.abs() < 2.0 * self.zoom.y;
+
+        // Check if orbit was computed with at least current max_iterations.
+        // An orbit that escapes early is fine — pixels past that point use fallback.
+        // Recomputing won't produce a longer orbit at the same reference point.
+        let orbit_ok = orbit.computed_max_iterations >= self.max_iterations;
+        if !(in_viewport && orbit_ok) {
+            return false;
+        }
+
+        self.reference_offset = offset;
+        // Every radius is pulled back through `|δc| ≤ max_delta`, so a view
+        // that has grown past what the table was built for needs it rebuilt.
+        // A shrunken one is still covered, just more conservatively than it
+        // has to be.
+        let max_delta = self.max_delta(offset);
+        if max_delta > orbit.bla.max_delta {
+            self.reference_orbit = Some(Arc::new(orbit.with_bla(max_delta)));
+        }
+        true
     }
 
     /// The scaled `δc` basis both perturbation paths read: `d = pixel·step +
@@ -852,27 +851,19 @@ impl Mandelbrot {
         //   dc = R(θ) * ((p / viewport * 2 - 1) * half) - reference_offset
         // and the rotation folds into the per-pixel steps exactly as it does in
         // `basis_for`, leaving the same affine map with one term per axis.
-        let (cos, sin) = self.rotor();
-        let step = (
-            2.0 * half.0 / viewport_width.max(1.0),
-            2.0 * half.1 / viewport_height.max(1.0),
-        );
-        let corner = (-half.0, -half.1);
-        let origin_re = cos * corner.0 - sin * corner.1 - self.reference_offset.0;
-        let origin_im = sin * corner.0 + cos * corner.1 - self.reference_offset.1;
+        let [step_x, step_y, corner] = self.frame_for(half, viewport_width, viewport_height);
+        let origin = (corner.0 - self.reference_offset.0, corner.1 - self.reference_offset.1);
 
-        // The correction is iterated scaled, as δ = S·w with S = 2^k. Taking k
-        // from the rectangle's size hands the loop a δc/S of order one, clear of
-        // f32's exponent floor — δc itself is subnormal below ~1e-38, zero below
-        // ~1e-45.
-        let extent = half.0.abs().max(half.1.abs());
-        let scale_exponent = if extent > 0.0 { extent.log2().floor() as i32 } else { 0 };
+        // The correction is iterated scaled, as δ = S·w with S = 2^k, k taken
+        // from the rectangle's size.
+        let scale_exponent = scale_exponent_for(half.0.abs().max(half.1.abs()));
         let unscale = (2.0f64).powi(-scale_exponent.clamp(-1020, 1020));
+        let narrow = |(re, im): (f64, f64)| [(re * unscale) as f32, (im * unscale) as f32];
 
         PerturbationBasis {
-            d_step_x: [(cos * step.0 * unscale) as f32, (sin * step.0 * unscale) as f32],
-            d_step_y: [(-sin * step.1 * unscale) as f32, (cos * step.1 * unscale) as f32],
-            d_origin: [(origin_re * unscale) as f32, (origin_im * unscale) as f32],
+            d_step_x: narrow(step_x),
+            d_step_y: narrow(step_y),
+            d_origin: narrow(origin),
             scale_exponent,
         }
     }
@@ -882,145 +873,130 @@ impl Mandelbrot {
         self.perturbation_basis_for((self.zoom.x, self.zoom.y), viewport_width, viewport_height)
     }
 
-    fn set_reference(&mut self, orbit: ReferenceOrbit, offset: (f64, f64), point: CBig) {
+    fn set_reference(&mut self, orbit: ReferenceOrbit, offset: (f64, f64)) {
         self.reference_orbit = Some(Arc::new(orbit));
         self.reference_offset = offset;
-        self.reference_point = Some(point);
     }
 
-    fn find_and_compute_reference(&mut self, center_re: f64, center_im: f64, precision: usize) {
-        let mut center_length = test_orbit_f64(center_re, center_im, self.max_iterations, self.bailout as f64);
+    /// Picks a reference for the view and computes its orbit. Starts from the
+    /// centre, then tests a grid of candidates across the frame — in f64 while
+    /// the view is shallow enough for f64 to tell them apart, then in high
+    /// precision — keeping the longest-lived and stopping at the first that
+    /// never escapes.
+    fn find_and_compute_reference(&mut self) {
+        let hp = self
+            .high_precision_position
+            .clone()
+            .expect("update_perturbation_state sets the centre first");
+        let precision = hp.precision();
+        let [center_re, center_im] = to_f64_parts(&hp);
+        let (max_iterations, bailout) = (self.max_iterations, self.bailout);
 
-        if center_length >= self.max_iterations {
-            // f64 says center is interior — compute HP orbit to verify
-            let hp = self.high_precision_position.as_ref().unwrap();
-            let ref_center = hp.clone();
-            let max_delta = self.max_delta((0.0, 0.0));
-            let orbit = compute_reference_orbit(&ref_center, self.max_iterations, self.bailout, max_delta);
-            if orbit.escape_iteration >= self.max_iterations {
-                // Confirmed interior in HP — use directly
-                self.set_reference(orbit, (0.0, 0.0), ref_center);
+        let mut center_length = test_orbit_f64(center_re, center_im, max_iterations, bailout as f64);
+        // f64 says the centre never escapes: confirm in HP. The orbit is kept, as
+        // the answer if it holds and as the one to beat if it does not.
+        let mut center_orbit = None;
+        if center_length >= max_iterations {
+            let orbit = compute_reference_orbit(&hp, max_iterations, bailout, self.max_delta((0.0, 0.0)));
+            if orbit.escape_iteration >= max_iterations {
+                self.set_reference(orbit, (0.0, 0.0));
                 return;
             }
-            // f64 was wrong — HP orbit escapes. Update best_length to HP reality
-            // and continue searching for a truly non-escaping reference.
             center_length = orbit.escape_iteration;
-            self.set_reference(orbit, (0.0, 0.0), ref_center);
+            center_orbit = Some(orbit);
         }
-
-        let mut best_offset = (0.0, 0.0);
-        let mut best_length = center_length;
 
         // Both searches lay their candidate grids along the view's own axes and
         // turn each candidate into the complex plane, so a rotated view searches
         // the frame it shows rather than an axis-aligned box that pokes out past
-        // its sides. `best_offset` stays in the plane, which is what
-        // `reference_offset` and `max_delta` take.
-        let steps = [-0.4, -0.2, -0.1, 0.0, 0.1, 0.2, 0.4];
+        // its sides. Offsets stay in the plane, which is what `reference_offset`
+        // and `max_delta` take.
+        let grid = |steps: &[f64], scale: (f64, f64)| -> Vec<(f64, f64)> {
+            steps
+                .iter()
+                .flat_map(|&fx| steps.iter().map(move |&fy| (fx, fy)))
+                .filter(|&(fx, fy)| fx != 0.0 || fy != 0.0)
+                .map(|(fx, fy)| self.view_to_plane((fx * scale.0, fy * scale.1)))
+                .collect()
+        };
+        let mut best = (center_length, (0.0, 0.0));
 
         // f64 search: fast but can't distinguish points at deep zoom
         let f64_useful = self.zoom.x > 1e-10; // f64 has ~15 digits
         if f64_useful {
-            'search_f64: for &fx in &steps {
-                for &fy in &steps {
-                    if fx == 0.0 && fy == 0.0 {
-                        continue;
-                    }
-                    let (off_re, off_im) = self.view_to_plane((fx * 2.0 * self.zoom.x, fy * 2.0 * self.zoom.y));
-                    let length = test_orbit_f64(
-                        center_re + off_re,
-                        center_im + off_im,
-                        self.max_iterations,
-                        self.bailout as f64,
-                    );
-                    if length > best_length {
-                        best_length = length;
-                        best_offset = (off_re, off_im);
-                        if length >= self.max_iterations {
-                            break 'search_f64;
-                        }
-                    }
-                }
-            }
+            let candidates = grid(
+                &[-0.4, -0.2, -0.1, 0.0, 0.1, 0.2, 0.4],
+                (2.0 * self.zoom.x, 2.0 * self.zoom.y),
+            );
+            best = longest_lived(&candidates, best, max_iterations, |(re, im)| {
+                test_orbit_f64(center_re + re, center_im + im, max_iterations, bailout as f64)
+            });
         }
 
         // HP search: test candidates with arbitrary precision when f64 is unreliable.
         // More expensive but correctly identifies interior points at any zoom depth.
-        if best_length < self.max_iterations {
-            let hp = self.high_precision_position.as_ref().unwrap();
-            let hp_steps = [-0.8, -0.6, -0.4, -0.2, 0.0, 0.2, 0.4, 0.6, 0.8];
-            'search_hp: for &fx in &hp_steps {
-                for &fy in &hp_steps {
-                    if fx == 0.0 && fy == 0.0 {
-                        continue;
-                    }
-                    // The offset is only a candidate position, so f64 carries it
-                    // fine; what needs the precision is the centre it is added to.
-                    // Building the candidate from the same f64 offset that
-                    // `best_offset` records also means the point tested here is
-                    // exactly the point the reference is built at below.
-                    let offset = self.view_to_plane((fx * self.zoom.x, fy * self.zoom.y));
-                    let candidate = hp + complex_from_f64(offset.0, offset.1, precision);
-                    let length = test_orbit_hp(&candidate, self.max_iterations, self.bailout);
-                    if length > best_length {
-                        best_length = length;
-                        best_offset = offset;
-                        if length >= self.max_iterations {
-                            break 'search_hp;
-                        }
-                    }
-                }
-            }
+        if best.0 < max_iterations {
+            let candidates = grid(
+                &[-0.8, -0.6, -0.4, -0.2, 0.0, 0.2, 0.4, 0.6, 0.8],
+                (self.zoom.x, self.zoom.y),
+            );
+            // The offset is only a candidate position, so f64 carries it fine;
+            // what needs the precision is the centre it is added to. Building
+            // the candidate from the f64 offset the search reports also means
+            // the point tested here is exactly the point the reference is built
+            // at below.
+            best = longest_lived(&candidates, best, max_iterations, |(re, im)| {
+                test_orbit_hp(&(&hp + complex_from_f64(re, im, precision)), max_iterations, bailout)
+            });
         }
 
-        let hp = self.high_precision_position.as_ref().unwrap();
-        let ref_center = hp + complex_from_f64(best_offset.0, best_offset.1, precision);
-        let max_delta = self.max_delta(best_offset);
-        let orbit = compute_reference_orbit(&ref_center, self.max_iterations, self.bailout, max_delta);
-        self.set_reference(orbit, best_offset, ref_center);
-    }
-
-    fn render_smooth_perturbation(&self, pixels: &mut [u8], orbit: &ReferenceOrbit) {
-        let lut = self.build_smooth_lut();
-        let width = self.width;
-        let max_iterations = self.max_iterations;
-
-        // The same inputs the shader gets, so either path draws the same view.
-        let basis = self.perturbation_basis(width as f64, self.height as f64);
-
-        pixels
-            .par_chunks_exact_mut(4)
-            .enumerate()
-            .by_uniform_blocks(self.chunk_size)
-            .for_each(|(index, pixel)| {
-                // Pixel centres, matching the shaders' @builtin(position).
-                let px = (index % width) as f32 + 0.5;
-                let py = (index / width) as f32 + 0.5;
-
-                let (norm_sq, iterations) = iterate_perturbation(
-                    orbit,
-                    [
-                        px * basis.d_step_x[0] + py * basis.d_step_y[0] + basis.d_origin[0],
-                        px * basis.d_step_x[1] + py * basis.d_step_y[1] + basis.d_origin[1],
-                    ],
-                    basis.scale_exponent,
-                    max_iterations,
-                    self.bailout,
-                );
-                pixel.copy_from_slice(&self.shade(&lut, norm_sq, iterations));
-            });
+        let (_, offset) = best;
+        let orbit = match center_orbit {
+            // Nothing beat the centre, whose orbit is already in hand.
+            Some(orbit) if offset == (0.0, 0.0) => orbit,
+            _ => compute_reference_orbit(
+                &(&hp + complex_from_f64(offset.0, offset.1, precision)),
+                max_iterations,
+                bailout,
+                self.max_delta(offset),
+            ),
+        };
+        self.set_reference(orbit, offset);
     }
 }
 
+/// The longest-lived of `candidates` under `test`, if it outlives `best`, as
+/// `(length, offset)`. Decides exactly as a scan in order would — the earlier
+/// candidate wins a tie, and the first to reach `cap` ends the search — but
+/// tests the candidates a batch at a time across the thread pool, each test
+/// being up to a full-budget orbit and the whole search running on the frame.
+/// A batch is one candidate per thread, so stopping early still stops early.
+fn longest_lived(
+    candidates: &[(f64, f64)],
+    mut best: (usize, (f64, f64)),
+    cap: usize,
+    test: impl Fn((f64, f64)) -> usize + Sync,
+) -> (usize, (f64, f64)) {
+    for batch in candidates.chunks(rayon::current_num_threads().max(1)) {
+        let lengths: Vec<usize> = batch.par_iter().map(|&candidate| test(candidate)).collect();
+        for (&offset, length) in batch.iter().zip(lengths) {
+            if length > best.0 {
+                best = (length, offset);
+                if length >= cap {
+                    return best;
+                }
+            }
+        }
+    }
+    best
+}
+
 impl Mandelbrot {
-    /// Load state from a debug dump JSON, re-initializing non-serialized fields.
+    /// Load state from a debug dump JSON. Everything the dump skips comes from
+    /// [`Default`], palettes included; the perturbation state rebuilds on the
+    /// first [`Self::update_perturbation_state`].
     pub fn load_state(json: &str) -> Result<Self, serde_json::Error> {
         let mut m: Self = serde_json::from_str(json)?;
-        let defaults = Self::default();
-        m.palettes = defaults.palettes;
-        // The orbit is not in the dump, so the state is dirty however it saved.
-        m.perturbation_active = false;
-        m.perturbation_dirty = true;
         // A stale or hand-edited state file can name a palette that no longer exists.
         if m.selected_palette >= m.palettes.len() {
             m.selected_palette = 0;
@@ -1069,8 +1045,6 @@ impl Default for Mandelbrot {
             reference_orbit: None,
             perturbation_active: false,
             reference_offset: (0.0, 0.0),
-            reference_point: None,
-            perturbation_dirty: true,
         }
     }
 }

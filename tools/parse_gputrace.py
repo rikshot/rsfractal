@@ -78,37 +78,51 @@ def keyed_root_dict(objects, root):
     return result if isinstance(result, dict) else {}
 
 
+def nested_archives(outer_objects, items):
+    """
+    Each item that wraps a nested NSKeyedArchiver plist in NSData, as
+    (objects, resolved root dict). Items that are not one are skipped.
+    """
+    for item in items:
+        item = resolve_uid(outer_objects, item)
+        if not isinstance(item, dict):
+            continue
+        nested_data = item.get("NS.data", b"")
+        if not nested_data:
+            continue
+        try:
+            nobjs, nroot = load_keyed_archiver(nested_data)
+        except Exception:
+            continue
+        if nroot is None:
+            continue
+        kv = keyed_root_dict(nobjs, nroot)
+        if kv:
+            yield nobjs, kv
+
+
+def scalars(objects, d):
+    """An archived NSDictionary's plain values (numbers, strings, booleans), or {}."""
+    resolved = resolve_dict(objects, d) if isinstance(d, dict) else None
+    if not isinstance(resolved, dict):
+        return {}
+    return {k: v for k, v in resolved.items() if isinstance(v, (int, float, str))}
+
+
 # ---------------------------------------------------------------------------
 # Metadata parsing
 # ---------------------------------------------------------------------------
 
 def parse_metadata(gputrace_dir):
-    """Parse the metadata binary plist for device/capture info."""
+    """Parse the metadata binary plist for the captured app's title."""
     path = os.path.join(gputrace_dir, "metadata")
     if not os.path.exists(path):
         return {}
     with open(path, "rb") as f:
         d = plistlib.load(f)
-    info = {}
-    info["app_path"] = (
-        d.get("DYCaptureEngine.launch_dictionary", {}).get("path", "")
-    )
-    info["app_title"] = (
-        d.get("DYCaptureEngine.launch_dictionary", {}).get("title", "")
-    )
-    info["graphics_api"] = d.get("DYCaptureSession.graphics_api", "")
-    info["captured_frames"] = d.get(
-        "DYCaptureEngine.captured_frames_count", ""
-    )
-
-    lib_versions = d.get("DYCaptureSession.library_link_time_versions", {})
-    if lib_versions:
-        metal_raw = lib_versions.get("Metal", 0)
-        if isinstance(metal_raw, int) and metal_raw > 0:
-            major = (metal_raw >> 16) & 0xFFFF
-            minor = metal_raw & 0xFFFF
-            info["metal_linked"] = f"{major}.{minor}"
-    return info
+    return {
+        "app_title": d.get("DYCaptureEngine.launch_dictionary", {}).get("title", ""),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -149,8 +163,6 @@ def parse_expert_config(gputrace_dir):
         if not found_timing and ("target fps" in d or "gpu time" in d):
             info["target_fps"] = d.get("target fps")
             info["fps"] = d.get("fps")
-            info["fps_min"] = d.get("fps min")
-            info["fps_max"] = d.get("fps max")
             info["cpu_time_ns"] = d.get("cpu time")
             info["gpu_time_ns"] = d.get("gpu time")
             found_timing = True
@@ -164,9 +176,6 @@ def parse_expert_config(gputrace_dir):
                 objects, d.get("version", "")
             )
             info["build"] = resolve_string(objects, d.get("build", ""))
-            info["product_type"] = resolve_string(
-                objects, d.get("productType", "")
-            )
             found_device = True
 
         if found_timing and found_device:
@@ -190,76 +199,67 @@ def parse_gpuprofiler_raw(gputrace_dir):
         return {}
 
     with open(raw_file, "rb") as f:
-        plist = plistlib.load(f)
-
-    objects = plist.get("$objects", [])
-    root = resolve_uid(objects, plist.get("$top", {}).get("root"))
+        objects, root = load_keyed_archiver(f.read())
     if root is None or not isinstance(root, dict):
         return {}
 
     result = {}
     result["unix_timestamp"] = root.get("unixTimestamp", 0)
-    result["gpu_generation"] = root.get("gpuGeneration", 0)
-    result["num_blit_calls"] = root.get("numBlitCalls", 0)
-    result["version"] = root.get("version", 0)
-    result["capture_range_location"] = root.get("captureRangeLocation", 0)
-    result["capture_range_length"] = root.get("captureRangeLength", 0)
 
-    trace_name_uid = root.get("traceName")
-    if isinstance(trace_name_uid, plistlib.UID):
-        result["trace_name"] = resolve_string(
-            objects, objects[trace_name_uid.data]
-        )
-    elif isinstance(trace_name_uid, str):
-        result["trace_name"] = trace_name_uid
+    trace_name = root.get("traceName")
+    if isinstance(trace_name, (plistlib.UID, str)):
+        result["trace_name"] = resolve_string(objects, resolve_uid(objects, trace_name))
 
-    strings_ref = root.get("strings")
-    if isinstance(strings_ref, plistlib.UID):
-        strings_obj = objects[strings_ref.data]
-        result["strings"] = resolve_array(objects, strings_obj)
-    else:
-        result["strings"] = []
+    result["strings"] = resolve_array(objects, resolve_uid(objects, root.get("strings")))
 
-    di_ref = root.get("deviceInfo")
-    if isinstance(di_ref, plistlib.UID):
-        di = objects[di_ref.data]
-        if isinstance(di, dict):
-            result["device"] = {}
-            for key in ("name", "version", "metalVersion", "build", "platform"):
-                val = di.get(key)
-                if isinstance(val, plistlib.UID):
-                    result["device"][key] = resolve_string(
-                        objects, objects[val.data]
-                    )
-                elif val is not None:
-                    result["device"][key] = val
+    di = resolve_uid(objects, root.get("deviceInfo"))
+    if isinstance(di, dict):
+        result["device"] = {}
+        for key in ("name", "version", "metalVersion", "build"):
+            val = di.get(key)
+            if val is not None:
+                result["device"][key] = resolve_string(objects, resolve_uid(objects, val)) if isinstance(val, plistlib.UID) else val
 
-    result["encoder_info_size"] = root.get("encoderInfoSize", 40)
-    result["gpu_command_info_size"] = root.get("gpuCommandInfoSize", 32)
-    result["pipeline_state_info_size"] = root.get("pipelineStateInfoSize", 40)
-    result["function_info_size"] = root.get("functionInfoSize", 48)
-    result["command_buffer_info_size"] = root.get("commandBufferInfoSize", 32)
+    # Layouts are 10 or 12 little-endian u32s; the comments name the fields read.
+    # encoderInfoData:
+    #   [0] object_id, [1] pad, [2-3] ptr (u64), [4] draw_call_count,
+    #   [5] pad, [6] encoder_index, [7] pipeline_ref_count,
+    #   [8] function_count, [9] type (1=render, 2=blit/compute)
+    result["encoders"] = _records(
+        objects, root, "encoderInfoData", "encoderInfoSize", 40,
+        {"draw_call_count": 4, "encoder_index": 6, "type_hint": 9},
+    )
+    # pipelineStateInfoData:
+    #   [0] object_id, [1] pad, [2-3] ptr (u64), [4] unknown,
+    #   [5] pad, [6] vertex_func_index, [7] fragment_func_index,
+    #   [8] pad, [9] num_functions
+    result["pipelines"] = _records(
+        objects, root, "pipelineStateInfoData", "pipelineStateInfoSize", 40,
+        {"vertex_func_index": 6, "fragment_func_index": 7},
+    )
+    # functionInfoData:
+    #   [0] object_id, [1] pad, [2-3] ptr (u64), [4] unknown,
+    #   [5] pad, [6] shader_type (0=vertex, 1=fragment),
+    #   [7] string_index (into strings array), [8] pipeline_func_type,
+    #   [9] pipeline_func_index, [10] pad, [11] pad
+    result["functions"] = _records(
+        objects, root, "functionInfoData", "functionInfoSize", 48,
+        {"string_index": 7},
+    )
 
-    result["encoders"] = _parse_encoder_info(objects, root)
-    result["gpu_commands"] = _parse_gpu_command_info(objects, root)
-    result["pipelines"] = _parse_pipeline_info(objects, root)
-    result["functions"] = _parse_function_info(objects, root)
-
-    sp_ref = root.get("shaderProfilerData")
-    if isinstance(sp_ref, plistlib.UID):
-        sp_obj = objects[sp_ref.data]
-        sp_items = resolve_array(objects, sp_obj)
+    sp_obj = resolve_uid(objects, root.get("shaderProfilerData"))
+    if sp_obj is not None:
         result["shader_profiler"] = _parse_shader_profiler_data(
-            objects, sp_items
+            objects, resolve_array(objects, sp_obj)
         )
     else:
         result["shader_profiler"] = {}
 
-    tl_ref = root.get("gpuTimelineData")
-    if isinstance(tl_ref, plistlib.UID):
-        tl_obj = objects[tl_ref.data]
-        tl_items = resolve_array(objects, tl_obj)
-        result["timeline"] = _parse_timeline_data(objects, tl_items)
+    tl_obj = resolve_uid(objects, root.get("gpuTimelineData"))
+    if tl_obj is not None:
+        result["timeline"] = _parse_timeline_data(
+            objects, resolve_array(objects, tl_obj)
+        )
     else:
         result["timeline"] = {}
 
@@ -268,122 +268,32 @@ def parse_gpuprofiler_raw(gputrace_dir):
 
 def _get_nsdata(objects, root, key):
     """Extract raw bytes from an NSData-wrapped field."""
-    ref = root.get(key)
-    if isinstance(ref, plistlib.UID):
-        obj = objects[ref.data]
-        if isinstance(obj, dict) and "NS.data" in obj:
-            return obj["NS.data"]
-        if isinstance(obj, bytes):
-            return obj
+    obj = resolve_uid(objects, root.get(key))
+    if isinstance(obj, dict) and "NS.data" in obj:
+        return obj["NS.data"]
+    if isinstance(obj, bytes):
+        return obj
     return b""
 
 
-def _parse_encoder_info(objects, root):
-    """Parse encoderInfoData (40-byte entries).
-
-    Layout (10 x u32):
-      [0] object_id, [1] pad, [2-3] ptr (u64), [4] draw_call_count,
-      [5] pad, [6] encoder_index, [7] pipeline_ref_count,
-      [8] function_count, [9] type (1=render, 2=blit/compute)
+def _records(objects, root, data_key, size_key, default_size, fields):
     """
-    data = _get_nsdata(objects, root, "encoderInfoData")
-    entry_size = root.get("encoderInfoSize", 40)
-    if not data or entry_size == 0:
-        return []
-    entries = []
-    for i in range(len(data) // entry_size):
-        chunk = data[i * entry_size : (i + 1) * entry_size]
-        if len(chunk) < 40:
-            continue
-        num_u32 = entry_size // 4
-        vals32 = struct.unpack_from(f"<{'I' * num_u32}", chunk)
-        entries.append({
-            "object_id": vals32[0],
-            "draw_call_count": vals32[4],
-            "encoder_index": vals32[6],
-            "function_count": vals32[8],
-            "type_hint": vals32[9],  # 1=render, 2=blit/compute
-        })
-    return entries
-
-
-def _parse_gpu_command_info(objects, root):
-    """Parse gpuCommandInfoData (32-byte entries)."""
-    data = _get_nsdata(objects, root, "gpuCommandInfoData")
-    entry_size = root.get("gpuCommandInfoSize", 32)
-    if not data or entry_size == 0:
-        return []
-    entries = []
-    for i in range(len(data) // entry_size):
-        chunk = data[i * entry_size : (i + 1) * entry_size]
-        if len(chunk) < 32:
-            continue
-        vals = struct.unpack_from("<IIIIIIII", chunk)
-        entries.append({
-            "index": vals[0],
-            "encoder_index": vals[1],
-            "function_count": vals[2],
-            "pipeline_index": vals[3],
-            "command_count": vals[4],
-            "type": vals[6],
-        })
-    return entries
-
-
-def _parse_pipeline_info(objects, root):
-    """Parse pipelineStateInfoData (40-byte entries).
-
-    Layout (10 x u32):
-      [0] object_id, [1] pad, [2-3] ptr (u64), [4] unknown,
-      [5] pad, [6] vertex_func_index, [7] fragment_func_index,
-      [8] pad, [9] num_functions
+    Parse an array of fixed-size records of little-endian u32s, as one dict per
+    record mapping each name in `fields` to the u32 at its index. The record
+    size comes from `size_key` in the root, else `default_size`; a trailing
+    partial record is ignored, and records too short to hold every field
+    yield nothing.
     """
-    data = _get_nsdata(objects, root, "pipelineStateInfoData")
-    entry_size = root.get("pipelineStateInfoSize", 40)
-    if not data or entry_size == 0:
+    data = _get_nsdata(objects, root, data_key)
+    entry_size = root.get(size_key, default_size)
+    if not data or entry_size // 4 <= max(fields.values()):
         return []
-    entries = []
-    for i in range(len(data) // entry_size):
-        chunk = data[i * entry_size : (i + 1) * entry_size]
-        if len(chunk) < entry_size:
-            continue
-        vals = struct.unpack_from(f"<{'I' * (entry_size // 4)}", chunk)
-        entries.append({
-            "object_id": vals[0],
-            "vertex_func_index": vals[6],
-            "fragment_func_index": vals[7],
-            "num_functions": vals[9],
-        })
-    return entries
-
-
-def _parse_function_info(objects, root):
-    """Parse functionInfoData (48-byte entries).
-
-    Layout (12 x u32):
-      [0] object_id, [1] pad, [2-3] ptr (u64), [4] unknown,
-      [5] pad, [6] shader_type (0=vertex, 1=fragment),
-      [7] string_index (into strings array), [8] pipeline_func_type,
-      [9] pipeline_func_index, [10] pad, [11] pad
-    """
-    data = _get_nsdata(objects, root, "functionInfoData")
-    entry_size = root.get("functionInfoSize", 48)
-    if not data or entry_size == 0:
-        return []
-    entries = []
-    for i in range(len(data) // entry_size):
-        chunk = data[i * entry_size : (i + 1) * entry_size]
-        if len(chunk) < entry_size:
-            continue
-        vals = struct.unpack_from(f"<{'I' * (entry_size // 4)}", chunk)
-        entries.append({
-            "object_id": vals[0],
-            "shader_type": vals[6],  # 0=vertex, 1=fragment
-            "string_index": vals[7],  # index into strings array
-            "pipeline_func_type": vals[8],
-            "pipeline_func_index": vals[9],
-        })
-    return entries
+    layout = f"<{entry_size // 4}I{entry_size % 4}x"
+    whole = len(data) - len(data) % entry_size
+    return [
+        {name: vals[index] for name, index in fields.items()}
+        for vals in struct.iter_unpack(layout, data[:whole])
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -393,7 +303,6 @@ def _parse_function_info(objects, root):
 def _parse_shader_profiler_data(outer_objects, sp_items):
     """Parse the shaderProfilerData array of nested plists."""
     result = {
-        "counter_config": {},
         "gpu_config": {},
         "counter_defs": {},
         "frame_markers": [],
@@ -401,25 +310,7 @@ def _parse_shader_profiler_data(outer_objects, sp_items):
         "gprwcntr_entries": 0,
     }
 
-    for idx, item in enumerate(sp_items):
-        if isinstance(item, plistlib.UID):
-            item = outer_objects[item.data]
-        if not isinstance(item, dict):
-            continue
-        nested_data = item.get("NS.data", b"")
-        if not nested_data:
-            continue
-        try:
-            nobjs, nroot = load_keyed_archiver(nested_data)
-        except Exception:
-            continue
-        if nroot is None:
-            continue
-
-        kv = keyed_root_dict(nobjs, nroot)
-        if not kv:
-            continue
-
+    for nobjs, kv in nested_archives(outer_objects, sp_items):
         if "DerivedCounterConfigurationVariables" in kv and not result["gpu_config"]:
             _parse_counter_config(nobjs, kv, result)
         elif "Post Processing Frame Marker" in kv:
@@ -428,7 +319,9 @@ def _parse_shader_profiler_data(outer_objects, sp_items):
         elif "Command Buffer Timestamps" in kv:
             _parse_cb_timestamps(nobjs, kv, result)
         elif "Num Encoders" in kv and "Frame Time Data" in kv:
-            _parse_frame_time_entry(nobjs, kv, result)
+            # The frame time summary: nothing in it is printed, but it is not
+            # a counter blob either.
+            pass
         elif "ShaderProfilerData" in kv:
             result["gprwcntr_entries"] += 1
 
@@ -437,14 +330,7 @@ def _parse_shader_profiler_data(outer_objects, sp_items):
 
 def _parse_counter_config(nobjs, kv, result):
     """Extract GPU config and counter definitions."""
-    dccv = kv.get("DerivedCounterConfigurationVariables")
-    if isinstance(dccv, dict):
-        cfg = resolve_dict(nobjs, dccv)
-        if isinstance(cfg, dict):
-            result["gpu_config"] = {
-                k: v for k, v in cfg.items()
-                if isinstance(v, (int, float, str))
-            }
+    result["gpu_config"] = scalars(nobjs, kv.get("DerivedCounterConfigurationVariables"))
 
     dcd = kv.get("DerivedCounterDictionary")
     if isinstance(dcd, dict):
@@ -463,23 +349,10 @@ def _extract_counter_defs(nobjs, dc_resolved, result):
         ctr = resolve_dict(nobjs, val) if isinstance(val, dict) else val
         if not isinstance(ctr, dict):
             continue
-        ctr_name = ctr.get("name", name)
-        if isinstance(ctr_name, plistlib.UID):
-            ctr_name = resolve_uid(nobjs, ctr_name)
-        ctr_desc = ctr.get("description", "")
-        if isinstance(ctr_desc, plistlib.UID):
-            ctr_desc = resolve_uid(nobjs, ctr_desc)
-        ctr_type = ctr.get("type", "")
-        if isinstance(ctr_type, plistlib.UID):
-            ctr_type = resolve_uid(nobjs, ctr_type)
-        counters = ctr.get("counters", [])
-        if isinstance(counters, dict) and "NS.objects" in counters:
-            counters = [resolve_uid(nobjs, c) for c in counters["NS.objects"]]
         result["counter_defs"][str(name)] = {
-            "name": str(ctr_name),
-            "description": str(ctr_desc)[:200],
-            "type": str(ctr_type),
-            "counter_hashes": [str(c) for c in counters] if isinstance(counters, list) else [],
+            "name": str(resolve_uid(nobjs, ctr.get("name", name))),
+            "description": str(resolve_uid(nobjs, ctr.get("description", "")))[:200],
+            "type": str(resolve_uid(nobjs, ctr.get("type", ""))),
         }
 
 
@@ -488,27 +361,9 @@ def _parse_cb_timestamps(nobjs, kv, result):
     cbt = kv.get("Command Buffer Timestamps")
     if not isinstance(cbt, bytes) or len(cbt) < 16:
         return
-    u64s = struct.unpack(f"<{len(cbt) // 8}Q", cbt)
-    pairs = []
-    for i in range(0, len(u64s) - 1, 2):
-        pairs.append((u64s[i], u64s[i + 1]))
-    result["command_buffer_timestamps"] = pairs
-
-    fcpi = kv.get("Frame Consistent Perf Info")
-    if isinstance(fcpi, dict):
-        resolved = resolve_dict(nobjs, fcpi)
-        if isinstance(resolved, dict):
-            result["perf_state"] = {
-                k: v for k, v in resolved.items()
-                if isinstance(v, (int, float, str, bool))
-            }
-
-
-def _parse_frame_time_entry(nobjs, kv, result):
-    """Parse the frame time summary entry."""
-    result["num_encoders"] = kv.get("Num Encoders", 0)
-    result["num_ring_buffers"] = kv.get("Num Ring Buffers", 0)
-    result["num_frame_iterations"] = kv.get("Num Frame Iterations", 0)
+    # (start, end) u64 pairs; a trailing odd value has no partner.
+    result["command_buffer_timestamps"] = list(struct.iter_unpack("<QQ", cbt[: len(cbt) - len(cbt) % 16]))
+    result["perf_state"] = scalars(nobjs, kv.get("Frame Consistent Perf Info"))
 
 
 # ---------------------------------------------------------------------------
@@ -523,74 +378,23 @@ def _parse_timeline_data(outer_objects, tl_items):
         "gprwcntr_sources": [],
     }
 
-    for idx, item in enumerate(tl_items):
-        if isinstance(item, plistlib.UID):
-            item = outer_objects[item.data]
-        if not isinstance(item, dict):
-            continue
-        nested_data = item.get("NS.data", b"")
-        if not nested_data:
-            continue
-        try:
-            nobjs, nroot = load_keyed_archiver(nested_data)
-        except Exception:
-            continue
-        if nroot is None:
-            continue
-
-        kv = keyed_root_dict(nobjs, nroot)
-        if not kv:
-            continue
-
+    for nobjs, kv in nested_archives(outer_objects, tl_items):
         if "DerivedCounterConfigurationVariables" in kv and "limiter sample counters" in kv:
-            _parse_timeline_counter_config(nobjs, kv, result)
+            result["counter_config"] = scalars(nobjs, kv.get("DerivedCounterConfigurationVariables"))
         elif "Derived Counter Sample Data" in kv:
             _parse_timeline_summary(nobjs, kv, result)
         elif "ShaderProfilerData" in kv:
-            source = kv.get("Source", "")
-            source_idx = kv.get("SourceIndex", 0)
-            ring_idx = kv.get("RingBufferIndex", 0)
             spd = kv.get("ShaderProfilerData", b"")
-            spd_size = len(spd) if isinstance(spd, bytes) else 0
             result["gprwcntr_sources"].append({
-                "source": str(source),
-                "source_index": source_idx,
-                "ring_buffer_index": ring_idx,
-                "data_size": spd_size,
+                "source": str(kv.get("Source", "")),
+                "data_size": len(spd) if isinstance(spd, bytes) else 0,
             })
 
     return result
 
 
-def _parse_timeline_counter_config(nobjs, kv, result):
-    """Parse the timeline counter configuration entry."""
-    lsc = kv.get("limiter sample counters")
-    if isinstance(lsc, dict) and "NS.objects" in lsc:
-        items = resolve_array(nobjs, lsc)
-        result["limiter_counters"] = [str(c) for c in items]
-
-    pc = kv.get("profileCounters")
-    if isinstance(pc, dict) and "NS.objects" in pc:
-        items = resolve_array(nobjs, pc)
-        result["profile_counters"] = [str(c) for c in items]
-
-    dccv = kv.get("DerivedCounterConfigurationVariables")
-    if isinstance(dccv, dict):
-        cfg = resolve_dict(nobjs, dccv)
-        if isinstance(cfg, dict):
-            result["counter_config"] = {
-                k: v for k, v in cfg.items()
-                if isinstance(v, (int, float, str))
-            }
-
-
 def _parse_timeline_summary(nobjs, kv, result):
-    """Parse the timeline summary with encoder info and timing."""
-    result["summary"]["num_encoders"] = kv.get("Num Encoders", 0)
-    result["summary"]["fragment_counter"] = str(
-        kv.get("Fragment Counter", "")
-    )
-
+    """Parse the timeline summary: timebase, tile size, GPU config, samples."""
     tb = kv.get("Timebase")
     if isinstance(tb, dict) and "NS.objects" in tb:
         tb_items = resolve_array(nobjs, tb)
@@ -600,54 +404,22 @@ def _parse_timeline_summary(nobjs, kv, result):
 
     eti = kv.get("Encoder Tile Info")
     if isinstance(eti, bytes) and len(eti) >= 16:
-        vals = struct.unpack("<IIII", eti[:16])
-        result["summary"]["tile_origin_x"] = vals[0]
-        result["summary"]["tile_origin_y"] = vals[1]
-        result["summary"]["tile_width"] = vals[2]
-        result["summary"]["tile_height"] = vals[3]
-
-    esid = kv.get("Encoder Sample Index Data")
-    if isinstance(esid, bytes) and len(esid) >= 16:
-        record_size = 16
-        num_records = len(esid) // record_size
-        enc_samples = []
-        for i in range(num_records):
-            chunk = esid[i * record_size : (i + 1) * record_size]
-            vals = struct.unpack("<IIII", chunk)
-            enc_samples.append({
-                "start_index": vals[0],
-                "type_count": vals[1],
-                "sample_count": vals[2],
-            })
-        result["summary"]["encoder_samples"] = enc_samples
-
-    pi = kv.get("Perf Info")
-    if isinstance(pi, dict):
-        pi_resolved = resolve_dict(nobjs, pi)
-        if isinstance(pi_resolved, dict):
-            result["summary"]["perf_info"] = {
-                k: v for k, v in pi_resolved.items()
-                if isinstance(v, (int, float, str))
-            }
+        # (origin_x, origin_y, width, height)
+        _, _, width, height = struct.unpack("<IIII", eti[:16])
+        result["summary"]["tile_width"] = width
+        result["summary"]["tile_height"] = height
 
     dcid = kv.get("Derived Counters Info Data")
     if isinstance(dcid, dict):
         dcid_r = resolve_dict(nobjs, dcid)
         if isinstance(dcid_r, dict):
-            dccv = dcid_r.get("DerivedCounterConfigurationVariables")
-            if isinstance(dccv, dict):
-                cfg = resolve_dict(nobjs, dccv)
-                if isinstance(cfg, dict):
-                    result["summary"]["gpu_config"] = {
-                        k: v for k, v in cfg.items()
-                        if isinstance(v, (int, float, str))
-                    }
+            result["summary"]["gpu_config"] = scalars(nobjs, dcid_r.get("DerivedCounterConfigurationVariables"))
 
     dcsd = kv.get("Derived Counter Sample Data")
     if isinstance(dcsd, dict) and "NS.objects" in dcsd:
         items = resolve_array(nobjs, dcsd)
         enc_summaries = []
-        for i, item in enumerate(items):
+        for item in items:
             arr = resolve_array(nobjs, item) if isinstance(item, dict) else []
             if len(arr) < 3:
                 continue
@@ -658,21 +430,8 @@ def _parse_timeline_summary(nobjs, kv, result):
                     len(b) for b in inner if isinstance(b, bytes)
                 )
                 slot_sizes.append(total)
-            enc_summaries.append({
-                "encoder_index": i,
-                "slot_sizes": slot_sizes,
-            })
+            enc_summaries.append({"slot_sizes": slot_sizes})
         result["summary"]["counter_sample_groups"] = enc_summaries
-
-    ei = kv.get("Encoder Infos")
-    if isinstance(ei, dict) and "NS.objects" in ei:
-        enc_items = resolve_array(nobjs, ei)
-        enc_infos = []
-        for item in enc_items:
-            if isinstance(item, bytes) and len(item) >= 16:
-                vals = struct.unpack(f"<{len(item) // 4}I", item)
-                enc_infos.append(list(vals))
-        result["summary"]["encoder_infos"] = enc_infos
 
 
 # ---------------------------------------------------------------------------
@@ -703,9 +462,7 @@ def print_summary(gputrace_dir):
         or metadata.get("app_title", "")
         or os.path.basename(gputrace_dir)
     )
-    display_name = app_name
-    if display_name.endswith(".gputrace"):
-        display_name = display_name[: -len(".gputrace")]
+    display_name = app_name.removesuffix(".gputrace")
 
     print()
     print(f"=== GPU Trace: {display_name} ===")
@@ -818,9 +575,7 @@ def print_summary(gputrace_dir):
     func_lookup = {}
     for fi, fn in enumerate(functions):
         si = fn.get("string_index", -1)
-        stype = fn.get("shader_type", -1)  # 0=vertex, 1=fragment
-        name = strings[si] if 0 <= si < len(strings) else f"func_{fi}"
-        func_lookup[fi] = (stype, name)
+        func_lookup[fi] = strings[si] if 0 <= si < len(strings) else f"func_{fi}"
 
     enc_durations = {}
     if len(cb_durations) == len(encoders):
@@ -844,8 +599,8 @@ def print_summary(gputrace_dir):
         for i, pip in enumerate(pipelines):
             vf_idx = pip.get("vertex_func_index", 0xFFFFFFFF)
             ff_idx = pip.get("fragment_func_index", 0xFFFFFFFF)
-            vs_name = func_lookup.get(vf_idx, (-1, "?"))[1] if vf_idx != 0xFFFFFFFF else "none"
-            fs_name = func_lookup.get(ff_idx, (-1, "?"))[1] if ff_idx != 0xFFFFFFFF else "none"
+            vs_name = func_lookup.get(vf_idx, "?") if vf_idx != 0xFFFFFFFF else "none"
+            fs_name = func_lookup.get(ff_idx, "?") if ff_idx != 0xFFFFFFFF else "none"
             print(f"  Pipeline {i}: {vs_name} / {fs_name}")
 
     tw = summary.get("tile_width", 0)
@@ -910,12 +665,8 @@ def print_summary(gputrace_dir):
             "gpu_var": "GPU Variant",
             "is_sksm": "Shared Memory",
         }
-        for key in [
-            "gpu_gen", "num_cores", "num_frags", "num_gps",
-            "num_mgpus", "usc_gen", "gpu_var", "is_sksm",
-        ]:
+        for key, label in display_names.items():
             if key in gpu_config:
-                label = display_names.get(key, key)
                 print(f"  {label}: {gpu_config[key]}")
         for key, val in sorted(gpu_config.items()):
             if key not in display_names:
@@ -939,10 +690,9 @@ def print_summary(gputrace_dir):
         print(f"  Timeline counter data: {format_bytes(total_gprwcntr)}")
         by_source = {}
         for src in gprwcntr_sources:
-            name = src["source"]
-            by_source[name] = by_source.get(name, 0) + src["data_size"]
-        for name, size in sorted(by_source.items()):
-            count = sum(1 for s in gprwcntr_sources if s["source"] == name)
+            count, size = by_source.get(src["source"], (0, 0))
+            by_source[src["source"]] = (count + 1, size + src["data_size"])
+        for name, (count, size) in sorted(by_source.items()):
             print(f"    {name}: {count} blobs, {format_bytes(size)}")
 
     if counter_groups:
@@ -963,32 +713,6 @@ def print_summary(gputrace_dir):
             parts.append(f"level={level}")
         if parts:
             print(f"  Performance state: {', '.join(parts)}")
-
-    store_path = os.path.join(gputrace_dir, "store0")
-    if os.path.exists(store_path):
-        try:
-            with open(store_path, "rb") as f:
-                store_raw = f.read()
-            store_data = zlib.decompress(store_raw)
-            if len(store_data) >= 16:
-                # Try both uniform buffer layouts:
-                # Params (standard shader): viewport at offset 32 (after two Range structs)
-                # PerturbationParams: viewport at offset 0
-                viewport_w = viewport_h = 0
-                vals = struct.unpack_from(f"<{min(len(store_data)//4, 16)}f", store_data)
-                if len(vals) >= 10 and vals[8] > 100 and vals[9] > 100:
-                    # Standard Params layout: viewport at [8],[9]
-                    viewport_w, viewport_h = vals[8], vals[9]
-                elif len(vals) >= 2 and vals[0] > 100 and vals[1] > 100:
-                    # PerturbationParams layout: viewport at [0],[1]
-                    viewport_w, viewport_h = vals[0], vals[1]
-                if viewport_w > 0 and viewport_h > 0:
-                    w, h = int(viewport_w), int(viewport_h)
-                    print(f"  Render resolution: {w}x{h} (from GPU uniform buffer)")
-                    if w > 1920 or h > 1080:
-                        print(f"  *** Retina detected: {w*h:,} pixels ***")
-        except Exception as e:
-            print(f"  (Could not parse store0: {e})")
 
     preview_path = os.path.join(gputrace_dir, "(gpu.quicklook-preview)")
     if os.path.exists(preview_path):

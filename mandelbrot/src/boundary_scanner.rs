@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use crate::mandelbrot::{Mandelbrot, ViewBasis};
+use crate::mandelbrot::{Mandelbrot, ViewBasis, pixel_centre};
 
 struct BitVec {
     data: Vec<u64>,
@@ -76,10 +76,7 @@ impl<'a> BoundaryScanner<'a> {
             return self.data[local_index];
         }
 
-        // Pixel centres, matching the shaders' @builtin(position).
-        let x = (index % self.mandelbrot.width) as f32 + 0.5;
-        let y = (index / self.mandelbrot.width) as f32 + 0.5;
-
+        let (x, y) = pixel_centre(index, self.mandelbrot.width);
         let (_, result) = self.mandelbrot.iterate(&self.basis.at(x, y));
         self.loaded.set(local_index);
         self.data[local_index] = result as u32;
