@@ -35,6 +35,9 @@ struct App {
     last_frame: Option<Instant>,
     fps: f64,
     show_ui: bool,
+    flight: Option<Flight>,
+    /// The rotation slider has moved since the reference was last re-placed.
+    rotation_unsettled: bool,
 }
 
 impl Default for App {
@@ -53,12 +56,167 @@ impl Default for App {
             last_frame: None,
             fps: 0.0,
             show_ui: true,
+            flight: None,
+            rotation_unsettled: false,
         }
     }
 }
 
 const MIN_WIDTH: u32 = 1280;
 const MIN_HEIGHT: u32 = 720;
+
+/// Zoom applied per frame, rather than per second: the flight is a benchmark,
+/// so every machine walks the identical sequence of views and the score is how
+/// long that takes rather than how far it got.
+const FLIGHT_ZOOM_PER_FRAME: f64 = 0.96;
+
+/// Samples per axis the steering looks at. Coarse on purpose — it runs on the
+/// CPU every frame, and its job is only to say which way is downhill.
+const FLIGHT_PROBE_GRID: usize = 24;
+
+/// Stiffness of the camera's follow, in radians per frame.
+///
+/// The aim tracks the probe's target through a critically damped second-order
+/// filter rather than the exponential average this used to use. Both converge,
+/// and neither is a gain — an aim pulled a fixed fraction of the way towards the
+/// centre instead never reaches the boundary at all, and the view sinks into the
+/// interior of whatever component it started in and stops there. The difference
+/// is what they do at a step: an exponential average is fastest at the instant
+/// the target moves, which is exactly the jolt the eye reads as shake, while a
+/// critically damped filter starts and stops at zero speed.
+///
+/// It cannot be slow. Zooming towards the aim pushes everything else outwards by
+/// `1/0.96`, so a target the aim has not caught recedes by 4% of its offset every
+/// frame; the closed loop has to beat that or the camera never arrives and sinks
+/// into the interior it started over. 0.35 leaves the loop converging at 16% a
+/// frame — a six-frame settle, against the 24 frames a zoom decade takes.
+const FLIGHT_AIM_RESPONSE: f64 = 0.35;
+
+/// Ceiling on how fast the aim may travel, in units of `zoom.x` per frame.
+///
+/// A backstop for the one thing the filter cannot smooth: a budget change
+/// re-shuffles the whole score field at once, and the target can jump the width
+/// of the patch. Comfortably above what the flight normally asks for — the aim
+/// has to outrun a target receding at 4% of its offset per frame, at most 0.017
+/// — so it binds only on those jumps.
+const FLIGHT_AIM_SPEED: f64 = 0.03;
+
+/// The pixel width the iteration budget is sized for, rather than the window's.
+///
+/// The budget is set from the pixel spacing, so reading it off the window would
+/// make a wider one ask for more iterations and take a different path. Fixing it
+/// is what lets two machines fly the same flight; it costs a little accuracy on
+/// a window that is not 1920 wide, which the detail margin already covers.
+const FLIGHT_REFERENCE_WIDTH: f64 = 1920.0;
+
+/// Where f64 gives out: `zoom` and the δc basis derived from it are f64, and the
+/// smallest normal is ~2.2e-308.
+const FLIGHT_FLOOR: f64 = 1e-300;
+
+/// An endless steered zoom, and the renderer's stress test.
+///
+/// Rather than aiming at a fixed coordinate, each frame steers towards whatever
+/// the view's own escape counts say is most finely structured. That keeps the
+/// view on the boundary of the set, which has Hausdorff dimension two — so there
+/// is structure at every scale and the flight never runs out of it, the way a
+/// self-similar Misiurewicz point or a minibrot nucleus both do. It also needs
+/// no magic constant: no hard-coded coordinate can outlast its own digits.
+///
+/// Everything it drives climbs on its own: iteration counts, precision bits, BLA
+/// rebuilds, and — because the centre keeps moving — the reference search, which
+/// a fixed target never exercises at all.
+///
+/// The path is a function of the frame number and nothing else. It starts from
+/// the default view, steers in units of `zoom.x`, and sizes its budget from a
+/// fixed pixel width, so the window it is displayed in cannot alter it: the same
+/// build flies the same route on every machine, and a run is the same run twice.
+#[derive(Clone, Copy)]
+struct Flight {
+    started: Instant,
+    frames: u64,
+    /// Where the camera is aiming, as an offset from the view centre in units of
+    /// `zoom.x`. Zooming towards it leaves it in place on screen and shrinks the
+    /// offset and `zoom.x` by the same factor, so the number is unchanged from
+    /// one frame to the next without needing to be re-derived.
+    aim: (f64, f64),
+    /// The aim's velocity, in the same units per frame. Carried because the
+    /// follow is second-order: a filter with no memory of its own motion cannot
+    /// arrive anywhere smoothly.
+    velocity: (f64, f64),
+    /// Last probe, for the panel readout.
+    deepest: usize,
+    capped: f64,
+}
+
+impl Flight {
+    fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            frames: 0,
+            aim: (0.0, 0.0),
+            velocity: (0.0, 0.0),
+            deepest: 0,
+            capped: 0.0,
+        }
+    }
+
+    /// One step: look at the view, aim at the structure in it, zoom, and size the
+    /// iteration budget to what the new view will need. Returns false once the
+    /// view has gone as deep as f64 reaches.
+    ///
+    /// Reads nothing about the window — not its size, not its aspect — so the
+    /// same frame number is the same view on every machine, which is the whole
+    /// point of a benchmark.
+    fn advance(&mut self, mandelbrot: &mut Mandelbrot) -> bool {
+        let probe = mandelbrot.probe(FLIGHT_PROBE_GRID, self.aim);
+        self.frames += 1;
+
+        let Some(probe) = probe else {
+            // Nothing escaping anywhere in the frame: the camera has sunk inside a
+            // component, where there is no signal to steer by and no iteration
+            // count that would produce one. Back out until structure reappears —
+            // recovering beats both stopping and zooming blindly into black.
+            self.deepest = 0;
+            self.capped = 1.0;
+            self.aim = (0.0, 0.0);
+            self.velocity = (0.0, 0.0);
+            mandelbrot.zoom_toward_offset((0.0, 0.0), 1.0 / FLIGHT_ZOOM_PER_FRAME);
+            return true;
+        };
+
+        self.deepest = probe.deep;
+        self.capped = probe.capped;
+
+        // Critically damped: `v += ω²·(target - x) - 2ω·v`, the discrete form of
+        // a spring with its damping set exactly at the value that reaches the
+        // target in the least time without crossing it. No overshoot means no
+        // ringing, and ringing at a steering rate is the shake.
+        let pull = |target: f64, at: f64, velocity: f64| {
+            FLIGHT_AIM_RESPONSE * FLIGHT_AIM_RESPONSE * (target - at) - 2.0 * FLIGHT_AIM_RESPONSE * velocity
+        };
+        self.velocity.0 += pull(probe.focus.0, self.aim.0, self.velocity.0);
+        self.velocity.1 += pull(probe.focus.1, self.aim.1, self.velocity.1);
+        let speed = self.velocity.0.hypot(self.velocity.1);
+        if speed > FLIGHT_AIM_SPEED {
+            let scale = FLIGHT_AIM_SPEED / speed;
+            self.velocity.0 *= scale;
+            self.velocity.1 *= scale;
+        }
+        self.aim.0 += self.velocity.0;
+        self.aim.1 += self.velocity.1;
+
+        let zoom = mandelbrot.zoom.x;
+        mandelbrot.zoom_toward_offset((self.aim.0 * zoom, self.aim.1 * zoom), FLIGHT_ZOOM_PER_FRAME);
+
+        let wanted = mandelbrot.suggested_max_iterations(FLIGHT_REFERENCE_WIDTH);
+        if wanted != mandelbrot.max_iterations {
+            mandelbrot.max_iterations = wanted;
+            mandelbrot.perturbation_dirty = true;
+        }
+
+        mandelbrot.zoom.x > FLIGHT_FLOOR
+    }
+}
 
 impl App {
     fn render_state_hash(&self) -> u64 {
@@ -67,6 +225,14 @@ impl App {
         self.mandelbrot.position.x.to_bits().hash(&mut h);
         self.mandelbrot.position.y.to_bits().hash(&mut h);
         self.mandelbrot.zoom.x.to_bits().hash(&mut h);
+        self.mandelbrot.rotation.to_bits().hash(&mut h);
+        // The perturbation uniforms are measured from the reference, so either
+        // a new reference or the centre moving under the old one has to redraw.
+        // At depth the second leaves the f32 position above bit-for-bit
+        // unchanged — a pan is far below its resolution — and only the offset,
+        // derived from the high-precision centre, sees it.
+        self.mandelbrot.reference_offset.0.to_bits().hash(&mut h);
+        self.mandelbrot.reference_offset.1.to_bits().hash(&mut h);
         self.mandelbrot.max_iterations.hash(&mut h);
         self.mandelbrot.exponent.to_bits().hash(&mut h);
         std::mem::discriminant(&self.mandelbrot.coloring).hash(&mut h);
@@ -76,6 +242,22 @@ impl App {
         self.show_ui.hash(&mut h);
         self.fractal_logical_size.hash(&mut h);
         h.finish()
+    }
+
+    /// Starts the flight from the default view, so a run is reproducible: the
+    /// steering is a function of the render state alone.
+    fn start_flight(&mut self) {
+        let defaults = Mandelbrot::default();
+        self.mandelbrot.position = defaults.position;
+        self.mandelbrot.zoom = defaults.zoom;
+        self.mandelbrot.rotation = defaults.rotation;
+        self.mandelbrot.max_iterations = defaults.max_iterations;
+        self.mandelbrot.high_precision_position = None;
+        self.mandelbrot.reference_point = None;
+        self.mandelbrot.reference_orbit = None;
+        self.mandelbrot.perturbation_active = false;
+        self.mandelbrot.perturbation_dirty = true;
+        self.flight = Some(Flight::new());
     }
 
     fn fractal_resources(&self) -> Option<&FractalResources> {
@@ -129,6 +311,7 @@ impl App {
 
         let mut do_debug_dump = false;
         let mut do_reset = false;
+        let mut toggle_flight = false;
 
         let egui_ctx = self.egui_ctx.clone();
         let output = egui_ctx.run_ui(raw_input, |root_ui| {
@@ -184,7 +367,9 @@ impl App {
                     let mut log_iter = (self.mandelbrot.max_iterations as f64).log2().round() as i32;
                     if ui
                         .add(
-                            egui::Slider::new(&mut log_iter, 4..=16)
+                            // Up to 2^22: the steered zoom asks for millions once it
+                            // is deep enough, and the slider has to be able to show it.
+                            egui::Slider::new(&mut log_iter, 4..=22)
                                 .step_by(1.0)
                                 .text("Max Iterations"),
                         )
@@ -202,6 +387,34 @@ impl App {
                         self.mandelbrot.position.x, self.mandelbrot.position.y
                     ));
                     ui.label(format!("Zoom: {:.2e}", self.mandelbrot.zoom.x));
+                    // Edited in degrees, stored in radians.
+                    let mut degrees = self.mandelbrot.rotation.to_degrees();
+                    let rotation = ui.add(
+                        egui::Slider::new(&mut degrees, -180.0..=180.0)
+                            .suffix("°")
+                            .text("Rotation"),
+                    );
+                    if rotation.changed() {
+                        // Like a drag or a scroll: a turned view is off the route.
+                        self.flight = None;
+                        self.mandelbrot.rotation = degrees.to_radians();
+                        self.rotation_unsettled = true;
+                    }
+                    // Re-place the reference for the new frame once the slider is
+                    // let go, not on every tick of the drag: each search can cost a
+                    // high-precision orbit at depth. Until then the old reference
+                    // keeps rendering correctly, because its offset is in the
+                    // complex plane and the BLA bound uses the half-diagonal, and
+                    // neither depends on the angle.
+                    //
+                    // Held rather than `dragged()`: the slider moves on the press,
+                    // before egui has decided it is a drag, and testing for a drag
+                    // would search once there and again on release. An arrow key
+                    // never holds the button, so it re-places at once.
+                    if self.rotation_unsettled && !rotation.is_pointer_button_down_on() {
+                        self.rotation_unsettled = false;
+                        self.mandelbrot.replace_reference();
+                    }
 
                     if self.mandelbrot.perturbation_active {
                         ui.colored_label(egui::Color32::LIGHT_GREEN, "Perturbation: active");
@@ -221,6 +434,30 @@ impl App {
                             do_reset = true;
                         }
                     });
+
+                    let flying = self.flight.is_some();
+                    if ui
+                        .button(if flying { "Stop Benchmark" } else { "Benchmark Zoom" })
+                        .on_hover_text(
+                            "Endless steered zoom: every frame aims at the most finely banded \
+                             structure in view, which keeps the camera on the boundary of the set \
+                             and so never runs out of detail. Iterations and precision are sized \
+                             to the view, so the cost per frame climbs on its own.",
+                        )
+                        .clicked()
+                    {
+                        toggle_flight = true;
+                    }
+                    if let Some(flight) = &self.flight {
+                        let elapsed = flight.started.elapsed().as_secs_f64();
+                        ui.label(format!("  frame {} in {:.1}s", flight.frames, elapsed));
+                        ui.label(format!(
+                            "  {:.1} frames/s avg",
+                            flight.frames as f64 / elapsed.max(1e-3)
+                        ));
+                        ui.label(format!("  deepest escape: {}", flight.deepest));
+                        ui.label(format!("  at the cap: {:.1}%", flight.capped * 100.0));
+                    }
 
                     ui.separator();
                     ui.small("H: toggle UI");
@@ -246,6 +483,10 @@ impl App {
 
                     if response.dragged() {
                         let delta = response.drag_delta();
+                        // Taking the wheel ends the flight: its steering would fight
+                        // the drag, and a view moved by hand is off the benchmark's
+                        // route anyway.
+                        self.flight = None;
                         self.mandelbrot.pan(delta.x as f64, delta.y as f64);
                     }
 
@@ -265,32 +506,14 @@ impl App {
                         0.0
                     };
                     if raw_scroll != 0.0 {
-                        let zoom_factor = f64::powf(0.997, raw_scroll);
-
+                        self.flight = None;
                         if let Some(pos) = response.hover_pos() {
                             let size = rect.size();
-                            let cx = (pos.x - rect.left()) as f64 / size.x as f64;
-                            let cy = (pos.y - rect.top()) as f64 / size.y as f64;
-
-                            self.mandelbrot.zoom_hp(cx, cy, zoom_factor);
-
-                            let pos_re = self.mandelbrot.position.x as f64;
-                            let pos_im = self.mandelbrot.position.y as f64;
-                            let zoom_re = self.mandelbrot.zoom.x;
-                            let zoom_im = self.mandelbrot.zoom.y;
-
-                            let target_re = pos_re + (2.0 * cx - 1.0) * zoom_re;
-                            let target_im = pos_im + (2.0 * cy - 1.0) * zoom_im;
-
-                            self.mandelbrot.zoom.x = zoom_re * zoom_factor;
-                            self.mandelbrot.zoom.y = zoom_im * zoom_factor;
-                            self.mandelbrot.position.x = (target_re + (pos_re - target_re) * zoom_factor) as f32;
-                            self.mandelbrot.position.y = (target_im + (pos_im - target_im) * zoom_factor) as f32;
-
-                            if let Some(hp) = &self.mandelbrot.high_precision_position {
-                                let [x, y] = rsfractal_mandelbrot::perturbation::to_f64_parts(hp);
-                                (self.mandelbrot.position.x, self.mandelbrot.position.y) = (x as f32, y as f32);
-                            }
+                            self.mandelbrot.zoom_toward(
+                                (pos.x - rect.left()) as f64 / size.x as f64,
+                                (pos.y - rect.top()) as f64 / size.y as f64,
+                                f64::powf(0.997, raw_scroll),
+                            );
                         }
                     }
 
@@ -304,10 +527,19 @@ impl App {
         if do_debug_dump {
             self.debug_dump();
         }
+        if toggle_flight {
+            if self.flight.is_some() {
+                self.flight = None;
+            } else {
+                self.start_flight();
+            }
+        }
         if do_reset {
             let defaults = Mandelbrot::default();
+            self.flight = None;
             self.mandelbrot.position = defaults.position;
             self.mandelbrot.zoom = defaults.zoom;
+            self.mandelbrot.rotation = defaults.rotation;
             self.mandelbrot.high_precision_position = None;
             self.mandelbrot.reference_point = None;
             self.mandelbrot.perturbation_dirty = true;
@@ -471,6 +703,14 @@ impl ApplicationHandler for App {
                 }
                 self.last_frame = Some(now);
 
+                // Before egui, so the panel's readouts describe the frame it is
+                // about to trigger, and while the perturbation state still
+                // matches the view the probe is sampling.
+                if let Some(mut flight) = self.flight {
+                    let alive = flight.advance(&mut self.mandelbrot);
+                    self.flight = alive.then_some(flight);
+                }
+
                 if self.gpu.is_none() || self.window.is_none() || self.egui_renderer.is_none() {
                     return;
                 }
@@ -629,7 +869,7 @@ impl ApplicationHandler for App {
                     egui_renderer.free_texture(&id);
                 }
 
-                if repaint_delay.is_zero() {
+                if self.flight.is_some() || repaint_delay.is_zero() {
                     window.request_redraw();
                 } else if let Some(deadline) = Instant::now().checked_add(repaint_delay) {
                     event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(deadline));

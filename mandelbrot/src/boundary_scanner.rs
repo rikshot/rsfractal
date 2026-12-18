@@ -1,8 +1,6 @@
 use std::collections::VecDeque;
 
-use num::complex::Complex32;
-
-use crate::{mandelbrot::Mandelbrot, range::Range};
+use crate::mandelbrot::{Mandelbrot, ViewBasis};
 
 struct BitVec {
     data: Vec<u64>,
@@ -32,10 +30,7 @@ pub struct BoundaryScanner<'a> {
     pub(crate) mandelbrot: &'a Mandelbrot,
     pub(crate) start: usize,
     pub(crate) end: usize,
-    pub(crate) width_range: Range,
-    pub(crate) height_range: Range,
-    pub(crate) real_range: Range,
-    pub(crate) imaginary_range: Range,
+    pub(crate) basis: ViewBasis,
     pub(crate) data: Vec<u32>,
     queued: BitVec,
     loaded: BitVec,
@@ -49,16 +44,11 @@ impl<'a> BoundaryScanner<'a> {
         let size = width * height;
         let queue_size = (width + height) * 2;
 
-        let [width_range, height_range, real_range, imaginary_range] = mandelbrot.ranges();
-
         Self {
+            basis: mandelbrot.view_basis(width as f64, mandelbrot.height as f64),
             mandelbrot,
             start,
             end,
-            width_range,
-            height_range,
-            real_range,
-            imaginary_range,
             data: vec![0; size],
             queued: BitVec::new(size),
             loaded: BitVec::new(size),
@@ -90,12 +80,7 @@ impl<'a> BoundaryScanner<'a> {
         let x = (index % self.mandelbrot.width) as f32 + 0.5;
         let y = (index / self.mandelbrot.width) as f32 + 0.5;
 
-        let c = Complex32::new(
-            Range::scale(&self.width_range, x, &self.real_range),
-            Range::scale(&self.height_range, y, &self.imaginary_range),
-        );
-
-        let (_, result) = self.mandelbrot.iterate(&c);
+        let (_, result) = self.mandelbrot.iterate(&self.basis.at(x, y));
         self.loaded.set(local_index);
         self.data[local_index] = result as u32;
         result as u32

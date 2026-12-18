@@ -9,9 +9,11 @@ const COLORING_SIZE: u32 = 4096;
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
 pub(crate) struct Params {
-    real_range: [f32; 2],
-    imaginary_range: [f32; 2],
-    viewport: [f32; 2],
+    /// `c = pixel.x * step_x + pixel.y * step_y + origin`. Two step vectors
+    /// rather than one, because a rotated view no longer moves along the axes.
+    step_x: [f32; 2],
+    step_y: [f32; 2],
+    origin: [f32; 2],
     bailout: f32,
     max_iterations: u32,
     exponent: f32,
@@ -20,9 +22,10 @@ pub(crate) struct Params {
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
 pub(crate) struct PerturbationParams {
-    /// `d = pixel * step + origin`, pre-divided by the initial scale
-    /// `2^scale_exponent` so both terms stay of order one at any depth.
-    d_step: [f32; 2],
+    /// The same map as [`Params`], carrying `d` pre-divided by the initial
+    /// scale `2^scale_exponent` so every term stays of order one at any depth.
+    d_step_x: [f32; 2],
+    d_step_y: [f32; 2],
     d_origin: [f32; 2],
     bailout: f32,
     max_iterations: u32,
@@ -44,23 +47,24 @@ const fn uniform_size<T>() -> u64 {
 // Inserting a scalar would silently desync the shader, so pin the offsets.
 const _: () = {
     use std::mem::{offset_of, size_of};
-    assert!(offset_of!(Params, real_range) == 0);
-    assert!(offset_of!(Params, imaginary_range) == 8);
-    assert!(offset_of!(Params, viewport) == 16);
+    assert!(offset_of!(Params, step_x) == 0);
+    assert!(offset_of!(Params, step_y) == 8);
+    assert!(offset_of!(Params, origin) == 16);
     assert!(offset_of!(Params, bailout) == 24);
     assert!(offset_of!(Params, max_iterations) == 28);
     assert!(offset_of!(Params, exponent) == 32);
     assert!(size_of::<Params>() == 36);
 
-    assert!(offset_of!(PerturbationParams, d_step) == 0);
-    assert!(offset_of!(PerturbationParams, d_origin) == 8);
-    assert!(offset_of!(PerturbationParams, bailout) == 16);
-    assert!(offset_of!(PerturbationParams, max_iterations) == 20);
-    assert!(offset_of!(PerturbationParams, exponent) == 24);
-    assert!(offset_of!(PerturbationParams, bla_levels) == 28);
-    assert!(offset_of!(PerturbationParams, bla_level0) == 32);
-    assert!(offset_of!(PerturbationParams, scale_exponent) == 36);
-    assert!(size_of::<PerturbationParams>() == 40);
+    assert!(offset_of!(PerturbationParams, d_step_x) == 0);
+    assert!(offset_of!(PerturbationParams, d_step_y) == 8);
+    assert!(offset_of!(PerturbationParams, d_origin) == 16);
+    assert!(offset_of!(PerturbationParams, bailout) == 24);
+    assert!(offset_of!(PerturbationParams, max_iterations) == 28);
+    assert!(offset_of!(PerturbationParams, exponent) == 32);
+    assert!(offset_of!(PerturbationParams, bla_levels) == 36);
+    assert!(offset_of!(PerturbationParams, bla_level0) == 40);
+    assert!(offset_of!(PerturbationParams, scale_exponent) == 44);
+    assert!(size_of::<PerturbationParams>() == 48);
 };
 
 fn is_bgra(format: wgpu::TextureFormat) -> bool {
@@ -82,11 +86,13 @@ fn swap_rb(pixels: &[u8]) -> Vec<u8> {
 
 impl Params {
     fn from_mandelbrot(mandelbrot: &Mandelbrot, viewport_width: f32, viewport_height: f32) -> Self {
-        let ranges = mandelbrot.ranges();
+        // Shared with the CPU path, so the two cannot disagree about where a
+        // pixel is or which way the view is turned.
+        let basis = mandelbrot.view_basis(viewport_width as f64, viewport_height as f64);
         Params {
-            real_range: ranges[2].to_array(),
-            imaginary_range: ranges[3].to_array(),
-            viewport: [viewport_width, viewport_height],
+            step_x: basis.step_x,
+            step_y: basis.step_y,
+            origin: basis.origin,
             bailout: mandelbrot.bailout,
             max_iterations: mandelbrot.max_iterations as u32,
             exponent: mandelbrot.exponent,
@@ -108,7 +114,8 @@ impl PerturbationParams {
         let basis = mandelbrot.perturbation_basis(viewport_width as f64, viewport_height as f64);
 
         PerturbationParams {
-            d_step: basis.d_step,
+            d_step_x: basis.d_step_x,
+            d_step_y: basis.d_step_y,
             d_origin: basis.d_origin,
             scale_exponent: basis.scale_exponent,
             bailout: mandelbrot.bailout,

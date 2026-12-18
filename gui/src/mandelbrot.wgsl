@@ -6,19 +6,13 @@ fn vs_main(@builtin(vertex_index) vertex_index: u32) -> @builtin(position) vec4f
     return vec4f(positions[vertex_index], 0.0, 1.0);
 }
 
-// Ranges are (min, max) vectors rather than a struct: a struct member in a
-// uniform is quantised to 16 bytes and forces the member after it out too, so
-// nesting one here would cost padding on both sides.
-fn scale(input: vec2f, value: f32, output: vec2f) -> f32 {
-    let input_size = abs(input.y - input.x);
-    let output_size = abs(output.y - output.x);
-    return (input.y * output.x - input.x * output.y + value * output_size) / input_size;
-}
-
+// One affine map from pixel to c, rather than a pair of independent ranges: a
+// rotated view no longer steps along the axes, so x and y each contribute to
+// both components. The viewport size is already divided out of the steps.
 struct Params {
-    real_range: vec2f,
-    imaginary_range: vec2f,
-    viewport: vec2f,
+    step_x: vec2f,
+    step_y: vec2f,
+    origin: vec2f,
     bailout: f32,
     max_iterations: u32,
     exponent: f32,
@@ -35,8 +29,9 @@ var color_sampler: sampler;
 
 @fragment
 fn fs_main(@builtin(position) input: vec4f) -> @location(0) vec4f {
-    let c_re = scale(vec2f(0.0, params.viewport.x), input.x, params.real_range);
-    let c_im = scale(vec2f(0.0, params.viewport.y), input.y, params.imaginary_range);
+    let c = input.x * params.step_x + input.y * params.step_y + params.origin;
+    let c_re = c.x;
+    let c_im = c.y;
 
     var z_re = 0.0;
     var z_im = 0.0;

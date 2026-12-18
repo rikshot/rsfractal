@@ -8,12 +8,60 @@ use strum::{Display, EnumIter, EnumString};
 
 use crate::boundary_scanner::BoundaryScanner;
 use dashu::complex::CBig;
-use dashu::float::FBig;
 
 use crate::perturbation::{
-    BlaTable, ReferenceOrbit, complex_from_f64, compute_reference_orbit, iterate_perturbation, needs_perturbation,
-    required_precision_bits, test_orbit_f64, test_orbit_hp, to_f64_parts,
+    BlaTable, DetailIterations, DetailTracker, ReferenceOrbit, complex_from_f64, compute_reference_orbit,
+    iterate_perturbation, needs_perturbation, required_precision_bits, test_orbit_f64, test_orbit_hp, to_f64_parts,
 };
+
+/// Sub-pixel headroom the iteration budget is sized for. An eighth of a pixel
+/// keeps the escape-time bands from crawling under a supersampled edge.
+const DETAIL: f64 = 8.0;
+
+/// Factor on the criterion's answer, covering the frame it cannot see — it
+/// follows the reference's orbit alone. Two rather than the four that clears
+/// every last capped pixel: the difference is a fraction of a percent of the
+/// frame left unresolved, against half the iterations spent on every frame.
+const DETAIL_MARGIN: usize = 2;
+
+/// How far the criterion has to climb above the standing budget before the
+/// budget follows it up.
+///
+/// The criterion is re-derived every frame and creeps up by an iteration or two
+/// as the pixels shrink, and following that exactly means changing the budget
+/// almost every frame — each change costing a reference orbit rebuild. An eighth
+/// is fine enough that waiting for it never costs visible detail, given that
+/// [`DETAIL_MARGIN`] has already doubled the answer, and coarse enough that the
+/// creep alone crosses it about once a second.
+const BUDGET_DEADBAND: usize = 8;
+
+/// Half-size of the square patch [`Mandelbrot::probe`] samples, in units of
+/// `zoom.x`.
+///
+/// Square, and sized from `zoom.x` alone, so that nothing the steering sees
+/// depends on the window: a benchmark that steers by whatever happens to be on
+/// screen is a different benchmark on every monitor. 0.4 stays inside the frame
+/// for anything up to a 2.5:1 window, and bounding the aim to the middle of the
+/// frame also bounds how far sideways a single step can shove the camera.
+const PROBE_EXTENT: f64 = 0.4;
+
+/// Power the score field is raised to before its centroid is taken.
+///
+/// The centroid of the raw field sits near the middle of the patch whatever is
+/// in it; raising it first concentrates the weight on the strongest structure,
+/// and four is enough to pick that out while still moving continuously as the
+/// field does. Going further approaches a maximum, and a maximum is exactly the
+/// discontinuity this exists to avoid.
+const PROBE_SHARPNESS: f64 = 4.0;
+
+/// Width of the Gaussian that pulls the target towards where the camera is
+/// already pointed, in units of `zoom.x`.
+///
+/// Not a leash — at the far corner of the patch it is still worth a third of its
+/// value at the aim, so genuinely better structure anywhere in frame wins. It
+/// settles the case the steering has no other answer to: two patches of equal
+/// promise on opposite sides, which without it trade the camera back and forth.
+const PROBE_PROXIMITY: f64 = 0.4;
 
 /// The sRGB transfer function the hardware applies when sampling an
 /// `Rgba8UnormSrgb` texture.
@@ -53,15 +101,51 @@ fn linear_to_srgb(linear: f32) -> u8 {
     srgb_encode_table()[(c * (SRGB_ENCODE_SIZE - 1) as f32 + 0.5) as usize]
 }
 
-use super::range::Range;
-use super::rectangle::Rectangle;
 use super::vector::Vector;
 
-/// The scaled `δc` basis the perturbation paths read, from
+/// A pixel → complex affine map, `c = x·step_x + y·step_y + origin`, taken at
+/// the pixel centres a shader's `@builtin(position)` reports. The view rotation
+/// is folded into the two step vectors, so no consumer ever handles an angle.
+#[derive(Clone, Copy, Debug)]
+pub struct ViewBasis {
+    pub step_x: [f32; 2],
+    pub step_y: [f32; 2],
+    pub origin: [f32; 2],
+}
+
+impl ViewBasis {
+    #[inline]
+    pub fn at(&self, x: f32, y: f32) -> Complex32 {
+        Complex32::new(
+            x * self.step_x[0] + y * self.step_y[0] + self.origin[0],
+            x * self.step_x[1] + y * self.step_y[1] + self.origin[1],
+        )
+    }
+}
+
+/// What a coarse sample of the view found, from [`Mandelbrot::probe`].
+#[derive(Clone, Copy, Debug)]
+pub struct ViewProbe {
+    /// Where the escape count varies fastest — the filaments, and so where a
+    /// zoom should be pointed. An offset from the view centre along the view's
+    /// own axes, in units of `zoom.x`, which [`Mandelbrot::zoom_toward_offset`]
+    /// takes directly once scaled by `zoom.x`.
+    pub focus: (f64, f64),
+    /// Escape iteration near the top of the escaping samples. A percentile and
+    /// not the maximum, so one freak sample beside the boundary cannot set the
+    /// iteration budget for the whole frame.
+    pub deep: usize,
+    /// Share of samples that reached the cap without escaping.
+    pub capped: f64,
+}
+
+/// The same map for the perturbation paths, carrying a `δc` scaled by
+/// `2^scale_exponent` where [`ViewBasis`] carries an absolute `c`. From
 /// [`Mandelbrot::perturbation_basis`].
 #[derive(Clone, Copy, Debug)]
 pub struct PerturbationBasis {
-    pub d_step: [f32; 2],
+    pub d_step_x: [f32; 2],
+    pub d_step_y: [f32; 2],
     pub d_origin: [f32; 2],
     pub scale_exponent: i32,
 }
@@ -72,6 +156,10 @@ pub struct Mandelbrot {
     pub height: usize,
     pub position: Vector,
     pub zoom: Vector<f64>,
+    /// View rotation in radians, counter-clockwise in the complex plane. Older
+    /// dumps predate it and were all axis-aligned, so it defaults to none.
+    #[serde(default)]
+    pub rotation: f64,
     pub rendering: Rendering,
     pub bailout: f32,
     pub max_iterations: usize,
@@ -105,13 +193,6 @@ pub enum Coloring {
     LCH,
 }
 
-pub fn rect_from_position(position: &Vector, zoom: &Vector<f64>) -> Rectangle {
-    Rectangle::new(
-        Vector::new(position.x - zoom.x as f32, position.y - zoom.y as f32),
-        Vector::new(position.x + zoom.x as f32, position.y + zoom.y as f32),
-    )
-}
-
 impl Mandelbrot {
     pub fn set_resolution(&mut self, width: usize, height: usize) {
         self.width = width;
@@ -122,15 +203,308 @@ impl Mandelbrot {
         &self.palettes
     }
 
-    pub fn ranges(&self) -> [Range; 4] {
-        let width_range = Range::new(0.0, self.width as f32);
-        let height_range = Range::new(0.0, self.height as f32);
+    /// `(cos θ, sin θ)` for the view rotation, kept in f64 so the basis vectors
+    /// built from it only narrow to f32 once, at the end.
+    fn rotor(&self) -> (f64, f64) {
+        let (sin, cos) = self.rotation.sin_cos();
+        (cos, sin)
+    }
 
-        let rect = rect_from_position(&self.position, &self.zoom);
-        let real_range = Range::new(rect.start.x, rect.end.x);
-        let imaginary_range = Range::new(rect.start.y, rect.end.y);
+    /// Turns an offset given along the view's own axes into the complex plane.
+    fn view_to_plane(&self, (x, y): (f64, f64)) -> (f64, f64) {
+        let (cos, sin) = self.rotor();
+        (cos * x - sin * y, sin * x + cos * y)
+    }
 
-        [width_range, height_range, real_range, imaginary_range]
+    /// The inverse: a complex-plane offset, measured along the view's axes.
+    fn plane_to_view(&self, (re, im): (f64, f64)) -> (f64, f64) {
+        let (cos, sin) = self.rotor();
+        (cos * re + sin * im, -sin * re + cos * im)
+    }
+
+    /// The pixel → `c` map for a `viewport`-sized grid laid over a rectangle of
+    /// half-size `half` about the view centre. The view itself is one such
+    /// rectangle; the steering probe asks for a smaller, square one.
+    fn basis_for(&self, half: (f64, f64), viewport_width: f64, viewport_height: f64) -> ViewBasis {
+        let (cos, sin) = self.rotor();
+        // Unrotated, a pixel step is `2·half / viewport` along its own axis and
+        // pixel (0, 0) sits at `-half` from the centre. Rotating a step by θ
+        // turns `(a, b)` into `(a·cos - b·sin, a·sin + b·cos)`.
+        let step = (
+            2.0 * half.0 / viewport_width.max(1.0),
+            2.0 * half.1 / viewport_height.max(1.0),
+        );
+        let corner = (-half.0, -half.1);
+
+        ViewBasis {
+            step_x: [(cos * step.0) as f32, (sin * step.0) as f32],
+            step_y: [(-sin * step.1) as f32, (cos * step.1) as f32],
+            origin: [
+                self.position.x + (cos * corner.0 - sin * corner.1) as f32,
+                self.position.y + (sin * corner.0 + cos * corner.1) as f32,
+            ],
+        }
+    }
+
+    /// The pixel → `c` map the direct paths read. Derived here rather than in the
+    /// renderer so the two CPU paths and the shader cannot drift apart.
+    pub fn view_basis(&self, viewport_width: f64, viewport_height: f64) -> ViewBasis {
+        self.basis_for((self.zoom.x, self.zoom.y), viewport_width, viewport_height)
+    }
+
+    /// Samples a square patch of the view on a `grid × grid` lattice and reports
+    /// where its structure is.
+    ///
+    /// The aim point straddles the set rather than sitting on either side of it,
+    /// and both sides matter. Steering at the longest-lived sample walks the
+    /// centre into the interior, where the frame goes black and escape counts run
+    /// away without the view gaining any depth; steering at the centre of mass of
+    /// the escape-time gradient drifts the other way, out into smooth exterior
+    /// where there is nothing left to resolve. What works is escape-time
+    /// variation measured *relative to the local count*, which is high wherever
+    /// bands are packed together and low across a smooth deep edge.
+    ///
+    /// `aim` and the returned `focus` are offsets from the view centre along the
+    /// view's own axes, in units of `zoom.x` — the units the whole flight is
+    /// flown in, chosen because they are the only ones a window cannot change.
+    /// Handing the current aim back in is what keeps the answer steady: see
+    /// [`PROBE_PROXIMITY`].
+    ///
+    /// `None` for a view with nothing escaping in it at all.
+    pub fn probe(&self, grid: usize, aim: (f64, f64)) -> Option<ViewProbe> {
+        let grid = grid.max(4);
+        let half = (PROBE_EXTENT * self.zoom.x, PROBE_EXTENT * self.zoom.x);
+        // Hoisted: this runs every frame of a steered zoom, and rebuilding the
+        // basis per sample would cost more than the iteration it guards.
+        let perturbed = self
+            .perturbation_active
+            .then_some(self.reference_orbit.as_ref())
+            .flatten()
+            .map(|orbit| (orbit, self.perturbation_basis_for(half, grid as f64, grid as f64)));
+        let direct = perturbed
+            .is_none()
+            .then(|| self.basis_for(half, grid as f64, grid as f64));
+
+        let counts: Vec<usize> = (0..grid * grid)
+            .into_par_iter()
+            .map(|index| {
+                let (x, y) = ((index % grid) as f32 + 0.5, (index / grid) as f32 + 0.5);
+                match (&perturbed, &direct) {
+                    (Some((orbit, basis)), _) => {
+                        let d = [
+                            x * basis.d_step_x[0] + y * basis.d_step_y[0] + basis.d_origin[0],
+                            x * basis.d_step_x[1] + y * basis.d_step_y[1] + basis.d_origin[1],
+                        ];
+                        iterate_perturbation(orbit, d, basis.scale_exponent, self.max_iterations, self.bailout).1
+                    }
+                    (_, Some(basis)) => self.iterate(&basis.at(x, y)).1,
+                    _ => self.max_iterations,
+                }
+            })
+            .collect();
+
+        let capped = counts.iter().filter(|n| **n >= self.max_iterations).count();
+
+        let mut escaping: Vec<usize> = counts.iter().copied().filter(|n| *n < self.max_iterations).collect();
+        if escaping.is_empty() {
+            return None;
+        }
+        escaping.sort_unstable();
+        let deep = escaping[(escaping.len() - 1) * 99 / 100];
+
+        // Score every cell by how fast the escape count varies *relative to its
+        // own size*.
+        //
+        // Absolute variation picks the largest structure in frame, and the
+        // largest structure near the default view is the valley between the
+        // cardioid and the period-2 bulb — which runs into the parabolic point at
+        // -0.75, where the dynamics is neutral, escape times explode, and a frame
+        // at a zoom of only 1e-5 needs fifty thousand iterations to show anything
+        // but black. Dividing by the local count instead prefers filigree, whose
+        // bands are close together wherever they sit, over a smooth deep edge,
+        // whose counts are large but locally flat.
+        let at =
+            |i: i64, j: i64| counts[j.clamp(0, grid as i64 - 1) as usize * grid + i.clamp(0, grid as i64 - 1) as usize];
+        let scores: Vec<f64> = (0..grid * grid)
+            .map(|index| {
+                let (i, j) = ((index % grid) as i64, (index / grid) as i64);
+                let here = counts[index] as f64;
+                let spread: f64 = [(1i64, 0i64), (-1, 0), (0, 1), (0, -1)]
+                    .iter()
+                    .map(|(di, dj)| (at(i + di, j + dj) as f64 - here).abs())
+                    .sum();
+                spread / (1.0 + here)
+            })
+            .collect();
+
+        // Smooth the field before anything is read off it. The counts underneath
+        // are chaotic from cell to cell — neighbouring samples of a boundary
+        // region land on unrelated iteration counts — so an unsmoothed field has
+        // its strongest cell change places for reasons that have nothing to do
+        // with where the structure is.
+        let blurred: Vec<f64> = (0..grid * grid)
+            .map(|index| {
+                let (i, j) = ((index % grid) as i64, (index / grid) as i64);
+                let sum: f64 = (-1i64..=1)
+                    .flat_map(|dj| (-1i64..=1).map(move |di| (di, dj)))
+                    .map(|(di, dj)| {
+                        let (ni, nj) = ((i + di).clamp(0, grid as i64 - 1), (j + dj).clamp(0, grid as i64 - 1));
+                        scores[nj as usize * grid + ni as usize]
+                    })
+                    .sum();
+                sum / 9.0
+            })
+            .collect();
+
+        // Cell centres, as offsets from the view centre in units of `zoom.x`.
+        let offset = |i: usize| (2.0 * (i as f64 + 0.5) / grid as f64 - 1.0) * PROBE_EXTENT;
+
+        // Aim at the field's centroid rather than at its strongest cell.
+        //
+        // A maximum is a discontinuous function of the counts: two cells trade
+        // places by a percent and the aim jumps a third of the frame, which is
+        // what the shake was. A centroid moves as far as the field moved and no
+        // further, and it lands between cells, so the lattice's own coarseness
+        // stops being something the camera can feel.
+        let peak = blurred.iter().copied().fold(0.0, f64::max);
+        let focus = if peak > 0.0 {
+            let (mut weight, mut centroid) = (0.0, (0.0, 0.0));
+            for (index, score) in blurred.iter().enumerate() {
+                let (x, y) = (offset(index % grid), offset(index / grid));
+                let reach = (x - aim.0).hypot(y - aim.1) / PROBE_PROXIMITY;
+                let w = (score / peak).powf(PROBE_SHARPNESS) * (-0.5 * reach * reach).exp();
+                weight += w;
+                centroid.0 += w * x;
+                centroid.1 += w * y;
+            }
+            if weight > 0.0 {
+                (centroid.0 / weight, centroid.1 / weight)
+            } else {
+                aim
+            }
+        } else {
+            // A field with no variation anywhere has nothing to say about where
+            // to go; carry on as we were rather than lurching to the centre.
+            aim
+        };
+
+        Some(ViewProbe {
+            focus,
+            deep,
+            capped: capped as f64 / counts.len() as f64,
+        })
+    }
+
+    /// Zooms by `factor` about the point `offset` from the view centre, given
+    /// along the view's own axes and before the rotation is applied. That point
+    /// keeps its place on screen. Moves the f32 position and the high-precision
+    /// one together, so the two cannot drift apart.
+    pub fn zoom_toward_offset(&mut self, offset: (f64, f64), factor: f64) {
+        let (cos, sin) = self.rotor();
+        let target = (
+            self.position.x as f64 + cos * offset.0 - sin * offset.1,
+            self.position.y as f64 + sin * offset.0 + cos * offset.1,
+        );
+
+        // Before the zoom is applied: this reads the view size it is shrinking.
+        self.zoom_hp_offset(offset, factor);
+        self.zoom.x *= factor;
+        self.zoom.y *= factor;
+        self.position.x = (target.0 + (self.position.x as f64 - target.0) * factor) as f32;
+        self.position.y = (target.1 + (self.position.y as f64 - target.1) * factor) as f32;
+
+        // At depth the f32 update above is a no-op, the step having underflowed
+        // relative to the position, so the high-precision value is the truth.
+        if let Some(hp) = &self.high_precision_position {
+            let [x, y] = to_f64_parts(hp);
+            (self.position.x, self.position.y) = (x as f32, y as f32);
+        }
+    }
+
+    /// The same, naming the point as a viewport fraction: `(0.5, 0.5)` is the
+    /// view centre and `(0, 0)` its top-left corner. This is the one the pointer
+    /// uses; the flight uses the offset form, which no window can influence.
+    pub fn zoom_toward(&mut self, frac_x: f64, frac_y: f64, factor: f64) {
+        let offset = ((2.0 * frac_x - 1.0) * self.zoom.x, (2.0 * frac_y - 1.0) * self.zoom.y);
+        self.zoom_toward_offset(offset, factor);
+    }
+
+    /// The same question as [`ReferenceOrbit::iterations_for_detail`] for a view
+    /// too shallow for perturbation, where there is no stored reference to read:
+    /// iterate the centre's own orbit in f64 instead.
+    fn detail_iterations_direct(&self, pixel_spacing: f64) -> DetailIterations {
+        let Some(mut tracker) = DetailTracker::new(pixel_spacing, self.bailout, DETAIL) else {
+            return DetailIterations::Bounded;
+        };
+        let (cre, cim) = (self.position.x as f64, self.position.y as f64);
+        let (mut zre, mut zim) = (0.0f64, 0.0f64);
+        for n in 0..self.max_iterations {
+            if tracker.step([zre, zim]) {
+                return DetailIterations::Sufficient(n + 1);
+            }
+            let next = zre * zre - zim * zim + cre;
+            zim = 2.0 * zre * zim + cim;
+            zre = next;
+            if zre * zre + zim * zim > self.bailout as f64 {
+                return tracker.verdict(Some(n + 1), n + 1);
+            }
+        }
+        tracker.verdict(None, self.max_iterations)
+    }
+
+    /// The iteration cap for the current view.
+    ///
+    /// The three answers [`DetailTracker`] can give are exactly the three cases:
+    /// enough, not enough, and no amount would help.
+    ///
+    /// The result is held inside a deadband rather than tracked exactly. It is
+    /// re-derived every frame from a criterion that moves a few percent as the
+    /// view drifts, and every change to it costs a reference orbit rebuild — so
+    /// following it exactly means a budget that flickers and a renderer that
+    /// spends its time rebuilding. Quantising to octaves is worse still: it turns
+    /// a three percent change in the requirement into a doubling, which is what
+    /// made this oscillate between 65536 and 131072 eleven times in one descent.
+    pub fn suggested_max_iterations(&self, viewport_width: f64) -> usize {
+        let spacing = 2.0 * self.zoom.x / viewport_width.max(1.0);
+        let verdict = match self.reference_orbit.as_ref().filter(|_| self.perturbation_active) {
+            Some(orbit) => orbit.iterations_for_detail(spacing, self.bailout, DETAIL),
+            None => self.detail_iterations_direct(spacing),
+        };
+
+        let needed = match verdict {
+            // The margin covers what the criterion cannot see: it follows one
+            // orbit, and a frame has boundary running through all of it rather
+            // than only beside the reference, so its answer lands short.
+            DetailIterations::Sufficient(n) | DetailIterations::Truncated(n) => n * DETAIL_MARGIN + 64,
+            // More iterations would only confirm that a black region is black, so
+            // hold — and let the steering move the view off it.
+            DetailIterations::Bounded => return self.max_iterations,
+        }
+        .clamp(64, 1 << 22);
+
+        let current = self.max_iterations;
+        if needed > current + current / BUDGET_DEADBAND {
+            // Rate-limited: the estimate for a truncated orbit is an extrapolation
+            // and one bad frame should not be able to run the budget away.
+            needed.min(current.saturating_mul(4))
+        } else if needed * 4 < current {
+            // Well clear of what the view needs, so give the rest back. Two
+            // octaves rather than one: the criterion follows a single orbit, and
+            // a reference that lands on a orbit running closer to the boundary
+            // than the last one answers five times higher for the same view.
+            // Shedding on anything tighter chases those spikes back down one
+            // frame after following them up.
+            needed
+        } else {
+            current
+        }
+    }
+
+    /// An upper bound on `|δc|` anywhere in the view, for a reference sitting
+    /// `offset` from its centre. Rotation turns the corners but not their
+    /// distance from the centre, so the half-diagonal bounds every angle.
+    fn max_delta(&self, offset: (f64, f64)) -> f64 {
+        offset.0.hypot(offset.1) + self.zoom.x.hypot(self.zoom.y)
     }
 
     pub fn render(&self, pixels: &mut [u8]) {
@@ -195,7 +569,7 @@ impl Mandelbrot {
     }
 
     fn render_smooth(&self, pixels: &mut [u8]) {
-        let [width_range, height_range, real_range, imaginary_range] = self.ranges();
+        let basis = self.view_basis(self.width as f64, self.height as f64);
         let lut = self.build_smooth_lut();
 
         pixels
@@ -207,12 +581,7 @@ impl Mandelbrot {
                 let x = (index % self.width) as f32 + 0.5;
                 let y = (index / self.width) as f32 + 0.5;
 
-                let c = Complex32::new(
-                    Range::scale(&width_range, x, &real_range),
-                    Range::scale(&height_range, y, &imaginary_range),
-                );
-
-                let (z, iterations) = self.iterate(&c);
+                let (z, iterations) = self.iterate(&basis.at(x, y));
                 pixel.copy_from_slice(&self.shade(&lut, z.norm_sqr(), iterations));
             })
     }
@@ -284,45 +653,44 @@ impl Mandelbrot {
     }
 
     pub fn zoom(&mut self, x: f32, y: f32, zoom_factor: f32) {
-        if let Some(hp) = &mut self.high_precision_position {
-            let cursor_frac_x = x as f64 / self.width as f64;
-            let cursor_frac_y = y as f64 / self.height as f64;
-            let offset_re = (cursor_frac_x * 2.0 - 1.0) * self.zoom.x;
-            let offset_im = (cursor_frac_y * 2.0 - 1.0) * self.zoom.y;
+        let basis = self.view_basis(self.width as f64, self.height as f64);
+        let (cos, sin) = self.rotor();
+        let offset = (
+            (x as f64 / self.width as f64 * 2.0 - 1.0) * self.zoom.x,
+            (y as f64 / self.height as f64 * 2.0 - 1.0) * self.zoom.y,
+        );
 
+        if let Some(hp) = &mut self.high_precision_position {
             let precision = hp.precision();
-            *hp += complex_from_f64(offset_re, offset_im, precision);
+            *hp += complex_from_f64(
+                cos * offset.0 - sin * offset.1,
+                sin * offset.0 + cos * offset.1,
+                precision,
+            );
         }
 
-        let width_range = Range::new(0.0, self.width as f32);
-        let height_range = Range::new(0.0, self.height as f32);
-        let selection = rect_from_position(&self.position, &self.zoom);
-        let real_range = Range::new(selection.start.x, selection.end.x);
-        let imaginary_range = Range::new(selection.start.y, selection.end.y);
-        self.position = Vector {
-            x: Range::scale(&width_range, x, &real_range),
-            y: Range::scale(&height_range, y, &imaginary_range),
-        };
+        let center = basis.at(x, y);
+        self.position = Vector::new(center.re, center.im);
         self.zoom.x *= zoom_factor as f64;
         self.zoom.y *= zoom_factor as f64;
         self.perturbation_dirty = true;
     }
 
     pub fn pan(&mut self, screen_dx: f64, screen_dy: f64) {
-        let width_f64 = 2.0 * self.zoom.x;
-        let height_f64 = 2.0 * self.zoom.y;
-        let dx = (screen_dx * width_f64 / 1000.0) as f32;
-        let dy = (screen_dy * height_f64 / 1000.0) as f32;
-        self.position.x -= dx;
-        self.position.y -= dy;
+        let (cos, sin) = self.rotor();
+        // A drag is given in the rotated frame the viewer sees, so turn it before
+        // it moves a position that is not rotated.
+        let screen = (
+            screen_dx * 2.0 * self.zoom.x / 1000.0,
+            screen_dy * 2.0 * self.zoom.y / 1000.0,
+        );
+        let delta = (cos * screen.0 - sin * screen.1, sin * screen.0 + cos * screen.1);
+        self.position.x -= delta.0 as f32;
+        self.position.y -= delta.1 as f32;
 
         if let Some(hp) = &mut self.high_precision_position {
             let precision = hp.precision();
-            *hp -= complex_from_f64(
-                screen_dx * width_f64 / 1000.0,
-                screen_dy * height_f64 / 1000.0,
-                precision,
-            );
+            *hp -= complex_from_f64(delta.0, delta.1, precision);
             // Sync f32 position from HP — at deep zoom the f32 update above
             // has no effect because dx/dy underflow relative to position.
             let [x, y] = to_f64_parts(hp);
@@ -373,15 +741,31 @@ impl Mandelbrot {
 }
 
 impl Mandelbrot {
-    /// Update HP position for zoom toward cursor. Call before modifying zoom.
-    /// `cursor_frac_x/y` are cursor position as fraction of window size (0..1).
-    pub fn zoom_hp(&mut self, cursor_frac_x: f64, cursor_frac_y: f64, zoom_factor: f64) {
+    /// Carries the high-precision centre through a zoom, `offset` being the
+    /// fixed point in the view's own axes as [`Self::zoom_toward_offset`] takes
+    /// it. The centre travels `(1 - factor)` of the way to it. Call before
+    /// modifying zoom.
+    fn zoom_hp_offset(&mut self, offset: (f64, f64), zoom_factor: f64) {
+        let (cos, sin) = self.rotor();
         if let Some(hp) = &mut self.high_precision_position {
-            let offset_re = self.zoom.x * (2.0 * cursor_frac_x - 1.0) * (1.0 - zoom_factor);
-            let offset_im = self.zoom.y * (2.0 * cursor_frac_y - 1.0) * (1.0 - zoom_factor);
+            let step = (offset.0 * (1.0 - zoom_factor), offset.1 * (1.0 - zoom_factor));
             let precision = hp.precision();
-            *hp += complex_from_f64(offset_re, offset_im, precision);
+            *hp += complex_from_f64(cos * step.0 - sin * step.1, sin * step.0 + cos * step.1, precision);
         }
+        self.perturbation_dirty = true;
+    }
+
+    /// Makes the next [`Self::update_perturbation_state`] search for a reference
+    /// from scratch instead of keeping the current one.
+    ///
+    /// For changes that leave the reference valid but badly placed. A rotation
+    /// turns the view's frame about a fixed centre: the old reference still
+    /// renders correctly, but it was picked from candidates along the old axes
+    /// and may now sit outside the frame. The reuse check alone would keep it,
+    /// because it accepts anything within twice the view's extents. Cleared
+    /// rather than rebuilt here, so a run of calls costs only the one search.
+    pub fn replace_reference(&mut self) {
+        self.reference_point = None;
         self.perturbation_dirty = true;
     }
 
@@ -413,7 +797,10 @@ impl Mandelbrot {
                 // tiny (e.g., 1e-33) — f64 subtraction gives 0 due to catastrophic cancellation.
                 let [off_re, off_im] = to_f64_parts(&(rp - hp));
 
-                let in_viewport = off_re.abs() < 2.0 * self.zoom.x && off_im.abs() < 2.0 * self.zoom.y;
+                // Measured along the view's own axes: a rotated view's extents are
+                // not the complex plane's.
+                let (along_x, along_y) = self.plane_to_view((off_re, off_im));
+                let in_viewport = along_x.abs() < 2.0 * self.zoom.x && along_y.abs() < 2.0 * self.zoom.y;
 
                 // Check if orbit was computed with at least current max_iterations.
                 // An orbit that escapes early is fine — pixels past that point use fallback.
@@ -429,8 +816,7 @@ impl Mandelbrot {
                     // a view that has grown past what the table was built for
                     // needs it rebuilt. A shrunken one is still covered, just
                     // more conservatively than it has to be.
-                    let max_delta = (self.zoom.x + self.reference_offset.0.abs())
-                        .hypot(self.zoom.y + self.reference_offset.1.abs());
+                    let max_delta = self.max_delta(self.reference_offset);
                     if let Some(orbit) = &self.reference_orbit
                         && max_delta > orbit.bla.max_delta
                     {
@@ -459,30 +845,41 @@ impl Mandelbrot {
     }
 
     /// The scaled `δc` basis both perturbation paths read: `d = pixel·step +
-    /// origin`, pre-divided by `2^scale_exponent`. Derived here rather than in
-    /// the renderer so the CPU and the shader cannot drift apart.
-    pub fn perturbation_basis(&self, viewport_width: f64, viewport_height: f64) -> PerturbationBasis {
+    /// origin`, pre-divided by `2^scale_exponent`, over a rectangle of half-size
+    /// `half` about the view centre — [`Self::basis_for`]'s counterpart.
+    fn perturbation_basis_for(&self, half: (f64, f64), viewport_width: f64, viewport_height: f64) -> PerturbationBasis {
         // The shaders sample pixel centres, so for a fragment coordinate p,
-        //   dc = (p / viewport * 2 - 1) * zoom - reference_offset
-        //      = p * (2 * zoom / viewport) + (-zoom - reference_offset)
-        let step_re = 2.0 * self.zoom.x / viewport_width.max(1.0);
-        let step_im = 2.0 * self.zoom.y / viewport_height.max(1.0);
-        let origin_re = -self.zoom.x - self.reference_offset.0;
-        let origin_im = -self.zoom.y - self.reference_offset.1;
+        //   dc = R(θ) * ((p / viewport * 2 - 1) * half) - reference_offset
+        // and the rotation folds into the per-pixel steps exactly as it does in
+        // `basis_for`, leaving the same affine map with one term per axis.
+        let (cos, sin) = self.rotor();
+        let step = (
+            2.0 * half.0 / viewport_width.max(1.0),
+            2.0 * half.1 / viewport_height.max(1.0),
+        );
+        let corner = (-half.0, -half.1);
+        let origin_re = cos * corner.0 - sin * corner.1 - self.reference_offset.0;
+        let origin_im = sin * corner.0 + cos * corner.1 - self.reference_offset.1;
 
         // The correction is iterated scaled, as δ = S·w with S = 2^k. Taking k
-        // from the view size hands the loop a δc/S of order one, clear of f32's
-        // exponent floor — δc itself is subnormal below ~1e-38, zero below
+        // from the rectangle's size hands the loop a δc/S of order one, clear of
+        // f32's exponent floor — δc itself is subnormal below ~1e-38, zero below
         // ~1e-45.
-        let extent = self.zoom.x.abs().max(self.zoom.y.abs());
+        let extent = half.0.abs().max(half.1.abs());
         let scale_exponent = if extent > 0.0 { extent.log2().floor() as i32 } else { 0 };
         let unscale = (2.0f64).powi(-scale_exponent.clamp(-1020, 1020));
 
         PerturbationBasis {
-            d_step: [(step_re * unscale) as f32, (step_im * unscale) as f32],
+            d_step_x: [(cos * step.0 * unscale) as f32, (sin * step.0 * unscale) as f32],
+            d_step_y: [(-sin * step.1 * unscale) as f32, (cos * step.1 * unscale) as f32],
             d_origin: [(origin_re * unscale) as f32, (origin_im * unscale) as f32],
             scale_exponent,
         }
+    }
+
+    /// The basis for the view itself, which is what both renderers draw.
+    pub fn perturbation_basis(&self, viewport_width: f64, viewport_height: f64) -> PerturbationBasis {
+        self.perturbation_basis_for((self.zoom.x, self.zoom.y), viewport_width, viewport_height)
     }
 
     fn set_reference(&mut self, orbit: ReferenceOrbit, offset: (f64, f64), point: CBig) {
@@ -498,7 +895,7 @@ impl Mandelbrot {
             // f64 says center is interior — compute HP orbit to verify
             let hp = self.high_precision_position.as_ref().unwrap();
             let ref_center = hp.clone();
-            let max_delta = self.zoom.x.hypot(self.zoom.y);
+            let max_delta = self.max_delta((0.0, 0.0));
             let orbit = compute_reference_orbit(&ref_center, self.max_iterations, self.bailout, max_delta);
             if orbit.escape_iteration >= self.max_iterations {
                 // Confirmed interior in HP — use directly
@@ -514,6 +911,11 @@ impl Mandelbrot {
         let mut best_offset = (0.0, 0.0);
         let mut best_length = center_length;
 
+        // Both searches lay their candidate grids along the view's own axes and
+        // turn each candidate into the complex plane, so a rotated view searches
+        // the frame it shows rather than an axis-aligned box that pokes out past
+        // its sides. `best_offset` stays in the plane, which is what
+        // `reference_offset` and `max_delta` take.
         let steps = [-0.4, -0.2, -0.1, 0.0, 0.1, 0.2, 0.4];
 
         // f64 search: fast but can't distinguish points at deep zoom
@@ -524,8 +926,7 @@ impl Mandelbrot {
                     if fx == 0.0 && fy == 0.0 {
                         continue;
                     }
-                    let off_re = fx * 2.0 * self.zoom.x;
-                    let off_im = fy * 2.0 * self.zoom.y;
+                    let (off_re, off_im) = self.view_to_plane((fx * 2.0 * self.zoom.x, fy * 2.0 * self.zoom.y));
                     let length = test_orbit_f64(
                         center_re + off_re,
                         center_im + off_im,
@@ -547,21 +948,23 @@ impl Mandelbrot {
         // More expensive but correctly identifies interior points at any zoom depth.
         if best_length < self.max_iterations {
             let hp = self.high_precision_position.as_ref().unwrap();
-            let zoom_re_hp = FBig::try_from(self.zoom.x).unwrap().with_precision(precision).value();
-            let zoom_im_hp = FBig::try_from(self.zoom.y).unwrap().with_precision(precision).value();
             let hp_steps = [-0.8, -0.6, -0.4, -0.2, 0.0, 0.2, 0.4, 0.6, 0.8];
             'search_hp: for &fx in &hp_steps {
                 for &fy in &hp_steps {
                     if fx == 0.0 && fy == 0.0 {
                         continue;
                     }
-                    let fx_hp = FBig::try_from(fx).unwrap().with_precision(precision).value();
-                    let fy_hp = FBig::try_from(fy).unwrap().with_precision(precision).value();
-                    let candidate = hp + CBig::from_parts(&fx_hp * &zoom_re_hp, &fy_hp * &zoom_im_hp);
+                    // The offset is only a candidate position, so f64 carries it
+                    // fine; what needs the precision is the centre it is added to.
+                    // Building the candidate from the same f64 offset that
+                    // `best_offset` records also means the point tested here is
+                    // exactly the point the reference is built at below.
+                    let offset = self.view_to_plane((fx * self.zoom.x, fy * self.zoom.y));
+                    let candidate = hp + complex_from_f64(offset.0, offset.1, precision);
                     let length = test_orbit_hp(&candidate, self.max_iterations, self.bailout);
                     if length > best_length {
                         best_length = length;
-                        best_offset = (fx * self.zoom.x, fy * self.zoom.y);
+                        best_offset = offset;
                         if length >= self.max_iterations {
                             break 'search_hp;
                         }
@@ -570,11 +973,9 @@ impl Mandelbrot {
             }
         }
 
-        let off_re_hp = FBig::try_from(best_offset.0).unwrap().with_precision(precision).value();
-        let off_im_hp = FBig::try_from(best_offset.1).unwrap().with_precision(precision).value();
         let hp = self.high_precision_position.as_ref().unwrap();
-        let ref_center = hp + CBig::from_parts(off_re_hp, off_im_hp);
-        let max_delta = (self.zoom.x + best_offset.0.abs()).hypot(self.zoom.y + best_offset.1.abs());
+        let ref_center = hp + complex_from_f64(best_offset.0, best_offset.1, precision);
+        let max_delta = self.max_delta(best_offset);
         let orbit = compute_reference_orbit(&ref_center, self.max_iterations, self.bailout, max_delta);
         self.set_reference(orbit, best_offset, ref_center);
     }
@@ -599,8 +1000,8 @@ impl Mandelbrot {
                 let (norm_sq, iterations) = iterate_perturbation(
                     orbit,
                     [
-                        px * basis.d_step[0] + basis.d_origin[0],
-                        py * basis.d_step[1] + basis.d_origin[1],
+                        px * basis.d_step_x[0] + py * basis.d_step_y[0] + basis.d_origin[0],
+                        px * basis.d_step_x[1] + py * basis.d_step_y[1] + basis.d_origin[1],
                     ],
                     basis.scale_exponent,
                     max_iterations,
@@ -654,6 +1055,7 @@ impl Default for Mandelbrot {
             height: 720,
             position: Vector { x: -0.5, y: 0.0 },
             zoom: Vector { x: 2.0, y: 1.125 },
+            rotation: 0.0,
             rendering: Rendering::Fast,
             bailout: f32::powf(2.0, 16.0),
             max_iterations: 1000,

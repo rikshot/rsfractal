@@ -5,9 +5,11 @@ fn vs_main(@builtin(vertex_index) vertex_index: u32) -> @builtin(position) vec4f
 }
 
 struct PerturbationParams {
-    // d = pixel * step + origin, already divided by the initial scale 2^k, so
-    // both terms are of order one however deep the view is.
-    d_step: vec2f,
+    // d = pixel.x * d_step_x + pixel.y * d_step_y + d_origin, already divided by
+    // the initial scale 2^k so every term is of order one however deep the view
+    // is. Two step vectors because a rotated view does not step along the axes.
+    d_step_x: vec2f,
+    d_step_y: vec2f,
     d_origin: vec2f,
     bailout: f32,
     max_iterations: u32,
@@ -128,7 +130,7 @@ fn bla_lookup(m: u32, w_norm_sq: f32, k: i32, max_stride: u32) -> vec2u {
 fn fs_main(@builtin(position) input: vec4f) -> @location(0) vec4f {
     // Scaled by 2^k on the way in, so of order one, and it tracks every later
     // change of scale since d is dc/S.
-    var d = input.xy * params.d_step + params.d_origin;
+    var d = input.x * params.d_step_x + input.y * params.d_step_y + params.d_origin;
 
     let orbit_len = arrayLength(&reference_orbit);
     // Rebasing restarts at Z_0 and immediately needs Z_1.

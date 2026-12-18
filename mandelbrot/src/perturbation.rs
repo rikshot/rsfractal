@@ -67,6 +67,154 @@ pub struct ReferenceOrbit {
     pub bla: BlaTable,
 }
 
+impl ReferenceOrbit {
+    /// Reference value `Z_n`, reassembled from the stored mantissa/exponent pair.
+    pub fn value(&self, index: usize) -> [f64; 2] {
+        unsplit(self.values[index])
+    }
+
+    /// How many iterations the view around this reference can spend usefully.
+    /// See [`DetailTracker`], which this drives over the stored orbit.
+    pub fn iterations_for_detail(&self, pixel_spacing: f64, bailout: f32, detail: f64) -> DetailIterations {
+        let Some(mut tracker) = DetailTracker::new(pixel_spacing, bailout, detail) else {
+            return DetailIterations::Bounded;
+        };
+        for index in 0..self.values.len() {
+            if tracker.step(self.value(index)) {
+                return DetailIterations::Sufficient(index + 1);
+            }
+        }
+        tracker.verdict(
+            (self.escape_iteration < self.computed_max_iterations).then_some(self.escape_iteration),
+            self.values.len(),
+        )
+    }
+}
+
+/// Decides how many iterations a view can spend before nothing it draws can
+/// change, by following `D = dZ/dc` along an orbit.
+///
+/// A point `δ` from that orbit's parameter has `z_n ≈ Z_n + δ·D_n`, and a
+/// bounded orbit keeps `Z_n` small, so that point has already escaped once
+/// `|δ·D_n|` passes the bailout radius. Once that holds for a `δ` of one pixel,
+/// every pixel but the centre's own has escaped and every band still to come is
+/// finer than the screen — which makes this the largest iteration count the view
+/// can spend and still show something new.
+///
+/// No function of the zoom alone can stand in for it: at one and the same zoom a
+/// dendrite needs 66 iterations and the inside of a minibrot a quarter million.
+/// Nor can the deepest pixel on screen, which is unbounded — there is always a
+/// pixel closer to the boundary — and says nothing about what is visible.
+pub struct DetailTracker {
+    /// `log2` of the derivative that puts a one-pixel step past the bailout.
+    target: f64,
+    /// `D`, carried as `(re, im) · 2^exponent` so it can outgrow f64's range: at
+    /// a zoom of 1e-300 the derivative it has to reach is of order 1e300.
+    re: f64,
+    im: f64,
+    exponent: i32,
+    reached: f64,
+}
+
+impl DetailTracker {
+    /// `detail` buys sub-pixel headroom: 1.0 resolves to the pixel grid, 8.0 to
+    /// an eighth of a pixel.
+    pub fn new(pixel_spacing: f64, bailout: f32, detail: f64) -> Option<Self> {
+        (pixel_spacing > 0.0 && !pixel_spacing.is_nan()).then(|| Self {
+            target: (bailout as f64).sqrt().log2() - (pixel_spacing / detail.max(1.0)).log2(),
+            re: 0.0,
+            im: 0.0,
+            exponent: 0,
+            reached: f64::NEG_INFINITY,
+        })
+    }
+
+    /// Feeds `Z_n`, advancing `D` by `D <- 2·Z·D + 1`. True once the bands around
+    /// the orbit are finer than a pixel, so `n + 1` iterations are enough.
+    pub fn step(&mut self, z: [f64; 2]) -> bool {
+        const RENORM: i32 = 512;
+        // The `+ 1` is scaled into D's current exponent; once that underflows the
+        // term is genuinely negligible beside D itself.
+        let (re, im) = (
+            2.0 * (z[0] * self.re - z[1] * self.im) + pow2_or_zero(-self.exponent),
+            2.0 * (z[0] * self.im + z[1] * self.re),
+        );
+        self.re = re;
+        self.im = im;
+        let magnitude = re.hypot(im);
+        if !magnitude.is_finite() {
+            return true;
+        }
+        if magnitude > 0.0 {
+            self.reached = self.reached.max(magnitude.log2() + self.exponent as f64);
+            if self.reached > self.target {
+                return true;
+            }
+        }
+        if magnitude > pow2_or_zero(RENORM) {
+            self.re *= pow2_or_zero(-RENORM);
+            self.im *= pow2_or_zero(-RENORM);
+            self.exponent += RENORM;
+        }
+        false
+    }
+
+    /// What to conclude when the orbit ended without [`Self::step`] firing, after
+    /// `length` values. `escaped_at` is the iteration it left the set, if it did.
+    pub fn verdict(&self, escaped_at: Option<usize>, length: usize) -> DetailIterations {
+        // An orbit that left the set bounds its view on its own: it did not run
+        // out of budget, it ended, and nothing near it outlives it.
+        if let Some(n) = escaped_at {
+            return DetailIterations::Sufficient(n);
+        }
+        // A derivative this small after a whole orbit was not merely cut short:
+        // the parameter is on a superattracting cycle, where `Z_p` is zero and
+        // `D` cannot grow, so the view is descending into solid interior.
+        if self.reached < 24.0 {
+            return DetailIterations::Bounded;
+        }
+        // `log|D|` grows about linearly in n along a bounded orbit, so how far
+        // short it fell scales into how much further it had to run. Estimating
+        // that beats doubling the budget every frame until the criterion fires,
+        // which overshoots by up to a factor of two and takes several frames of
+        // visibly jumping numbers to get there.
+        let estimate = length as f64 * (self.target / self.reached);
+        DetailIterations::Truncated(if estimate.is_finite() {
+            (estimate as usize).max(length + 1)
+        } else {
+            length * 2
+        })
+    }
+}
+
+/// What [`DetailTracker`] could conclude.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DetailIterations {
+    /// The escape-time bands fell below a pixel here, so this is the largest
+    /// iteration count the view can spend and still show something new.
+    Sufficient(usize),
+    /// The orbit ended while the derivative was still climbing, so the view needs
+    /// more iterations than the reference was computed with. Carries an estimate
+    /// of how many, extrapolated from how far the derivative got.
+    Truncated(usize),
+    /// The derivative never grew at all, so the reference is on a
+    /// superattracting cycle and the view is heading into solid interior. No
+    /// iteration count helps.
+    Bounded,
+}
+
+/// `2^exponent`, saturating to zero or infinity instead of wrapping the way the
+/// bit-twiddling [`pow2`] would outside its range.
+fn pow2_or_zero(exponent: i32) -> f64 {
+    if exponent < -1022 {
+        0.0
+    } else if exponent > 1023 {
+        f64::INFINITY
+    } else {
+        pow2(exponent)
+    }
+}
+
 /// The bound the radii are derived against: `δ²` is dropped where
 /// `|δ|² ≤ ε·|2·Z·δ|`, so a level-0 radius is `2·ε·|Z|`.
 ///
