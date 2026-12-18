@@ -18,6 +18,6 @@ egui-wgpu = "*"
 egui-winit = "*"
 num-complex = "*"
 anyhow = "*"
-bytemuck = "*"
+bytemuck = { version = "*", features = ["derive"] }
 image = { version = "*", default-features = false, features = ["png"] }
 serde_json = "*"

@@ -352,6 +352,30 @@ pub struct BlaTable {
     pub(crate) max_delta: f64,
 }
 
+/// The largest coefficient a usable run may have.
+///
+/// Both loops apply a run in f32, to a correction kept within 1e6 of one, and
+/// then square the result to test it. A coefficient past this can push that
+/// square past f32's range — and past 1e38 it is infinite to begin with — so
+/// the run is unusable however valid its radius says it is. Deep views are
+/// where such runs turn up: at 1e-100 the longest are around 1e100.
+const MAX_COEFFICIENT: f64 = 1e12;
+
+/// `bla` as both loops can use it: with its radius closed when its
+/// coefficients are too large for f32 ([`MAX_COEFFICIENT`]), or when the
+/// radius itself would be an f32 subnormal — which the GPU flushes to zero, so
+/// the CPU has to as well for the two to take the same runs. Applied before a
+/// run is merged, so every run built from an unusable one is unusable too and
+/// merging still never widens a radius.
+fn usable(bla: Bla) -> Bla {
+    let fits = bla.a.iter().chain(&bla.b).all(|c| c.abs() <= MAX_COEFFICIENT);
+    let normal = (bla.r as f32).is_normal();
+    Bla {
+        r: if fits && normal { bla.r } else { 0.0 },
+        ..bla
+    }
+}
+
 fn cmul(p: [f64; 2], q: [f64; 2]) -> [f64; 2] {
     [p[0] * q[0] - p[1] * q[1], p[0] * q[1] + p[1] * q[0]]
 }
@@ -384,11 +408,11 @@ impl BlaTable {
             .iter()
             .map(|&v| {
                 let [z_re, z_im] = unsplit(v);
-                Bla {
+                usable(Bla {
                     a: [2.0 * z_re, 2.0 * z_im],
                     b: [1.0, 0.0],
                     r: 2.0 * EPSILON * z_re.hypot(z_im),
-                }
+                })
             })
             .collect();
 
@@ -402,7 +426,7 @@ impl BlaTable {
                 .as_chunks::<2>()
                 .0
                 .iter()
-                .map(|p| merge(&p[0], &p[1], max_delta))
+                .map(|p| usable(merge(&p[0], &p[1], max_delta)))
                 .collect();
             // Once the pull-back has closed every radius the level is dead,
             // and so is every level above it. A table that dies at its first
@@ -410,11 +434,15 @@ impl BlaTable {
             if merged.iter().all(|bla| bla.r == 0.0) {
                 break;
             }
-            coefficients.extend(
-                merged
-                    .iter()
-                    .map(|e| [e.a[0] as f32, e.a[1] as f32, e.b[0] as f32, e.b[1] as f32]),
-            );
+            // A closed run is never applied, so its coefficients are not kept:
+            // they may be the ones f32 could not hold.
+            coefficients.extend(merged.iter().map(|e| {
+                if e.r > 0.0 {
+                    [e.a[0] as f32, e.a[1] as f32, e.b[0] as f32, e.b[1] as f32]
+                } else {
+                    [0.0; 4]
+                }
+            }));
             radii.extend(merged.iter().map(|e| e.r as f32));
             if levels == 0 {
                 level0 = merged.len();
@@ -496,11 +524,17 @@ fn scale_by(v: f32, exponent: i32) -> f32 {
 }
 
 /// A BLA radius in scaled units, `r/S`. Unlike [`scale_by`] this saturates the
-/// *value*, not the exponent: at depth `-k` runs past a hundred, and clamping it
-/// there would shrink the radius by many orders and reject valid runs. A radius
-/// past anything `w` can reach just means the run always applies.
+/// *value*, not the exponent: at depth `-k` runs to hundreds, and clamping it
+/// would shrink every radius by many orders. A radius past anything `w` can
+/// reach just means the run always applies; the runs too long for f32 to apply
+/// are closed in the table ([`MAX_COEFFICIENT`]), not here. `scaled_radius` in
+/// `perturbation.wgsl` gives the same answer without f64, by working out the
+/// result's exponent first.
 fn scaled_radius(r: f32, k: i32) -> f32 {
-    (r as f64 * pow2((-k).clamp(-149, 100))).min(1e18) as f32
+    if r == 0.0 {
+        return 0.0;
+    }
+    (r as f64 * pow2((-k).clamp(-1022, 1023))).min(1e18) as f32
 }
 
 /// HP orbit test — returns the iteration at which escape occurs (or max_iterations if none).
@@ -524,18 +558,32 @@ pub(crate) fn test_orbit_f64(c_re: f64, c_im: f64, max_iterations: usize, bailou
         .unwrap_or(max_iterations)
 }
 
-pub(crate) fn needs_perturbation(zoom_x: f64, width: usize) -> bool {
+/// Whether a view centred on `center` is too deep for the direct f32 path, which
+/// gives each pixel its own f32 `c`.
+///
+/// That holds up while adjacent pixels' `c` stay a margin apart in f32 — while
+/// the pixel spacing stays some ulps of the centre's largest coordinate. The ulp
+/// doubles with each power of two in |c|, so the threshold scales with it: a
+/// fixed spacing left columns coinciding near |Re c| = 1.75, whose ulp of 1.19e-7
+/// is wider than the 1e-7 the path used to switch at. The margin is the one 1e-7
+/// leaves below |c| = 1, and 1e-7 stays the threshold there. Do not raise it: at
+/// moderate zoom the direct shader is both faster and more correct.
+pub(crate) fn needs_perturbation(zoom_x: f64, width: usize, center: [f64; 2]) -> bool {
+    /// 1e-7 over the f32 ulp of [0.5, 1).
+    const MARGIN_ULPS: f64 = 1e-7 / (f32::EPSILON as f64 / 2.0);
     let pixel_spacing = (2.0 * zoom_x) / width as f64;
-    // Perturbation is only needed once pixel spacing approaches f32 ULP
-    // (≈2.4e-7 at |c|~2), where adjacent pixels' c values stop being
-    // distinguishable; 1e-7 leaves ~1 ULP of margin. Do not raise this: at
-    // moderate zoom the direct shader is both faster and more correct.
-    pixel_spacing < 1e-7
+    let magnitude = center[0].abs().max(center[1].abs());
+    let ulp = if magnitude > 0.0 {
+        (magnitude.log2().floor() - f32::MANTISSA_DIGITS as f64 + 1.0).exp2()
+    } else {
+        0.0
+    };
+    pixel_spacing < (MARGIN_ULPS * ulp).max(1e-7)
 }
 
 pub(crate) fn required_precision_bits(zoom_x: f64) -> usize {
     let log2_zoom = -(zoom_x.ln() / std::f64::consts::LN_2);
-    log2_zoom.max(0.0) as usize + 64
+    (log2_zoom.max(0.0) as usize).saturating_add(64)
 }
 
 pub fn compute_reference_orbit(center: &CBig, max_iterations: usize, bailout: f32, max_delta: f64) -> ReferenceOrbit {
@@ -1064,19 +1112,72 @@ mod tests {
 
     #[test]
     fn needs_perturbation_threshold() {
+        let origin = [0.0, 0.0];
         assert!(
-            !needs_perturbation(1.0, 1920),
+            !needs_perturbation(1.0, 1920, origin),
             "Default zoom should not need perturbation"
         );
         assert!(
-            !needs_perturbation(0.01, 1920),
+            !needs_perturbation(0.01, 1920, origin),
             "Moderate zoom should not need perturbation"
         );
-        assert!(needs_perturbation(1e-7, 1920), "Deep zoom should need perturbation");
         assert!(
-            needs_perturbation(1e-10, 1920),
+            needs_perturbation(1e-7, 1920, origin),
+            "Deep zoom should need perturbation"
+        );
+        assert!(
+            needs_perturbation(1e-10, 1920, origin),
             "Very deep zoom should need perturbation"
         );
+    }
+
+    #[test]
+    fn needs_perturbation_scales_with_the_ulp() {
+        // A spacing of 1.1e-7 is wider than 1e-7, and so plenty below |c| = 1 ...
+        let zoom = 1.1e-7 * 1920.0 / 2.0;
+        assert!(!needs_perturbation(zoom, 1920, [-0.75, 0.1]));
+        // ... but under one ulp at |Re c| = 1.75, where f32 steps by 1.19e-7.
+        assert!(needs_perturbation(zoom, 1920, [-1.75, 0.0]));
+    }
+
+    /// At 1e-100 the longest runs' coefficients pass anything f32 can hold.
+    /// Saturating the radius by value lets them through, so the table has to
+    /// close them — this is the depth where every pixel went wrong when it
+    /// did not.
+    #[test]
+    fn bla_grid_matches_exact_loop_at_1e_100() {
+        let precision = 400;
+        let center = complex_from_f64(0.0, 1.0, precision) + complex_from_f64(2.5e-101, 1.1e-101, precision);
+        let max_delta = 2.0e-100;
+        let orbit = compute_reference_orbit(&center, 8000, 65536.0, max_delta);
+        let exact = without_bla(&orbit);
+        assert!(orbit.bla.levels() > 0, "the table should have runs to test");
+        assert!(
+            orbit.bla.coefficients().iter().flatten().all(|c| c.is_finite()),
+            "a usable table carries no infinite coefficients"
+        );
+
+        let grid = 16;
+        for py in 0..grid {
+            for px in 0..grid {
+                let dc_re = (px as f64 / (grid - 1) as f64 * 2.0 - 1.0) * 1e-100;
+                let dc_im = (py as f64 / (grid - 1) as f64 * 2.0 - 1.0) * 1e-100;
+                let (_, with) = iterate(&orbit, dc_re, dc_im, 1e-100, 8000, 65536.0);
+                let (_, without) = iterate(&exact, dc_re, dc_im, 1e-100, 8000, 65536.0);
+                assert_eq!(with, without, "pixel ({px}, {py}) diverged from the exact loop");
+            }
+        }
+    }
+
+    #[test]
+    fn scaled_radius_saturates_the_value_not_the_exponent() {
+        // At k = -200 a radius of 1e-40 is 1e-40 · 2^200 ≈ 1.6e20 in scaled units:
+        // far past any |w|, so the run applies. Clamping the exponent at 100
+        // instead made it 1.3e-10 and rejected it.
+        assert_eq!(scaled_radius(1e-40, -200), 1e18);
+        // In range it is exact.
+        assert_eq!(scaled_radius(0.75, -3), 6.0);
+        assert_eq!(scaled_radius(0.0, -900), 0.0);
     }
 
     #[test]

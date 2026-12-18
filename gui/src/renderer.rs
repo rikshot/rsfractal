@@ -138,10 +138,11 @@ impl PartialEq for Uniforms {
 }
 
 /// All three pipelines draw a full-screen triangle with identical fixed-function
-/// state; only the shader module, its bind group layout and the target differ.
+/// state; only the shader, its bind group layout and the target differ.
 fn fullscreen_pipeline(
     device: &wgpu::Device,
     module: &wgpu::ShaderModule,
+    fragment_entry: &str,
     bind_group_layout: &wgpu::BindGroupLayout,
     texture_format: wgpu::TextureFormat,
 ) -> wgpu::RenderPipeline {
@@ -164,7 +165,7 @@ fn fullscreen_pipeline(
         multisample: wgpu::MultisampleState::default(),
         fragment: Some(wgpu::FragmentState {
             module,
-            entry_point: Some("fs_main"),
+            entry_point: Some(fragment_entry),
             compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState {
                 format: texture_format,
@@ -425,7 +426,7 @@ impl MandelbrotRenderer {
             ],
         );
         let module = device.create_shader_module(fractal_shader!("mandelbrot.wgsl"));
-        let render_pipeline = fullscreen_pipeline(device, &module, &bind_group_layout, FRACTAL_FORMAT);
+        let render_pipeline = fullscreen_pipeline(device, &module, "fs_main", &bind_group_layout, FRACTAL_FORMAT);
 
         let perturbation_params_buffer = uniform_buffer(uniform_size::<PerturbationParams>());
         let perturbation_bind_group_layout = layout(
@@ -443,6 +444,7 @@ impl MandelbrotRenderer {
         let perturbation_pipeline = fullscreen_pipeline(
             device,
             &perturbation_module,
+            "fs_main",
             &perturbation_bind_group_layout,
             FRACTAL_FORMAT,
         );
@@ -454,7 +456,19 @@ impl MandelbrotRenderer {
         });
         let blit_bind_group_layout = layout(device, &[texture_entry(0), sampler_entry(1)]);
         let blit_module = device.create_shader_module(wgpu::include_wgsl!("blit.wgsl"));
-        let blit_pipeline = fullscreen_pipeline(device, &blit_module, &blit_bind_group_layout, surface_format);
+        // The fractal is sampled in linear light; a linear surface needs it encoded.
+        let blit_entry = if surface_format.is_srgb() {
+            "fs_main"
+        } else {
+            "fs_encode"
+        };
+        let blit_pipeline = fullscreen_pipeline(
+            device,
+            &blit_module,
+            blit_entry,
+            &blit_bind_group_layout,
+            surface_format,
+        );
 
         Self {
             bind_group: direct_bind_group(device, &bind_group_layout, &params_buffer, &coloring_view, &sampler),

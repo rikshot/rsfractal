@@ -577,10 +577,11 @@ def print_summary(gputrace_dir):
         si = fn.get("string_index", -1)
         func_lookup[fi] = strings[si] if 0 <= si < len(strings) else f"func_{fi}"
 
+    # Command buffer i is taken to be encoder i when the counts match, so both
+    # are keyed by position: the lookup below is by position too.
     enc_durations = {}
     if len(cb_durations) == len(encoders):
-        for (cb_i, dur), enc in zip(cb_durations, encoders):
-            enc_durations[enc.get("encoder_index", cb_i)] = dur
+        enc_durations = {i: dur for i, (_, dur) in enumerate(cb_durations)}
 
     for i, enc in enumerate(encoders):
         enc_type = encoder_types.get(enc.get("type_hint", -1), "Unknown")

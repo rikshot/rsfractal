@@ -1,11 +1,11 @@
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Instant;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use num_complex::Complex64;
 use renderer::{FractalCallback, FractalResources, Frame, FrameContent, MandelbrotRenderer, Uniforms};
-use rsfractal_mandelbrot::mandelbrot::{Coloring, Mandelbrot, Rendering};
-use rsfractal_mandelbrot::perturbation::ReferenceOrbit;
+use rsfractal_mandelbrot::mandelbrot::{Coloring, MIN_ZOOM, Mandelbrot, Rendering};
+use rsfractal_mandelbrot::perturbation::{OrbitValue, ReferenceOrbit};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, StartCause, WindowEvent};
@@ -15,10 +15,58 @@ use winit::window::Window;
 mod renderer;
 
 struct GpuContext {
+    /// Kept to recreate the surface if it is lost.
+    instance: wgpu::Instance,
     device: wgpu::Device,
     queue: wgpu::Queue,
     surface: wgpu::Surface<'static>,
     surface_config: wgpu::SurfaceConfiguration,
+}
+
+/// What asking the surface for the next frame came to.
+enum Acquired {
+    /// A frame to draw into. `stale` when it no longer matches the surface, which
+    /// wants configuring again once it is presented.
+    Frame { texture: wgpu::SurfaceTexture, stale: bool },
+    /// No frame, but the surface is back in step: draw again straight away.
+    Retry,
+    /// No frame, and nothing to gain by asking again before something changes —
+    /// the window is hidden, say.
+    Skip,
+}
+
+impl GpuContext {
+    fn configure(&self) {
+        self.surface.configure(&self.device, &self.surface_config);
+    }
+
+    /// The next frame to draw into. A surface that has fallen out of step is
+    /// brought back — configured again when outdated, recreated when lost — so
+    /// the frame after can draw, where silently skipping would leave the window
+    /// frozen until something else reconfigured it.
+    fn acquire(&mut self, window: &Arc<Window>) -> Acquired {
+        match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(texture) => Acquired::Frame { texture, stale: false },
+            wgpu::CurrentSurfaceTexture::Suboptimal(texture) => Acquired::Frame { texture, stale: true },
+            wgpu::CurrentSurfaceTexture::Outdated => {
+                self.configure();
+                Acquired::Retry
+            }
+            wgpu::CurrentSurfaceTexture::Lost => match self.instance.create_surface(window.clone()) {
+                Ok(surface) => {
+                    self.surface = surface;
+                    self.configure();
+                    Acquired::Retry
+                }
+                Err(e) => {
+                    eprintln!("Could not recreate the lost surface: {e}");
+                    Acquired::Skip
+                }
+            },
+            wgpu::CurrentSurfaceTexture::Timeout => Acquired::Retry,
+            _ => Acquired::Skip,
+        }
+    }
 }
 
 /// Everything that exists once there is a window, created together in
@@ -133,17 +181,20 @@ const FLIGHT_AIM_RESPONSE: f64 = 0.35;
 /// — so it binds only on those jumps.
 const FLIGHT_AIM_SPEED: f64 = 0.03;
 
-/// The pixel width the iteration budget is sized for, rather than the window's.
+/// Pixels across the square view the flight steers by, which the window only
+/// follows.
 ///
-/// The budget is set from the pixel spacing, so reading it off the window would
-/// make a wider one ask for more iterations and take a different path. Fixing it
-/// is what lets two machines fly the same flight; it costs a little accuracy on
-/// a window that is not 1920 wide, which the detail margin already covers.
-const FLIGHT_REFERENCE_WIDTH: f64 = 1920.0;
-
-/// Where f64 gives out: `zoom` and the δc basis derived from it are f64, and the
-/// smallest normal is ~2.2e-308.
-const FLIGHT_FLOOR: f64 = 1e-300;
+/// Every decision the route depends on is made on this view rather than the
+/// window's: the iteration budget, sized from its pixel spacing; the depth at
+/// which perturbation switches on, which is a pixel spacing too; and the
+/// reference the search picks and the BLA tables built around it, which depend
+/// on the frame's extents. Made on the window's, any of them sends a wider or
+/// taller window down a different route — perturbation alone switched on at
+/// frame 258 in a 1040-pixel panel and frame 238 in a 2320-pixel one, and the
+/// two flights parted there. Square, because the probe's patch is, and because
+/// its half-diagonal bounds that of any landscape window, so the window can
+/// usually draw with the steering's tables as they are.
+const FLIGHT_STEERING_SIZE: usize = 1920;
 
 /// An endless steered zoom, and the renderer's stress test.
 ///
@@ -159,13 +210,20 @@ const FLIGHT_FLOOR: f64 = 1e-300;
 /// a fixed target never exercises at all.
 ///
 /// The path is a function of the frame number and nothing else. It starts from
-/// the default view, steers in units of `zoom.x`, and sizes its budget from a
-/// fixed pixel width, so the window it is displayed in cannot alter it: the same
-/// build flies the same route on every machine, and a run is the same run twice.
-#[derive(Clone, Copy)]
+/// the default view and flies a view of its own, [`FLIGHT_STEERING_SIZE`]
+/// square, which the window then follows at its own size — so the window it is
+/// displayed in cannot alter it: the same build flies the same route on every
+/// machine, and a run is the same run twice.
 struct Flight {
     started: Instant,
     frames: u64,
+    /// The view the flight steers by. Its own state, so its perturbation
+    /// decisions are made for its frame and never for the window's.
+    steering: Mandelbrot,
+    /// The steering's reference last offered to the window, by its values, so
+    /// each new one is offered once — a table rebuilt around the same orbit is
+    /// not a new reference — and the window's own choice stands in between.
+    offered: Weak<Vec<OrbitValue>>,
     /// Where the camera is aiming, as an offset from the view centre in units of
     /// `zoom.x`. Zooming towards it leaves it in place on screen and shrinks the
     /// offset and `zoom.x` by the same factor, so the number is unchanged from
@@ -182,9 +240,13 @@ struct Flight {
 
 impl Flight {
     fn new() -> Self {
+        let mut steering = Mandelbrot::default();
+        steering.set_resolution(FLIGHT_STEERING_SIZE, FLIGHT_STEERING_SIZE);
         Self {
             started: Instant::now(),
             frames: 0,
+            steering,
+            offered: Weak::new(),
             aim: Complex64::ZERO,
             velocity: Complex64::ZERO,
             deepest: 0,
@@ -192,14 +254,30 @@ impl Flight {
         }
     }
 
-    /// One step: look at the view, aim at the structure in it, zoom, and size the
-    /// iteration budget to what the new view will need. Returns false once the
-    /// view has gone as deep as f64 reaches.
+    /// One step: steer the flight's own view, then have `window` follow it.
+    /// Returns false once the view has gone as deep as f64 reaches.
     ///
     /// Reads nothing about the window — not its size, not its aspect — so the
     /// same frame number is the same view on every machine, which is the whole
     /// point of a benchmark.
-    fn advance(&mut self, mandelbrot: &mut Mandelbrot) -> bool {
+    fn advance(&mut self, window: &mut Mandelbrot) -> bool {
+        let alive = self.steer();
+        self.steering.update_perturbation_state();
+
+        window.follow(&self.steering);
+        if let Some(orbit) = self.steering.active_orbit()
+            && Weak::as_ptr(&self.offered) != Arc::as_ptr(&orbit.values)
+        {
+            window.offer_reference(orbit);
+            self.offered = Arc::downgrade(&orbit.values);
+        }
+        alive
+    }
+
+    /// Look at the steering view, aim at the structure in it, zoom, and size the
+    /// iteration budget to what the new view will need.
+    fn steer(&mut self) -> bool {
+        let mandelbrot = &mut self.steering;
         let probe = mandelbrot.probe(FLIGHT_PROBE_GRID, (self.aim.re, self.aim.im));
         self.frames += 1;
 
@@ -234,9 +312,9 @@ impl Flight {
 
         let zoom = mandelbrot.zoom.x;
         mandelbrot.zoom_toward_offset((self.aim.re * zoom, self.aim.im * zoom), FLIGHT_ZOOM_PER_FRAME);
-        mandelbrot.max_iterations = mandelbrot.suggested_max_iterations(FLIGHT_REFERENCE_WIDTH);
+        mandelbrot.max_iterations = mandelbrot.suggested_max_iterations(FLIGHT_STEERING_SIZE as f64);
 
-        mandelbrot.zoom.x > FLIGHT_FLOOR
+        mandelbrot.zoom.x > MIN_ZOOM
     }
 }
 
@@ -248,48 +326,57 @@ fn render_cpu(mandelbrot: &Mandelbrot) -> Vec<u8> {
 }
 
 /// Saves `pixels`, a render of `mandelbrot` at its own resolution, as a PNG.
-fn save_png(path: &str, mandelbrot: &Mandelbrot, pixels: Vec<u8>) {
+fn save_png(path: &str, mandelbrot: &Mandelbrot, pixels: Vec<u8>) -> Result<()> {
     image::RgbaImage::from_raw(mandelbrot.width as u32, mandelbrot.height as u32, pixels)
-        .expect("a render fills its buffer")
+        .context("a render fills its buffer")?
         .save(path)
-        .unwrap_or_else(|e| panic!("Failed to write {path}: {e}"));
+        .with_context(|| format!("writing {path}"))
 }
 
 impl App {
-    /// Starts the flight from the default view, so a run is reproducible: the
-    /// steering is a function of the render state alone.
+    /// Starts the flight from the default view, so a run is reproducible. The
+    /// window drops what it held for its old view; it follows the flight's from
+    /// the first frame.
     fn start_flight(&mut self) {
         self.mandelbrot.reset_view();
-        self.mandelbrot.max_iterations = Mandelbrot::default().max_iterations;
         self.flight = Some(Flight::new());
     }
 
-    fn debug_dump(&mut self) {
+    /// Writes the state and a CPU and a GPU render of it into a new directory.
+    /// Fails rather than panics: a dump is for keeping a view, and losing the
+    /// session to a read-only directory would lose the view too.
+    fn debug_dump(&mut self) -> Result<()> {
+        // The renders are of the state as it will be drawn: mid-flight, the view
+        // has moved since the perturbation state was last brought up to date.
+        self.mandelbrot.update_perturbation_state();
+
         let timestamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+            .context("reading the clock")?
+            .as_millis();
         let dir = &format!("debug_dump_{timestamp}");
-        std::fs::create_dir_all(dir).unwrap();
+        // Not `create_dir_all`: an existing directory is an earlier dump.
+        std::fs::create_dir(dir).with_context(|| format!("creating {dir}"))?;
 
-        let json = serde_json::to_string_pretty(&self.mandelbrot).unwrap();
-        std::fs::write(format!("{dir}/state.json"), &json).unwrap();
+        let json = serde_json::to_string_pretty(&self.mandelbrot)?;
+        std::fs::write(format!("{dir}/state.json"), &json).with_context(|| format!("writing {dir}/state.json"))?;
 
         // At the fractal viewport's size, which the panel keeps the state at.
         save_png(
             &format!("{dir}/cpu_render.png"),
             &self.mandelbrot,
             render_cpu(&self.mandelbrot),
-        );
+        )?;
         if let Some(graphics) = &mut self.graphics {
             let (gpu, resources) = graphics.gpu_and_fractal();
             let pixels = resources
                 .renderer
                 .render_to_image(&gpu.device, &gpu.queue, &self.mandelbrot);
-            save_png(&format!("{dir}/gpu_render.png"), &self.mandelbrot, pixels);
+            save_png(&format!("{dir}/gpu_render.png"), &self.mandelbrot, pixels)?;
         }
 
         eprintln!("Debug dump saved to {dir}/");
+        Ok(())
     }
 
     fn run_egui(&mut self) -> egui::FullOutput {
@@ -476,13 +563,23 @@ impl App {
                     }
 
                     // Handle zoom via raw scroll events (bypass egui's smoothing
-                    // which spreads scroll across frames, causing perturbation jitter)
+                    // which spreads scroll across frames, causing perturbation jitter).
+                    // In points, as egui scrolls: a trackpad reports points, but a
+                    // wheel notch arrives as one line and a page key as one page.
+                    let line = ui.ctx().options(|o| o.input_options.line_scroll_speed) as f64;
                     let raw_scroll: f64 = if response.hovered() {
                         ui.input(|i| {
                             i.events
                                 .iter()
                                 .map(|e| match e {
-                                    egui::Event::MouseWheel { delta, .. } => delta.y as f64,
+                                    egui::Event::MouseWheel { unit, delta, .. } => {
+                                        delta.y as f64
+                                            * match unit {
+                                                egui::MouseWheelUnit::Point => 1.0,
+                                                egui::MouseWheelUnit::Line => line,
+                                                egui::MouseWheelUnit::Page => rect.height() as f64,
+                                            }
+                                    }
                                     _ => 0.0,
                                 })
                                 .sum()
@@ -507,8 +604,8 @@ impl App {
                 });
         });
 
-        if do_debug_dump {
-            self.debug_dump();
+        if do_debug_dump && let Err(e) = self.debug_dump() {
+            eprintln!("Debug dump failed: {e:#}");
         }
         if toggle_flight {
             if self.flight.is_some() {
@@ -619,11 +716,14 @@ impl ApplicationHandler for App {
         let surface = instance.create_surface(window.clone()).unwrap();
         let (adapter, device, queue) = request_device(&instance, Some(&surface));
 
+        // A linear surface, which is what egui draws into correctly; at an sRGB
+        // one it warns and blends its widgets in the wrong space. The blit
+        // encodes the fractal to sRGB on the way in.
         let surface_caps = surface.get_capabilities(&adapter);
         let surface_format = surface_caps
             .formats
             .iter()
-            .find(|f| f.is_srgb())
+            .find(|f| !f.is_srgb())
             .copied()
             .unwrap_or(surface_caps.formats[0]);
 
@@ -662,6 +762,7 @@ impl ApplicationHandler for App {
         self.graphics = Some(Graphics {
             window,
             gpu: GpuContext {
+                instance,
                 device,
                 queue,
                 surface,
@@ -679,10 +780,12 @@ impl ApplicationHandler for App {
         event: WindowEvent,
     ) {
         // Feed events to egui (skip RedrawRequested to avoid infinite repaint loop)
+        let mut egui_consumed = false;
         if !matches!(event, WindowEvent::RedrawRequested)
             && let Some(graphics) = &mut self.graphics
         {
             let response = graphics.egui_state.on_window_event(&graphics.window, &event);
+            egui_consumed = response.consumed;
             let is_cursor_move = matches!(event, WindowEvent::CursorMoved { .. });
             if response.repaint
                 && (!is_cursor_move || self.egui_ctx.is_pointer_over_egui() || self.egui_ctx.egui_is_using_pointer())
@@ -704,6 +807,14 @@ impl ApplicationHandler for App {
                     graphics.window.request_redraw();
                 }
             }
+            WindowEvent::Occluded(false) => {
+                // Frames were skipped while hidden; draw one now it shows again.
+                if let Some(graphics) = &self.graphics {
+                    graphics.window.request_redraw();
+                }
+            }
+            // Only keys egui left alone: Escape cancels an edit in a text field,
+            // and H is a letter typed into one, before either is a shortcut.
             WindowEvent::KeyboardInput {
                 event:
                     winit::event::KeyEvent {
@@ -712,7 +823,7 @@ impl ApplicationHandler for App {
                         ..
                     },
                 ..
-            } => match key {
+            } if !egui_consumed => match key {
                 winit::keyboard::KeyCode::Escape => event_loop.exit(),
                 winit::keyboard::KeyCode::KeyH => {
                     self.show_ui = !self.show_ui;
@@ -733,11 +844,12 @@ impl ApplicationHandler for App {
                 self.last_frame = Some(now);
 
                 // Before egui, so the panel's readouts describe the frame it is
-                // about to trigger, and while the perturbation state still
-                // matches the view the probe is sampling.
-                if let Some(mut flight) = self.flight {
-                    let alive = flight.advance(&mut self.mandelbrot);
-                    self.flight = alive.then_some(flight);
+                // about to trigger, and before the window's perturbation update,
+                // so that update sees the view and reference the flight handed it.
+                if let Some(flight) = &mut self.flight
+                    && !flight.advance(&mut self.mandelbrot)
+                {
+                    self.flight = None;
                 }
 
                 if self.graphics.is_none() {
@@ -756,6 +868,7 @@ impl ApplicationHandler for App {
                 self.prepare_fractal();
 
                 let graphics = self.graphics.as_mut().expect("checked above");
+                let acquired = graphics.gpu.acquire(&graphics.window);
                 let (window, gpu) = (&graphics.window, &graphics.gpu);
                 graphics
                     .egui_state
@@ -792,9 +905,12 @@ impl ApplicationHandler for App {
                 // callback `prepare()`s run before the pass that consumes them.
                 let mut commands = extra_cmds;
 
-                let surface_texture = match gpu.surface.get_current_texture() {
-                    wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => Some(t),
-                    _ => None,
+                // A stale frame is still drawn; the surface is configured again
+                // after it is presented, and a frame is drawn again in either case.
+                let (surface_texture, stale, retry) = match acquired {
+                    Acquired::Frame { texture, stale } => (Some(texture), stale, false),
+                    Acquired::Retry => (None, false, true),
+                    Acquired::Skip => (None, false, false),
                 };
                 if let Some(surface_texture) = &surface_texture {
                     let surface_view = surface_texture
@@ -828,13 +944,16 @@ impl ApplicationHandler for App {
                 if let Some(surface_texture) = surface_texture {
                     gpu.queue.present(surface_texture);
                 }
+                if stale {
+                    gpu.configure();
+                }
 
                 // Freed after painting: this frame's paint jobs may still reference them.
                 for id in textures_delta.free.drain() {
                     egui_renderer.free_texture(&id);
                 }
 
-                if self.flight.is_some() || repaint_delay.is_zero() {
+                if self.flight.is_some() || repaint_delay.is_zero() || stale || retry {
                     window.request_redraw();
                 } else if let Some(deadline) = Instant::now().checked_add(repaint_delay) {
                     event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(deadline));
@@ -873,20 +992,17 @@ fn wgpu_block_on<F: std::future::Future>(f: F) -> F::Output {
 
 fn rerender_dump(arg: &str) -> Result<()> {
     let (dir, state_path) = if arg.ends_with(".json") {
-        (
-            std::path::Path::new(arg)
-                .parent()
-                .unwrap()
-                .to_str()
-                .unwrap()
-                .to_string(),
-            arg.to_string(),
-        )
+        // A bare file name has an empty parent, which is the current directory.
+        let parent = std::path::Path::new(arg)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(std::path::Path::new("."));
+        (parent.to_string_lossy().into_owned(), arg.to_string())
     } else {
         (arg.to_string(), format!("{arg}/state.json"))
     };
-    let json = std::fs::read_to_string(&state_path).unwrap_or_else(|e| panic!("Failed to read {state_path}: {e}"));
-    let mut mandelbrot = Mandelbrot::load_state(&json).unwrap_or_else(|e| panic!("Failed to parse {state_path}: {e}"));
+    let json = std::fs::read_to_string(&state_path).with_context(|| format!("reading {state_path}"))?;
+    let mut mandelbrot = Mandelbrot::load_state(&json).with_context(|| format!("parsing {state_path}"))?;
 
     eprintln!(
         "Re-rendering {dir}/ at {}x{}, max_iter={}",
@@ -897,11 +1013,11 @@ fn rerender_dump(arg: &str) -> Result<()> {
     mandelbrot.update_perturbation_state();
     let cpu = render_cpu(&mandelbrot);
     eprintln!("  CPU: {:.1}ms", t.elapsed().as_secs_f64() * 1000.0);
-    save_png(&format!("{dir}/cpu_render.png"), &mandelbrot, cpu);
+    save_png(&format!("{dir}/cpu_render.png"), &mandelbrot, cpu)?;
 
     let (_, device, queue) = request_device(&wgpu::Instance::default(), None);
-    // No window, so no surface format: the blit is never drawn here.
-    let mut renderer = MandelbrotRenderer::new(&device, &queue, &mandelbrot, wgpu::TextureFormat::Rgba8UnormSrgb);
+    // No window, so no surface: the blit is never drawn here.
+    let mut renderer = MandelbrotRenderer::new(&device, &queue, &mandelbrot, wgpu::TextureFormat::Rgba8Unorm);
 
     let t = std::time::Instant::now();
     let gpu = renderer.render_to_image(&device, &queue, &mandelbrot);
@@ -910,7 +1026,7 @@ fn rerender_dump(arg: &str) -> Result<()> {
         t.elapsed().as_secs_f64() * 1000.0,
         mandelbrot.perturbation_active
     );
-    save_png(&format!("{dir}/gpu_render.png"), &mandelbrot, gpu);
+    save_png(&format!("{dir}/gpu_render.png"), &mandelbrot, gpu)?;
 
     eprintln!("Done. Images written to {dir}/");
     Ok(())

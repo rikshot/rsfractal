@@ -60,6 +60,17 @@ const PROBE_SHARPNESS: f64 = 4.0;
 /// promise on opposite sides, which without it trade the camera back and forth.
 const PROBE_PROXIMITY: f64 = 0.4;
 
+/// The deepest zoom there is. `zoom` and the δc basis derived from it are f64,
+/// whose smallest normal is ~2.2e-308, and the scale exponent the perturbation
+/// loops start from has to stay inside f64's exponent range too.
+pub const MIN_ZOOM: f64 = 1e-300;
+
+/// Bits a reference orbit may fall behind the precision the zoom asks for
+/// before it is replaced. Measured on four views from 1e-10 to 1e-100: an orbit
+/// computed this far short renders every pixel as one at full precision does,
+/// and eight bits further the shallowest starts to change.
+const PRECISION_SLACK: usize = 24;
+
 /// Entries in the palette table both renderers sample: texels of the shader's
 /// `Rgba8UnormSrgb` colour texture, and the CPU's decoded copy of the same.
 pub const COLORING_LUT_SIZE: usize = 4096;
@@ -220,9 +231,11 @@ impl Mandelbrot {
         self.set_zoom(self.zoom.x);
     }
 
-    /// Sets the view's half-width, and the half-height to match the aspect
-    /// ratio. Every change of zoom goes through here.
+    /// Sets the view's half-width, no deeper than [`MIN_ZOOM`], and the
+    /// half-height to match the aspect ratio. Every change of zoom goes through
+    /// here.
     fn set_zoom(&mut self, half_width: f64) {
+        let half_width = half_width.max(MIN_ZOOM);
         let aspect = self.height as f64 / self.width.max(1) as f64;
         self.zoom = Vector::new(half_width, half_width * aspect);
     }
@@ -434,6 +447,12 @@ impl Mandelbrot {
     /// keeps its place on screen, so the centre travels `1 - factor` of the way
     /// to it.
     pub fn zoom_toward_offset(&mut self, offset: (f64, f64), factor: f64) {
+        // At the floor the zoom stops, and the drift towards the point with it.
+        let factor = if self.zoom.x * factor < MIN_ZOOM {
+            MIN_ZOOM / self.zoom.x
+        } else {
+            factor
+        };
         self.translate(self.view_to_plane((offset.0 * (1.0 - factor), offset.1 * (1.0 - factor))));
         self.set_zoom(self.zoom.x * factor);
     }
@@ -622,14 +641,16 @@ impl Mandelbrot {
 
     fn render_fast(&self, pixels: &mut [u8]) {
         let lut = self.build_fast_lut();
-        let rows = self.height / rayon::current_num_threads();
-        let chunk_size = self.width * rows * 4;
+        // A band of rows per thread, rounded up so every row lands in one: the
+        // last band comes out short rather than the remainder going unrendered.
+        let rows = self.height.div_ceil(rayon::current_num_threads()).max(1);
         pixels
-            .par_chunks_exact_mut(chunk_size)
+            .par_chunks_mut(self.width.max(1) * rows * 4)
             .enumerate()
             .for_each(|(index, pixels)| {
                 let start = index * rows;
-                let mut boundary_scanner = BoundaryScanner::new(self, start, start + rows);
+                let end = (start + rows).min(self.height);
+                let mut boundary_scanner = BoundaryScanner::new(self, start, end);
                 let data = boundary_scanner.run();
                 pixels
                     .as_chunks_mut::<4>()
@@ -666,13 +687,15 @@ impl Mandelbrot {
     }
 
     fn iterate_inner(&self, c: &Complex32) -> (Complex32, usize) {
-        use num::traits::MulAddAssign;
         let mut z: Complex32 = Complex32::ZERO;
         let mut iterations = 0;
         let mut old: Complex32 = Complex32::ZERO;
         let mut period = 0;
         while z.norm_sqr() < self.bailout && iterations < self.max_iterations {
-            z.mul_add_assign(z, *c);
+            // Plain multiplies and adds, in the shader's order. `mul_add` is one
+            // instruction natively but a software routine on wasm32, which has
+            // no scalar fma, and cost the web build several times over.
+            z = Complex32::new(z.re * z.re - z.im * z.im + c.re, 2.0 * z.re * z.im + c.im);
             if z == old {
                 return (z, self.max_iterations);
             }
@@ -697,12 +720,14 @@ impl Mandelbrot {
         self.set_zoom(self.zoom.x * zoom_factor as f64);
     }
 
+    /// Moves the view with a drag of `(screen_dx, screen_dy)` pixels, so the
+    /// point under the cursor stays under it.
     pub fn pan(&mut self, screen_dx: f64, screen_dy: f64) {
         // A drag is given in the rotated frame the viewer sees, so turn it before
         // it moves a position that is not rotated.
         let (re, im) = self.view_to_plane((
-            screen_dx * 2.0 * self.zoom.x / 1000.0,
-            screen_dy * 2.0 * self.zoom.y / 1000.0,
+            screen_dx * 2.0 * self.zoom.x / self.width.max(1) as f64,
+            screen_dy * 2.0 * self.zoom.y / self.height.max(1) as f64,
         ));
         self.translate((-re, -im));
     }
@@ -718,6 +743,27 @@ impl Mandelbrot {
         self.high_precision_position = None;
         self.reference_orbit = None;
         self.perturbation_active = false;
+    }
+
+    /// Shows `leader`'s view at this state's own size: its centre, half-width,
+    /// rotation and iteration cap, with the half-height still following this
+    /// state's aspect. Everything else — when perturbation switches on, which
+    /// reference is used — stays this state's own, decided for its own frame.
+    pub fn follow(&mut self, leader: &Mandelbrot) {
+        self.position = leader.position;
+        self.high_precision_position = leader.high_precision_position.clone();
+        self.rotation = leader.rotation;
+        self.max_iterations = leader.max_iterations;
+        self.set_zoom(leader.zoom.x);
+    }
+
+    /// Hands this state a reference to use in place of its own. The next
+    /// [`Self::update_perturbation_state`] checks it against this view like
+    /// any other: kept if it serves the frame, replaced by a search if not.
+    /// So a state following another can share the leader's reference — and
+    /// skip the search — whenever the two frames agree.
+    pub fn offer_reference(&mut self, orbit: &Arc<ReferenceOrbit>) {
+        self.reference_orbit = Some(orbit.clone());
     }
 
     /// Fractional iteration count from the escape magnitude. Both render paths
@@ -780,7 +826,8 @@ impl Mandelbrot {
     /// and keeps or replaces the reference. Cheap to call every frame — when
     /// nothing moved, it re-measures the reference's offset and finds it the same.
     pub fn update_perturbation_state(&mut self) {
-        if !needs_perturbation(self.zoom.x, self.width) {
+        let center = [self.position.x as f64, self.position.y as f64];
+        if !needs_perturbation(self.zoom.x, self.width, center) {
             // Keep HP position to avoid precision loss if we zoom back in
             self.perturbation_active = false;
             return;
@@ -805,8 +852,9 @@ impl Mandelbrot {
 
     /// Keeps the current reference if it still serves the view, re-measuring
     /// where it sits; false when there is none, when it has fallen more than
-    /// twice the view's extents from the centre, or when it was computed with
-    /// fewer iterations than the view now asks for.
+    /// twice the view's extents from the centre, when it was computed with
+    /// fewer iterations than the view now asks for, or when the zoom has gone
+    /// [`PRECISION_SLACK`] bits deeper than the precision it was computed at.
     fn reuse_reference(&mut self) -> bool {
         let (Some(orbit), Some(hp)) = (self.reference_orbit.clone(), &self.high_precision_position) else {
             return false;
@@ -827,7 +875,11 @@ impl Mandelbrot {
         // An orbit that escapes early is fine — pixels past that point use fallback.
         // Recomputing won't produce a longer orbit at the same reference point.
         let orbit_ok = orbit.computed_max_iterations >= self.max_iterations;
-        if !(in_viewport && orbit_ok) {
+        // Zooming straight in leaves a reference in place indefinitely, and the
+        // orbit's rounding, fixed when it was computed, grows against an ever
+        // smaller δ until it passes f32's resolution of it.
+        let precise_enough = orbit.center.precision() + PRECISION_SLACK >= required_precision_bits(self.zoom.x);
+        if !(in_viewport && orbit_ok && precise_enough) {
             return false;
         }
 
@@ -855,9 +907,10 @@ impl Mandelbrot {
         let origin = (corner.0 - self.reference_offset.0, corner.1 - self.reference_offset.1);
 
         // The correction is iterated scaled, as δ = S·w with S = 2^k, k taken
-        // from the rectangle's size.
-        let scale_exponent = scale_exponent_for(half.0.abs().max(half.1.abs()));
-        let unscale = (2.0f64).powi(-scale_exponent.clamp(-1020, 1020));
+        // from the rectangle's size. Clamped where it is chosen, so the loops
+        // start from the same k this unscales by.
+        let scale_exponent = scale_exponent_for(half.0.abs().max(half.1.abs())).clamp(-1020, 1020);
+        let unscale = (2.0f64).powi(-scale_exponent);
         let narrow = |(re, im): (f64, f64)| [(re * unscale) as f32, (im * unscale) as f32];
 
         PerturbationBasis {
@@ -1046,5 +1099,84 @@ impl Default for Mandelbrot {
             perturbation_active: false,
             reference_offset: (0.0, 0.0),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Fast renders by bands of rows, one per thread; every row has to land in
+    /// one, whatever the height.
+    #[test]
+    fn fast_render_fills_every_row() {
+        for height in [1, 37, 2 * rayon::current_num_threads() + 1] {
+            let mut m = Mandelbrot {
+                rendering: Rendering::Fast,
+                ..Default::default()
+            };
+            m.set_resolution(64, height);
+            let mut pixels = vec![0u8; 64 * height * 4];
+            m.render(&mut pixels);
+            assert!(
+                pixels.chunks(4).all(|p| p[3] == 0xFF),
+                "rows left unrendered at height {height}"
+            );
+        }
+    }
+
+    #[test]
+    fn zoom_stops_at_the_floor() {
+        let mut m = Mandelbrot::default();
+        m.zoom_toward_offset((0.5, 0.25), 1e-200);
+        m.zoom_toward_offset((0.5, 0.25), 1e-200);
+        assert_eq!(m.zoom.x, MIN_ZOOM);
+        let centre = m.position;
+        // At the floor neither the zoom nor the centre moves any further.
+        m.zoom_toward_offset((0.5, 0.25), 0.5);
+        assert_eq!((m.zoom.x, m.position.x, m.position.y), (MIN_ZOOM, centre.x, centre.y));
+        assert!(required_precision_bits(m.zoom.x) < 2048);
+        assert_eq!(required_precision_bits(0.0), usize::MAX);
+    }
+
+    /// A drag moves the view by its own length, on both axes alike.
+    #[test]
+    fn pan_follows_the_cursor() {
+        let mut m = Mandelbrot::default();
+        let (x, y) = (m.position.x as f64, m.position.y as f64);
+        let spacing = 2.0 * m.zoom.x / m.width as f64;
+        m.pan(100.0, 100.0);
+        assert!((x - m.position.x as f64 - 100.0 * spacing).abs() < 1e-6);
+        assert!((y - m.position.y as f64 - 100.0 * spacing).abs() < 1e-6);
+    }
+
+    /// A reference computed for a much shallower zoom is replaced rather than
+    /// kept just because it is still in view.
+    #[test]
+    fn reuse_rejects_an_orbit_too_imprecise_for_the_zoom() {
+        let mut m = Mandelbrot::default();
+        m.set_resolution(320, 180);
+        m.set_zoom(1e-30);
+        m.high_precision_position = Some(complex_from_f64(0.0, 1.0, required_precision_bits(m.zoom.x)));
+        m.max_iterations = 500;
+        let needed = required_precision_bits(m.zoom.x);
+
+        let short = needed - PRECISION_SLACK - 8;
+        let stale = compute_reference_orbit(&complex_from_f64(0.0, 1.0, short), 500, m.bailout, 1.0);
+        m.offer_reference(&Arc::new(stale));
+        m.update_perturbation_state();
+        assert!(m.active_orbit().unwrap().center.precision() >= needed - PRECISION_SLACK);
+
+        // One within the slack is kept.
+        let close = needed - PRECISION_SLACK;
+        let fresh = Arc::new(compute_reference_orbit(
+            &complex_from_f64(0.0, 1.0, close),
+            500,
+            m.bailout,
+            1.0,
+        ));
+        m.offer_reference(&fresh);
+        m.update_perturbation_state();
+        assert!(Arc::ptr_eq(&m.active_orbit().unwrap().values, &fresh.values));
     }
 }

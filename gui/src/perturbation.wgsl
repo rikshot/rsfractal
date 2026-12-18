@@ -41,10 +41,20 @@ fn scale_by(v: f32, exponent: i32) -> f32 {
 }
 
 // A BLA radius in scaled units, r/S. Unlike scale_by this saturates the value,
-// not the exponent: at depth -k runs past a hundred, and clamping it there
-// would shrink the radius by many orders and reject valid runs.
+// not the exponent: at depth -k runs to hundreds, and clamping it would shrink
+// the radius by many orders and reject valid runs -- past 1e-30, every run.
+// The result's exponent is worked out first, so ldexp is only ever asked for
+// one it can represent: ldexp with an exponent past 128 is indeterminate.
 fn scaled_radius(r: f32, k: i32) -> f32 {
-    return min(ldexp(r, clamp(-k, -149, 100)), 1e18);
+    let parts = frexp(r);
+    let exponent = parts.exp - k;
+    if r == 0.0 || exponent < -149 {
+        return 0.0;
+    }
+    if exponent > 60 {
+        return 1e18;
+    }
+    return min(ldexp(parts.fract, exponent), 1e18);
 }
 
 // |Z| is bounded by the bailout, so its exponent needs no ceiling; a value far
