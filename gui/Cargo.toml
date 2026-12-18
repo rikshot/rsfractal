@@ -23,3 +23,7 @@ anyhow = "*"
 bytemuck = { version = "*", features = ["derive"] }
 image = { version = "*", default-features = false, features = ["png"] }
 serde_json = "*"
+
+[dev-dependencies]
+# Drives the egui panel in tests through its accessibility tree.
+egui_kittest = "*"

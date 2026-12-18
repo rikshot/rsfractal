@@ -620,9 +620,11 @@ impl MandelbrotRenderer {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: FRACTAL_FORMAT,
+            // COPY_SRC so what was drawn can be read back and checked.
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_DST,
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
         let view = texture.create_view(&Default::default());
@@ -671,63 +673,88 @@ impl MandelbrotRenderer {
         });
         let texture_view = texture.create_view(&Default::default());
 
-        let unpadded_bytes_per_row = width * 4;
-        let padded_bytes_per_row = wgpu::util::align_to(unpadded_bytes_per_row, wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-
-        let staging_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("debug_staging"),
-            size: (padded_bytes_per_row * height) as u64,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-
         let mut encoder = device.create_command_encoder(&Default::default());
         self.draw(queue, &mut encoder, &texture_view, &uniforms);
-        encoder.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture: &texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &staging_buffer,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(padded_bytes_per_row),
-                    rows_per_image: Some(height),
-                },
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
-
         queue.submit(std::iter::once(encoder.finish()));
-
-        let buffer_slice = staging_buffer.slice(..);
-        let (sender, receiver) = std::sync::mpsc::channel();
-        buffer_slice.map_async(wgpu::MapMode::Read, move |result| {
-            sender.send(result).unwrap();
-        });
-        let _ = device.poll(wgpu::PollType::Wait {
-            submission_index: None,
-            timeout: None,
-        });
-        receiver.recv().unwrap().unwrap();
-
-        let data = buffer_slice.get_mapped_range().unwrap();
-        let result = data
-            .chunks(padded_bytes_per_row as usize)
-            .flat_map(|row| &row[..unpadded_bytes_per_row as usize])
-            .copied()
-            .collect();
-        drop(data);
-        staging_buffer.unmap();
-        result
+        read_back(device, queue, &texture)
     }
+}
+
+/// The contents of a 4-byte-per-texel `texture`, read back row by row without
+/// the padding a copy to a buffer has to have.
+pub(crate) fn read_back(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture) -> Vec<u8> {
+    let (width, height) = (texture.width(), texture.height());
+    let unpadded_bytes_per_row = width * 4;
+    let padded_bytes_per_row = wgpu::util::align_to(unpadded_bytes_per_row, wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+
+    let staging_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("readback"),
+        size: (padded_bytes_per_row * height) as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+
+    let mut encoder = device.create_command_encoder(&Default::default());
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &staging_buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded_bytes_per_row),
+                rows_per_image: Some(height),
+            },
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+    queue.submit(std::iter::once(encoder.finish()));
+
+    let buffer_slice = staging_buffer.slice(..);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    buffer_slice.map_async(wgpu::MapMode::Read, move |result| {
+        sender.send(result).unwrap();
+    });
+    let _ = device.poll(wgpu::PollType::Wait {
+        submission_index: None,
+        timeout: None,
+    });
+    receiver.recv().unwrap().unwrap();
+
+    let data = buffer_slice.get_mapped_range().unwrap();
+    let result = data
+        .chunks(padded_bytes_per_row as usize)
+        .flat_map(|row| &row[..unpadded_bytes_per_row as usize])
+        .copied()
+        .collect();
+    drop(data);
+    staging_buffer.unmap();
+    result
+}
+
+/// egui's renderer for a `format` target, holding the fractal's resources for
+/// its paint callback: what the window draws with, and the frame tests too.
+pub(crate) fn egui_renderer(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    mandelbrot: &Mandelbrot,
+    format: wgpu::TextureFormat,
+) -> egui_wgpu::Renderer {
+    let mut renderer = egui_wgpu::Renderer::new(device, format, Default::default());
+    renderer.callback_resources.insert(FractalResources {
+        renderer: MandelbrotRenderer::new(device, queue, mandelbrot, format),
+        frame: None,
+        needs_render: true,
+    });
+    renderer
 }
 
 /// Persistent GPU resources for the fractal, stored in egui's CallbackResources.
@@ -818,5 +845,312 @@ impl egui_wgpu::CallbackTrait for FractalCallback {
             render_pass.set_bind_group(0, &offscreen.bind_group, &[]);
             render_pass.draw(0..3, 0..1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::headless::render_cpu;
+    use crate::headless::tests::gpu;
+    use egui_wgpu::CallbackTrait;
+    use rsfractal_mandelbrot::mandelbrot::Rendering;
+    use rsfractal_mandelbrot::vector::Vector;
+
+    /// Seahorse Valley at `zoom`, `width × height`, its perturbation state up
+    /// to date — a view the perturbation path draws once `zoom` is deep.
+    fn seahorse(zoom: f64, width: usize, height: usize, max_iterations: usize) -> Mandelbrot {
+        let mut m = Mandelbrot::default();
+        m.max_iterations = max_iterations;
+        m.rendering = Rendering::Smooth;
+        m.set_resolution(width, height);
+        m.position = Vector::new(-0.743_643_9, 0.131_825_9);
+        m.zoom_toward_offset((0.0, 0.0), zoom / m.zoom.x);
+        m.update_perturbation_state();
+        m
+    }
+
+    /// Share of pixels whose channels differ by more than `threshold`.
+    fn differing(a: &[u8], b: &[u8], threshold: u8) -> f64 {
+        let n = a
+            .chunks(4)
+            .zip(b.chunks(4))
+            .filter(|(p, q)| p.iter().zip(*q).any(|(x, y)| x.abs_diff(*y) > threshold));
+        n.count() as f64 / (a.len() / 4) as f64
+    }
+
+    /// The CPU and the GPU run the same arithmetic and sample the same palette,
+    /// so they draw the same image — but for boundary pixels, where the GPU
+    /// driver's reassociation of the same expressions tips an escape by an
+    /// iteration. That was measured at 0.2–4.7% of pixels when the two paths
+    /// were unified, and this holds them to it.
+    #[test]
+    fn the_gpu_draws_what_the_cpu_draws() {
+        let (device, queue) = gpu();
+        let mut shallow = seahorse(0.01, 96, 64, 500);
+        shallow.coloring = rsfractal_mandelbrot::mandelbrot::Coloring::Palette;
+        let deep = seahorse(1e-20, 96, 64, 3000);
+        assert!(!shallow.perturbation_active && deep.perturbation_active);
+        for m in [shallow, deep] {
+            let mut renderer = MandelbrotRenderer::new(&device, &queue, &m, FRACTAL_FORMAT);
+            let gpu = renderer.render_to_image(&device, &queue, &m);
+            let cpu = render_cpu(&m);
+            let off = differing(&cpu, &gpu, 16);
+            assert!(off < 0.05, "{:.2}% of pixels differ visibly", off * 100.0);
+        }
+    }
+
+    #[test]
+    fn uniforms_compare_bitwise_and_by_kind() {
+        let deep = seahorse(1e-20, 32, 32, 1000);
+        let mut other = deep.clone();
+        other.exponent = 2.0;
+        let direct = |m: &Mandelbrot| Uniforms::Direct(Params::from_mandelbrot(m, 32.0, 32.0));
+        let perturbed =
+            |m: &Mandelbrot| Uniforms::Perturbation(PerturbationParams::from_mandelbrot(m, 32.0, 32.0, (3, 64)));
+        assert!(direct(&deep) == direct(&deep.clone()));
+        assert!(direct(&deep) != direct(&other));
+        assert!(perturbed(&deep) == perturbed(&deep.clone()));
+        assert!(perturbed(&deep) != perturbed(&other));
+        assert!(direct(&deep) != perturbed(&deep));
+    }
+
+    /// An orbit is uploaded once; a table rebuilt around the same orbit keeps
+    /// the orbit's buffer; a new colouring rebakes the palette and rebinds it.
+    #[test]
+    fn sync_uploads_only_what_changed() {
+        let (device, queue) = gpu();
+        let mut m = seahorse(1e-20, 64, 48, 3000);
+        let mut renderer = MandelbrotRenderer::new(&device, &queue, &m, FRACTAL_FORMAT);
+        renderer.sync(&device, &queue, &m);
+        let uploaded = |r: &MandelbrotRenderer| {
+            let b = r.perturbation.as_ref().unwrap();
+            (
+                b.orbit.clone(),
+                b.bla_radii.clone(),
+                b.bind_group.clone(),
+                Weak::as_ptr(&b.source),
+            )
+        };
+        let first = uploaded(&renderer);
+        assert_eq!(first.3, Arc::as_ptr(m.active_orbit().unwrap()));
+
+        renderer.sync(&device, &queue, &m);
+        assert!(uploaded(&renderer) == first, "the same orbit is not uploaded again");
+
+        // A wider view rebuilds the table around the same orbit.
+        m.zoom_toward_offset((0.0, 0.0), 1.5);
+        m.update_perturbation_state();
+        renderer.sync(&device, &queue, &m);
+        let rebuilt = uploaded(&renderer);
+        assert!(rebuilt.0 == first.0, "the orbit's buffer is kept");
+        assert!(rebuilt.1 != first.1 && rebuilt.3 != first.3, "the table is new");
+
+        let before = renderer.bind_group.clone();
+        m.coloring = rsfractal_mandelbrot::mandelbrot::Coloring::Palette;
+        renderer.sync(&device, &queue, &m);
+        assert_eq!(renderer.coloring_baked, (m.coloring, m.selected_palette));
+        assert!(renderer.bind_group != before);
+        assert!(
+            uploaded(&renderer).2 != rebuilt.2,
+            "the perturbation bindings see the new palette"
+        );
+    }
+
+    /// A deep view is drawn with the perturbation pipeline, and with no table
+    /// uploaded it is drawn directly rather than not at all.
+    #[test]
+    fn uniforms_follow_the_view_and_the_uploaded_table() {
+        let (device, queue) = gpu();
+        let deep = seahorse(1e-20, 32, 32, 3000);
+        let mut renderer = MandelbrotRenderer::new(&device, &queue, &deep, FRACTAL_FORMAT);
+        assert!(matches!(renderer.uniforms(&deep, 32, 32), Uniforms::Direct(_)));
+        renderer.sync(&device, &queue, &deep);
+        let Uniforms::Perturbation(params) = renderer.uniforms(&deep, 32, 32) else {
+            panic!("a deep view is drawn by perturbation");
+        };
+        let table = &deep.active_orbit().unwrap().bla;
+        assert_eq!(
+            (params.bla_levels, params.bla_level0),
+            (table.levels() as u32, table.level0() as u32)
+        );
+    }
+
+    /// The paint callback: `prepare` draws or uploads the frame offscreen, and
+    /// `paint` blits it to the surface — encoding to sRGB in the shader for a
+    /// linear surface, and leaving it to the hardware for an sRGB one, to the
+    /// same bytes.
+    #[test]
+    fn the_callback_draws_offscreen_and_blits_to_either_surface() {
+        let (device, queue) = gpu();
+        let (width, height) = (48u32, 32u32);
+        let mut m = Mandelbrot::default();
+        m.set_resolution(width as usize, height as usize);
+        let pixels = render_cpu(&m);
+
+        let mut blitted = Vec::new();
+        for surface in [wgpu::TextureFormat::Rgba8UnormSrgb, wgpu::TextureFormat::Rgba8Unorm] {
+            let mut resources = egui_wgpu::CallbackResources::default();
+            resources.insert(FractalResources {
+                renderer: MandelbrotRenderer::new(&device, &queue, &m, surface),
+                frame: None,
+                needs_render: true,
+            });
+            let screen = egui_wgpu::ScreenDescriptor {
+                size_in_pixels: [width, height],
+                pixels_per_point: 1.0,
+            };
+            let prepare = |resources: &mut egui_wgpu::CallbackResources| {
+                let mut encoder = device.create_command_encoder(&Default::default());
+                let commands = FractalCallback.prepare(&device, &queue, &screen, &mut encoder, resources);
+                assert!(commands.is_empty());
+                queue.submit(std::iter::once(encoder.finish()));
+            };
+
+            // Nothing to draw yet: no offscreen target is made.
+            prepare(&mut resources);
+            assert!(
+                resources
+                    .get::<FractalResources>()
+                    .unwrap()
+                    .renderer
+                    .offscreen
+                    .is_none()
+            );
+
+            // A CPU frame is uploaded as it is.
+            let res = resources.get_mut::<FractalResources>().unwrap();
+            res.frame = Some(Frame {
+                width,
+                height,
+                content: FrameContent::Cpu(pixels.clone()),
+            });
+            res.needs_render = true;
+            prepare(&mut resources);
+            let res = resources.get::<FractalResources>().unwrap();
+            let offscreen = res.renderer.offscreen.as_ref().unwrap();
+            assert_eq!(read_back(&device, &queue, &offscreen.texture), pixels);
+            let texture = offscreen.texture.clone();
+
+            // Nothing changed, nothing redrawn, and a same-size target is kept.
+            prepare(&mut resources);
+            let res = resources.get_mut::<FractalResources>().unwrap();
+            res.needs_render = true;
+            prepare(&mut resources);
+            assert!(
+                resources
+                    .get::<FractalResources>()
+                    .unwrap()
+                    .renderer
+                    .offscreen
+                    .as_ref()
+                    .unwrap()
+                    .texture
+                    == texture
+            );
+
+            // The blit, one texel per pixel.
+            let target = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("surface"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: surface,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let view = target.create_view(&Default::default());
+            let mut encoder = device.create_command_encoder(&Default::default());
+            {
+                let mut pass = encoder
+                    .begin_render_pass(&wgpu::RenderPassDescriptor {
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &view,
+                            resolve_target: None,
+                            depth_slice: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        ..Default::default()
+                    })
+                    .forget_lifetime();
+                let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width as f32, height as f32));
+                let info = egui::PaintCallbackInfo {
+                    viewport: rect,
+                    clip_rect: rect,
+                    pixels_per_point: 1.0,
+                    screen_size_px: [width, height],
+                };
+                FractalCallback.paint(info, &mut pass, &resources);
+            }
+            queue.submit(std::iter::once(encoder.finish()));
+            blitted.push(read_back(&device, &queue, &target));
+        }
+        // Either way, the surface holds the frame's own sRGB bytes.
+        for surface in &blitted {
+            assert_eq!(differing(surface, &pixels, 1), 0.0);
+        }
+    }
+
+    /// With nothing drawn offscreen there is nothing to blit.
+    #[test]
+    fn paint_before_any_frame_draws_nothing() {
+        let (device, queue) = gpu();
+        let m = Mandelbrot::default();
+        let mut resources = egui_wgpu::CallbackResources::default();
+        resources.insert(FractalResources {
+            renderer: MandelbrotRenderer::new(&device, &queue, &m, FRACTAL_FORMAT),
+            frame: None,
+            needs_render: false,
+        });
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: FRACTAL_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = target.create_view(&Default::default());
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder
+                .begin_render_pass(&wgpu::RenderPassDescriptor {
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        resolve_target: None,
+                        depth_slice: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    ..Default::default()
+                })
+                .forget_lifetime();
+            let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(4.0, 4.0));
+            let info = egui::PaintCallbackInfo {
+                viewport: rect,
+                clip_rect: rect,
+                pixels_per_point: 1.0,
+                screen_size_px: [4, 4],
+            };
+            FractalCallback.paint(info, &mut pass, &resources);
+        }
+        queue.submit(std::iter::once(encoder.finish()));
+        assert!(read_back(&device, &queue, &target).iter().all(|&b| b == 0xFF));
     }
 }

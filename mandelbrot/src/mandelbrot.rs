@@ -1179,4 +1179,449 @@ mod tests {
         m.update_perturbation_state();
         assert!(Arc::ptr_eq(&m.active_orbit().unwrap().values, &fresh.values));
     }
+
+    /// A view of `width × height` at `zoom` about `centre`. A view deep enough
+    /// for perturbation carries its centre in high precision, as the GUI's does.
+    fn view(centre: (f64, f64), zoom: f64, width: usize, height: usize, max_iterations: usize) -> Mandelbrot {
+        let mut m = Mandelbrot {
+            max_iterations,
+            ..Default::default()
+        };
+        m.set_resolution(width, height);
+        m.set_zoom(zoom);
+        m.position = Vector::new(centre.0 as f32, centre.1 as f32);
+        if needs_perturbation(zoom, width, [centre.0, centre.1]) {
+            m.high_precision_position = Some(complex_from_f64(centre.0, centre.1, required_precision_bits(zoom)));
+        }
+        m
+    }
+
+    /// The point in Seahorse Valley the deep tests zoom into.
+    const SEAHORSE: (f64, f64) = (-0.743643887037151, 0.131825904205330);
+
+    fn rgba(pixels: &[u8], width: usize, x: usize, y: usize) -> [u8; 4] {
+        pixels[(y * width + x) * 4..][..4].try_into().unwrap()
+    }
+
+    #[test]
+    fn srgb_encoding_inverts_the_decoding() {
+        for byte in 0..=255u8 {
+            let linear = Color::from_rgba8(byte, byte, byte, 255).to_linear_rgba()[0];
+            assert_eq!(linear_to_srgb(linear), byte, "byte {byte}");
+        }
+        // Out of range is clamped, not wrapped.
+        assert_eq!(linear_to_srgb(-1.0), 0);
+        assert_eq!(linear_to_srgb(2.0), 255);
+    }
+
+    #[test]
+    fn view_basis_maps_pixels_onto_the_view() {
+        let mut m = view((-0.5, 0.25), 0.5, 200, 100, 100);
+        // zoom.y follows the 2:1 aspect.
+        assert_eq!(m.zoom.y, 0.25);
+        let basis = m.view_basis(200.0, 100.0);
+        let centre = basis.at(100.0, 50.0);
+        assert!((centre.re + 0.5).abs() < 1e-6 && (centre.im - 0.25).abs() < 1e-6);
+        let corner = basis.at(0.0, 0.0);
+        assert!((corner.re + 1.0).abs() < 1e-6 && corner.im.abs() < 1e-6);
+
+        // Turned a quarter, a step right on screen is a step up in the plane.
+        m.rotation = std::f64::consts::FRAC_PI_2;
+        let basis = m.view_basis(200.0, 100.0);
+        let step = basis.at(150.0, 50.0) - basis.at(100.0, 50.0);
+        assert!(step.re.abs() < 1e-6 && (step.im - 0.25).abs() < 1e-6);
+    }
+
+    /// The perturbation basis is the view's map measured from the reference and
+    /// scaled down by `2^k`, rotation and all.
+    #[test]
+    fn perturbation_basis_is_the_view_relative_to_the_reference() {
+        let mut m = view(SEAHORSE, 1e-6, 64, 48, 500);
+        m.rotation = 0.3;
+        m.update_perturbation_state();
+        assert!(m.perturbation_active);
+        let basis = m.perturbation_basis(64.0, 48.0);
+        let scale = 2f64.powi(basis.scale_exponent);
+        for (x, y) in [(0.5f32, 0.5f32), (32.0, 24.0), (63.5, 47.5)] {
+            let along = (
+                (x as f64 / 64.0 * 2.0 - 1.0) * m.zoom.x,
+                (y as f64 / 48.0 * 2.0 - 1.0) * m.zoom.y,
+            );
+            let (re, im) = m.view_to_plane(along);
+            let expected = [(re - m.reference_offset.0) / scale, (im - m.reference_offset.1) / scale];
+            let d = basis.at(x, y);
+            for axis in 0..2 {
+                assert!(
+                    (d[axis] as f64 - expected[axis]).abs() < 1e-5 * expected[axis].abs().max(1.0),
+                    "pixel ({x}, {y}) axis {axis}: {} vs {}",
+                    d[axis],
+                    expected[axis]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn probe_finds_structure_and_nothing_inside_the_set() {
+        let m = Mandelbrot::default();
+        let probe = m.probe(24, (0.0, 0.0)).unwrap();
+        assert!(probe.focus.0.abs() <= PROBE_EXTENT && probe.focus.1.abs() <= PROBE_EXTENT);
+        assert!(probe.deep > 0 && (0.0..1.0).contains(&probe.capped));
+
+        // Deep inside the main cardioid nothing escapes at all.
+        assert!(view((-0.1, 0.1), 1e-3, 64, 64, 200).probe(24, (0.0, 0.0)).is_none());
+
+        // Far outside, everything escapes at once: no variation to steer by,
+        // so the probe keeps the aim it was given.
+        let flat = view((300.0, 0.0), 1e-3, 64, 64, 200).probe(24, (0.1, -0.2)).unwrap();
+        assert_eq!(flat.focus, (0.1, -0.2));
+        assert_eq!(flat.capped, 0.0);
+
+        // A deep view is probed through its reference.
+        let mut deep = view(SEAHORSE, 1e-7, 64, 64, 1000);
+        deep.update_perturbation_state();
+        assert!(deep.perturbation_active);
+        assert!(deep.probe(24, (0.0, 0.0)).is_some());
+    }
+
+    #[test]
+    fn zoom_toward_keeps_the_point_under_the_cursor() {
+        for rotation in [0.0, 0.7] {
+            let mut m = view((-0.5, 0.1), 0.5, 200, 100, 100);
+            m.rotation = rotation;
+            let before = m.view_basis(200.0, 100.0).at(150.0, 20.0);
+            m.zoom_toward(150.0 / 200.0, 20.0 / 100.0, 0.5);
+            let after = m.view_basis(200.0, 100.0).at(150.0, 20.0);
+            assert!(
+                (before - after).norm() < 1e-5,
+                "rotation {rotation}: {before} moved to {after}"
+            );
+            assert_eq!(m.zoom.x, 0.25);
+        }
+    }
+
+    #[test]
+    fn zoom_recentres_on_the_pixel() {
+        let mut m = view((-0.5, 0.0), 1.0, 100, 100, 100);
+        let target = m.view_basis(100.0, 100.0).at(25.0, 75.0);
+        m.zoom(25.0, 75.0, 0.5);
+        assert!((m.position.x - target.re).abs() < 1e-6 && (m.position.y - target.im).abs() < 1e-6);
+        assert_eq!(m.zoom.x, 0.5);
+
+        // At depth the high-precision centre moves by the same offset, which
+        // only the difference taken in high precision can resolve.
+        let mut deep = view(SEAHORSE, 1e-12, 100, 100, 100);
+        let before = deep.high_precision_position.clone().unwrap();
+        deep.zoom(75.0, 50.0, 0.5);
+        let [dx, dy] = to_f64_parts(&(deep.high_precision_position.as_ref().unwrap() - &before));
+        assert!(
+            (dx - 0.5e-12).abs() < 1e-24 && dy.abs() < 1e-24,
+            "moved by ({dx}, {dy})"
+        );
+    }
+
+    #[test]
+    fn the_budget_follows_the_detail_the_view_shows() {
+        // The centre of the main cardioid is superattracting: its derivative
+        // never grows, so no budget would show more, and the budget holds.
+        let still = view((0.0, 0.0), 1e-3, 64, 64, 500);
+        assert_eq!(still.suggested_max_iterations(64.0), 500);
+
+        // Outside the set the centre escapes at once: a huge budget is shed.
+        let mut outside = view((0.5, 0.5), 1e-3, 64, 64, 1 << 20);
+        let shed = outside.suggested_max_iterations(64.0);
+        assert!(shed < 1000, "{shed}");
+        // And at what it asked for, it holds.
+        outside.max_iterations = shed;
+        assert_eq!(outside.suggested_max_iterations(64.0), shed);
+
+        // Deep on the boundary a short budget is raised, four times at most:
+        // the reference's derivative was still climbing when it ran out.
+        let mut deep = view(SEAHORSE, 1e-12, 64, 64, 1000);
+        deep.update_perturbation_state();
+        let raised = deep.suggested_max_iterations(64.0);
+        assert!(raised > 1000 + 1000 / 8 && raised <= 4000, "{raised}");
+    }
+
+    #[test]
+    fn renders_paint_the_interior_black_and_the_exterior_in_colour() {
+        for rendering in [Rendering::Smooth, Rendering::Fast] {
+            let mut m = view((-0.5, 0.0), 1.5, 64, 48, 200);
+            m.rendering = rendering;
+            let mut pixels = vec![0u8; 64 * 48 * 4];
+            m.render(&mut pixels);
+            // The view centre is inside the cardioid, the corner far outside.
+            assert_eq!(rgba(&pixels, 64, 32, 24), [0, 0, 0, 0xFF], "{rendering}");
+            assert_ne!(rgba(&pixels, 64, 0, 0), [0, 0, 0, 0xFF], "{rendering}");
+        }
+    }
+
+    /// Fast quality traces boundaries and fills between them; it has to agree
+    /// with Smooth, which iterates every pixel, on which pixels are inside.
+    #[test]
+    fn fast_and_smooth_agree_on_the_interior() {
+        let mut fast = view((-0.6, 0.0), 1.4, 160, 120, 300);
+        fast.rendering = Rendering::Fast;
+        let smooth = Mandelbrot {
+            rendering: Rendering::Smooth,
+            ..fast.clone()
+        };
+        let (mut a, mut b) = (vec![0u8; 160 * 120 * 4], vec![0u8; 160 * 120 * 4]);
+        fast.render(&mut a);
+        smooth.render(&mut b);
+        let black = |p: &[u8]| p == [0, 0, 0, 0xFF];
+        let disagree = a
+            .chunks(4)
+            .zip(b.chunks(4))
+            .filter(|(x, y)| black(x) != black(y))
+            .count();
+        assert!(disagree * 200 < 160 * 120, "{disagree} pixels disagree");
+    }
+
+    /// The whole perturbed path — reference search, basis, BLA, rebasing —
+    /// against plain f64 iteration of each pixel's own c.
+    #[test]
+    fn perturbation_agrees_with_direct_iteration_in_f64() {
+        let mut m = view(SEAHORSE, 2e-6, 48, 36, 1000);
+        m.update_perturbation_state();
+        assert!(m.perturbation_active);
+        let sampler = m.sampler_for((m.zoom.x, m.zoom.y), 48.0, 36.0);
+        let mut agree = 0;
+        for index in 0..48 * 36 {
+            let (x, y) = pixel_centre(index, 48);
+            let c = (
+                SEAHORSE.0 + (x as f64 / 48.0 * 2.0 - 1.0) * m.zoom.x,
+                SEAHORSE.1 + (y as f64 / 36.0 * 2.0 - 1.0) * m.zoom.y,
+            );
+            let direct = test_orbit_f64(c.0, c.1, 1000, m.bailout as f64);
+            let (_, perturbed) = m.sample(&sampler, x, y);
+            agree += (direct.abs_diff(perturbed) <= 1) as usize;
+        }
+        assert!(agree * 100 >= 48 * 36 * 95, "{agree} of {} agree", 48 * 36);
+    }
+
+    #[test]
+    fn the_smooth_lut_samples_like_a_linear_filtered_texture() {
+        let m = Mandelbrot::default();
+        let lut = m.build_smooth_lut();
+        assert_eq!(lut.len(), COLORING_LUT_SIZE);
+        let bytes = m.coloring_lut();
+        // The ends land on the first and last texels.
+        assert_eq!(Mandelbrot::sample_lut(&lut, 0.0), bytes[0]);
+        assert_eq!(Mandelbrot::sample_lut(&lut, 1.0), bytes[COLORING_LUT_SIZE - 1]);
+        // A texel's centre gives that texel back.
+        let texel = 1000;
+        let s = (texel as f32 + 0.5) / COLORING_LUT_SIZE as f32;
+        assert_eq!(Mandelbrot::sample_lut(&lut, s), bytes[texel]);
+    }
+
+    #[test]
+    fn each_colouring_and_palette_has_its_own_colours() {
+        let mut m = Mandelbrot::default();
+        let lch = m.coloring_lut();
+        m.coloring = Coloring::Palette;
+        let palettes: Vec<_> = (0..m.palettes().len())
+            .map(|i| {
+                m.selected_palette = i;
+                m.coloring_lut()
+            })
+            .collect();
+        assert_eq!(palettes.len(), 3);
+        assert!(palettes.iter().all(|p| *p != lch));
+        assert!(palettes[0] != palettes[1] && palettes[1] != palettes[2]);
+    }
+
+    #[test]
+    fn iterate_catches_cycles_the_interior_test_misses() {
+        let m = Mandelbrot {
+            max_iterations: 100_000,
+            ..Default::default()
+        };
+        // The centre of the period-3 bulb: outside the cardioid and the
+        // period-2 disc, so only cycle detection can call it inside.
+        let c = Complex32::new(-0.122_561_17, 0.744_861_8);
+        assert!(!Mandelbrot::is_interior(&c));
+        assert_eq!(m.iterate(&c).1, 100_000);
+        assert!(m.iterate(&Complex32::new(0.5, 0.5)).1 < 10);
+    }
+
+    #[test]
+    fn reset_view_returns_to_the_default_view() {
+        let mut m = view(SEAHORSE, 1e-12, 64, 48, 777);
+        m.rotation = 1.0;
+        m.update_perturbation_state();
+        assert!(m.active_orbit().is_some());
+        m.reset_view();
+        let defaults = Mandelbrot::default();
+        assert_eq!((m.position.x, m.position.y), (defaults.position.x, defaults.position.y));
+        assert_eq!((m.zoom.x, m.zoom.y), (2.0, 1.5));
+        assert_eq!(m.rotation, 0.0);
+        assert!(m.high_precision_position.is_none() && m.active_orbit().is_none());
+        // The iteration cap is not the view's to reset.
+        assert_eq!(m.max_iterations, 777);
+    }
+
+    #[test]
+    fn follow_takes_the_view_but_keeps_its_own_aspect() {
+        let mut leader = view(SEAHORSE, 1e-12, 100, 100, 777);
+        leader.rotation = 0.5;
+        let mut follower = Mandelbrot::default();
+        follower.set_resolution(200, 100);
+        follower.follow(&leader);
+        assert_eq!(
+            (follower.position.x, follower.position.y),
+            (leader.position.x, leader.position.y)
+        );
+        assert_eq!(follower.high_precision_position, leader.high_precision_position);
+        assert_eq!((follower.zoom.x, follower.zoom.y), (leader.zoom.x, leader.zoom.x * 0.5));
+        assert_eq!((follower.rotation, follower.max_iterations), (0.5, 777));
+    }
+
+    /// A follower takes the reference it is offered when it fits its frame.
+    #[test]
+    fn a_follower_draws_with_the_leaders_reference() {
+        let mut leader = view(SEAHORSE, 1e-12, 64, 64, 2000);
+        leader.update_perturbation_state();
+        let mut follower = Mandelbrot::default();
+        follower.set_resolution(64, 64);
+        follower.follow(&leader);
+        follower.offer_reference(leader.active_orbit().unwrap());
+        follower.update_perturbation_state();
+        assert!(Arc::ptr_eq(
+            follower.active_orbit().unwrap(),
+            leader.active_orbit().unwrap()
+        ));
+        assert_eq!(follower.reference_offset, leader.reference_offset);
+    }
+
+    #[test]
+    fn replace_reference_searches_again() {
+        let mut m = view(SEAHORSE, 1e-12, 64, 48, 2000);
+        m.update_perturbation_state();
+        let first = m.active_orbit().unwrap().clone();
+        // Nothing changed: the reference is kept.
+        m.update_perturbation_state();
+        assert!(Arc::ptr_eq(&first, m.active_orbit().unwrap()));
+        m.replace_reference();
+        m.update_perturbation_state();
+        assert!(!Arc::ptr_eq(&first, m.active_orbit().unwrap()));
+    }
+
+    #[test]
+    fn perturbation_switches_with_depth_and_widens_its_precision() {
+        let mut m = view(SEAHORSE, 1e-3, 64, 48, 300);
+        m.update_perturbation_state();
+        assert!(!m.perturbation_active && m.active_orbit().is_none());
+
+        m.set_zoom(1e-8);
+        m.update_perturbation_state();
+        assert!(m.perturbation_active);
+        let bits = m.high_precision_position.as_ref().unwrap().precision();
+
+        m.set_zoom(1e-30);
+        m.update_perturbation_state();
+        assert!(m.high_precision_position.as_ref().unwrap().precision() > bits);
+
+        // Back out of the depth it switches off, keeping the centre.
+        m.set_zoom(1e-2);
+        m.update_perturbation_state();
+        assert!(!m.perturbation_active && m.high_precision_position.is_some());
+    }
+
+    #[test]
+    fn a_wider_view_rebuilds_the_table_around_the_same_orbit() {
+        let mut m = view(SEAHORSE, 1e-20, 64, 48, 3000);
+        m.update_perturbation_state();
+        let before = m.active_orbit().unwrap().clone();
+        m.set_zoom(m.zoom.x * 1.5);
+        m.update_perturbation_state();
+        let after = m.active_orbit().unwrap();
+        assert!(!Arc::ptr_eq(&before, after), "the table should be rebuilt");
+        assert!(Arc::ptr_eq(&before.values, &after.values), "around the same orbit");
+        assert!(after.bla.max_delta > before.bla.max_delta);
+    }
+
+    /// A centre that never escapes is the best reference there is.
+    #[test]
+    fn a_centre_inside_the_set_is_its_own_reference() {
+        let mut m = view((-0.122_561_166_876_653_6, 0.744_861_766_619_744_2), 1e-9, 64, 48, 2000);
+        m.update_perturbation_state();
+        assert_eq!(m.reference_offset, (0.0, 0.0));
+        assert_eq!(m.active_orbit().unwrap().escape_iteration, 2000);
+    }
+
+    /// Both searches — f64 above a zoom of 1e-10, high precision below — keep
+    /// a reference no shorter-lived than the centre, inside the frame. The
+    /// budget is past the centre's escape at 3088, so the centre is not simply
+    /// confirmed as its own reference and the searches have to run.
+    #[test]
+    fn the_search_finds_a_reference_at_least_as_good_as_the_centre() {
+        for zoom in [1e-8, 1e-14] {
+            let mut m = view(SEAHORSE, zoom, 64, 48, 5000);
+            m.rotation = 0.4;
+            m.update_perturbation_state();
+            let hp = m.high_precision_position.clone().unwrap();
+            let centre = test_orbit_hp(&hp, 5000, m.bailout);
+            assert!(centre < 5000, "the centre has to escape for the search to run");
+            let orbit = m.active_orbit().unwrap();
+            assert!(
+                orbit.escape_iteration >= centre,
+                "zoom {zoom}: {} < {centre}",
+                orbit.escape_iteration
+            );
+            let (x, y) = m.plane_to_view(m.reference_offset);
+            assert!(x.abs() <= 0.8 * m.zoom.x * 1.000001 && y.abs() <= 0.8 * m.zoom.y * 1.000001);
+        }
+    }
+
+    #[test]
+    fn longest_lived_decides_as_a_scan_in_order_would() {
+        let candidates: Vec<(f64, f64)> = (0..40).map(|i| (i as f64, 0.0)).collect();
+        let lengths = |(x, _): (f64, f64)| [5, 9, 9, 3, 12, 12, 7][x as usize % 7];
+        // The first strict improvement wins a tie: 12 appears first at 4.
+        assert_eq!(
+            longest_lived(&candidates, (0, (0.0, 0.0)), 1000, lengths),
+            (12, (4.0, 0.0))
+        );
+        // Nothing beats a strong incumbent.
+        assert_eq!(
+            longest_lived(&candidates, (20, (-1.0, -1.0)), 1000, lengths),
+            (20, (-1.0, -1.0))
+        );
+        // The first to reach the cap ends the search.
+        assert_eq!(longest_lived(&candidates, (0, (0.0, 0.0)), 9, lengths), (9, (1.0, 0.0)));
+        // Even past the first batch.
+        let late = |(x, _): (f64, f64)| if x as usize == 35 { 50 } else { 1 };
+        assert_eq!(longest_lived(&candidates, (0, (0.0, 0.0)), 50, late), (50, (35.0, 0.0)));
+    }
+
+    #[test]
+    fn a_dump_round_trips_and_old_dumps_still_load() {
+        let mut m = view(SEAHORSE, 1e-12, 64, 48, 1234);
+        m.rotation = 0.25;
+        m.coloring = Coloring::Palette;
+        m.selected_palette = 2;
+        m.update_perturbation_state();
+        let loaded = Mandelbrot::load_state(&serde_json::to_string(&m).unwrap()).unwrap();
+        assert_eq!((loaded.position.x, loaded.position.y), (m.position.x, m.position.y));
+        assert_eq!(
+            (loaded.zoom.x, loaded.zoom.y, loaded.rotation),
+            (m.zoom.x, m.zoom.y, m.rotation)
+        );
+        assert_eq!((loaded.max_iterations, loaded.selected_palette), (1234, 2));
+        assert_eq!(loaded.high_precision_position, m.high_precision_position);
+        // Derived state is rebuilt, not loaded.
+        assert!(!loaded.perturbation_active && loaded.active_orbit().is_none());
+        assert_eq!(loaded.palettes().len(), 3);
+
+        // An old dump: fields it carried that are gone are ignored, fields it
+        // lacks take their defaults, and a palette that no longer exists clamps.
+        let old = r#"{"width": 640, "height": 360, "position": {"x": -0.5, "y": 0.0},
+            "zoom": {"x": 2.0, "y": 1.125}, "selected_palette": 9,
+            "perturbation_dirty": true, "reference_point": null}"#;
+        let loaded = Mandelbrot::load_state(old).unwrap();
+        assert_eq!((loaded.width, loaded.selected_palette, loaded.rotation), (640, 0, 0.0));
+        assert_eq!(loaded.max_iterations, Mandelbrot::default().max_iterations);
+        assert!(Mandelbrot::load_state("not json").is_err());
+    }
 }

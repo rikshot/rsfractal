@@ -1,0 +1,15 @@
+# cargo-nextest configuration. Every test runs in its own process, so the GPU
+# tests each get a fresh device and none can leave state behind for another.
+
+[profile.default]
+# The reference-search and deep-zoom tests take a second or two in debug
+# builds; anything past this is worth hearing about.
+slow-timeout = { period = "30s", terminate-after = 4 }
+# Show every failure, not just the first.
+fail-fast = false
+
+[profile.ci]
+# Retry once before calling a GPU test flaky: a busy or throttled GPU can
+# stall a device request.
+retries = 1
+failure-output = "immediate-final"

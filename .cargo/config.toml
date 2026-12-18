@@ -18,3 +18,9 @@ rustflags = [
 
 [unstable]
 build-std = ["panic_abort", "std"]
+
+# Tests run under cargo-nextest; coverage under cargo-llvm-cov, through it:
+#   cargo cov          a summary per file
+#   cargo cov --html   a browsable report in target/llvm-cov/html
+[alias]
+cov = "llvm-cov nextest"

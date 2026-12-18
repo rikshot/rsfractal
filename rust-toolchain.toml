@@ -4,4 +4,5 @@
 #   cargo +nightly build -p rsfractal-wasm --target wasm32-unknown-unknown
 [toolchain]
 channel = "stable"
-components = ["rustfmt", "clippy"]
+# llvm-tools is what cargo-llvm-cov measures coverage with.
+components = ["rustfmt", "clippy", "llvm-tools"]

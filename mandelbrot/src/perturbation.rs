@@ -1169,6 +1169,143 @@ mod tests {
         }
     }
 
+    /// The stored orbit and the f64 orbit of the same `c` answer the budget
+    /// question the same way: the deep path reads its reference, the shallow
+    /// one iterates the centre itself. To within a step: the stored orbit keeps
+    /// 24-bit mantissas, so its derivative can cross the target one later.
+    #[test]
+    fn detail_from_the_stored_orbit_matches_detail_from_f64() {
+        for (c, max, spacing) in [
+            ((0.3, 0.5), 500, 3e-6),
+            ((-0.5, 0.0), 500, 3e-6),
+            ((0.0, 0.0), 300, 3e-6),
+            ((-0.75, 0.05), 200, 3e-6),
+            ((-0.75, 0.05), 200, 3e-14),
+        ] {
+            let orbit = compute_reference_orbit(&complex_from_f64(c.0, c.1, 128), max, 65536.0, 1e-4);
+            let stored = orbit.iterations_for_detail(spacing, 65536.0);
+            let direct = detail_iterations_f64([c.0, c.1], max, spacing, 65536.0);
+            let close = |a: usize, b: usize| a.abs_diff(b) <= 1 + a / 100;
+            assert!(
+                match (stored, direct) {
+                    (DetailIterations::Sufficient(a), DetailIterations::Sufficient(b))
+                    | (DetailIterations::Truncated(a), DetailIterations::Truncated(b)) => close(a, b),
+                    (a, b) => a == b,
+                },
+                "c {c:?} at {spacing:e}: stored {stored:?}, direct {direct:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn detail_names_all_three_cases() {
+        let detail = |c: (f64, f64), max, spacing| detail_iterations_f64([c.0, c.1], max, spacing, 65536.0);
+        // Escapes before the bands get finer than a pixel: its escape is the answer.
+        let escape = test_orbit_f64(2.0, 2.0, 500, 65536.0);
+        assert_eq!(detail((2.0, 2.0), 500, 3e-6), DetailIterations::Sufficient(escape));
+        // Superattracting: the derivative never grows.
+        assert_eq!(detail((0.0, 0.0), 300, 3e-6), DetailIterations::Bounded);
+        // Bounded long enough for the bands around it to pass a coarse pixel:
+        // the derivative answers before the orbit escapes, at 3088.
+        let near = (-0.743643887037151, 0.131825904205330);
+        assert!(matches!(detail(near, 5000, 3e-6), DetailIterations::Sufficient(n) if n < 3088));
+        // On the boundary and deep, cut short while the derivative was still
+        // climbing: more is needed than was run. (This point escapes at 3088.)
+        let seahorse = (-0.743643887037151, 0.131825904205330);
+        assert!(matches!(detail(seahorse, 1000, 3e-14), DetailIterations::Truncated(n) if n > 1000));
+        // No spacing, nothing to size against.
+        assert_eq!(
+            detail_iterations_f64([0.3, 0.5], 10, 0.0, 65536.0),
+            DetailIterations::Bounded
+        );
+        let orbit = make_orbit(0.3, 0.5, 50, 0.01);
+        assert_eq!(orbit.iterations_for_detail(f64::NAN, 4.0), DetailIterations::Bounded);
+    }
+
+    #[test]
+    fn the_detail_profile_is_built_once_and_shared_with_rebuilt_tables() {
+        let orbit = make_orbit(-0.75, 0.05, 400, 1e-4);
+        assert!(orbit.detail_profile.get().is_none());
+        let first = orbit.iterations_for_detail(1e-6, 4.0);
+        assert!(orbit.detail_profile.get().is_some());
+        assert_eq!(orbit.iterations_for_detail(1e-6, 4.0), first);
+
+        let wider = orbit.with_bla(1e-3);
+        assert!(Arc::ptr_eq(&orbit.values, &wider.values));
+        assert!(Arc::ptr_eq(&orbit.detail_profile, &wider.detail_profile));
+        assert_eq!(wider.bla.max_delta, 1e-3);
+        assert_eq!(
+            (wider.escape_iteration, wider.computed_max_iterations),
+            (orbit.escape_iteration, 400)
+        );
+    }
+
+    #[test]
+    fn verdict_covers_every_ending() {
+        assert_eq!(verdict(30.0, 10.0, Some(7), 8), DetailIterations::Sufficient(7));
+        assert_eq!(verdict(30.0, 10.0, None, 100), DetailIterations::Bounded);
+        // Halfway to the target after 100: about 200 in all.
+        assert_eq!(verdict(60.0, 30.0, None, 100), DetailIterations::Truncated(200));
+        // Never less than one more than was run.
+        assert_eq!(verdict(25.0, 30.0, None, 100), DetailIterations::Truncated(101));
+        // An estimate past anything representable doubles instead.
+        assert_eq!(
+            verdict(f64::INFINITY, 30.0, None, 100),
+            DetailIterations::Truncated(200)
+        );
+    }
+
+    /// A derivative too large even for its own exponent passes any target, and
+    /// the profile stops there.
+    #[test]
+    fn an_overflowing_derivative_passes_every_target() {
+        let mut derivative = Derivative::new();
+        assert_eq!(derivative.step([f64::MAX, 0.0]), 0.0);
+        assert_eq!(derivative.step([f64::MAX, 0.0]), f64::INFINITY);
+
+        let values: Vec<OrbitValue> = [[0.0, 0.0], [1e300, 0.0], [1e300, 0.0], [1e300, 0.0]]
+            .into_iter()
+            .map(split_pair)
+            .collect();
+        let profile = derivative_profile(&values);
+        assert_eq!(profile.len(), 3);
+        assert_eq!(profile[2], f64::INFINITY);
+    }
+
+    #[test]
+    fn pow2_or_zero_saturates() {
+        assert_eq!(pow2_or_zero(10), 1024.0);
+        assert_eq!(pow2_or_zero(-2000), 0.0);
+        assert_eq!(pow2_or_zero(2000), f64::INFINITY);
+    }
+
+    #[test]
+    fn the_high_precision_escape_test_matches_f64() {
+        for c in [(0.3, 0.5), (-0.75, 0.1), (0.26, 0.0), (-2.0, 0.0), (-0.1, 0.1)] {
+            let hp = test_orbit_hp(&complex_from_f64(c.0, c.1, 128), 300, 65536.0);
+            assert_eq!(hp, test_orbit_f64(c.0, c.1, 300, 65536.0), "c {c:?}");
+        }
+    }
+
+    #[test]
+    fn an_orbit_too_short_to_rebase_on_draws_nothing() {
+        let orbit = make_orbit(0.3, 0.5, 0, 0.01);
+        assert!(orbit.values.len() < 2);
+        assert_eq!(iterate(&orbit, 1e-3, 1e-3, 0.01, 100, 4.0), (0.0, 100));
+    }
+
+    #[test]
+    fn the_table_accessors_describe_its_levels() {
+        let orbit = make_orbit(-0.75, 0.1, 1000, 1e-24);
+        let table = &orbit.bla;
+        assert!(table.levels() > 1);
+        let entries: usize = (0..table.levels()).map(|level| table.level0() >> level).sum();
+        assert_eq!(table.coefficients().len(), entries);
+        assert_eq!(table.radii().len(), entries);
+        // An index past a level's entries finds no run.
+        assert!(table.lookup(2 * table.level0(), 0.0, 0, usize::MAX).is_none());
+    }
+
     #[test]
     fn scaled_radius_saturates_the_value_not_the_exponent() {
         // At k = -200 a radius of 1e-40 is 1e-40 · 2^200 ≈ 1.6e20 in scaled units:
