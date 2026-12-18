@@ -1,8 +1,8 @@
 use std::sync::{Arc, Weak};
 
+use egui_wgpu::wgpu::{self, util::DeviceExt};
 use rsfractal_mandelbrot::mandelbrot::{COLORING_LUT_SIZE, Coloring, Mandelbrot};
 use rsfractal_mandelbrot::perturbation::{OrbitValue, ReferenceOrbit};
-use wgpu::{self, util::DeviceExt};
 
 /// The format every fractal target is rendered in — the offscreen texture, the
 /// image a dump reads back, the CPU path's upload. Fixed rather than the

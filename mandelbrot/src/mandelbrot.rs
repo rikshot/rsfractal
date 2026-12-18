@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use colorgrad::{CatmullRomGradient, Color, Gradient, GradientBuilder};
-use num::complex::Complex32;
+use num_complex::Complex32;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use strum::{Display, EnumIter, EnumString};

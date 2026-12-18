@@ -2,6 +2,7 @@ use std::sync::{Arc, Weak};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
+use egui_wgpu::wgpu;
 use num_complex::Complex64;
 use renderer::{FractalCallback, FractalResources, Frame, FrameContent, MandelbrotRenderer, Uniforms};
 use rsfractal_mandelbrot::mandelbrot::{Coloring, MIN_ZOOM, Mandelbrot, Rendering};

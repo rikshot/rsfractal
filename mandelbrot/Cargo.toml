@@ -10,15 +10,15 @@ repository.workspace = true
 license.workspace = true
 
 [dependencies]
-num = "*"
+num-complex = "*"
 rayon = "*"
-colorgrad = { version = "*", features = ["lab"] }
+colorgrad = "*"
 serde = { version = "*", features = ["derive"] }
 image = { version = "*", default-features = false, features = [
     "png",
 ], optional = true }
 strum = { version = "*", features = ["derive"] }
-dashu = { version = "*", features = ["serde"] }
+dashu = { version = "*", default-features = false, features = ["std", "serde"] }
 serde_json = "*"
 
 [dev-dependencies]

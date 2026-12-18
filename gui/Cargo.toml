@@ -12,8 +12,10 @@ license.workspace = true
 [dependencies]
 rsfractal-mandelbrot = { path = "../mandelbrot" }
 winit = "*"
-wgpu = "*"
-egui = "*"
+# egui 0.37 stopped bundling its fonts by default; the panel needs them.
+egui = { version = "*", features = ["default_fonts"] }
+# wgpu comes through egui-wgpu's re-export, so the two can never be different
+# versions: a second wgpu would not share a Device with egui's renderer.
 egui-wgpu = "*"
 egui-winit = "*"
 num-complex = "*"
