@@ -4,9 +4,11 @@
 <head>
     <meta charset="utf-8" />
     <title>rsfractal</title>
+    <!-- None, said so that the browser does not ask for one. -->
+    <link rel="icon" href="data:," />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <!--
-        The renders run on WebAssembly threads, which need a cross-origin
+        The app runs on WebAssembly threads, which need a cross-origin
         isolated page. A host that cannot send the headers for it, such as a
         plain static file server, gets them from coi-serviceworker.js: it installs itself
         and reloads the page once. It has to be a classic script, ahead of
@@ -28,15 +30,52 @@
     </script>
     <script src="coi-serviceworker.js"></script>
     <link data-trunk rel="copy-file" href="coi-serviceworker.js" />
-    <link data-trunk rel="tailwind-css" href="index.css" />
     <link data-trunk
         rel="rust"
         data-wasm-opt="4"
-        data-wasm-opt-params="--gufa -O4 --converge"
-        data-weak-refs="true"
-        data-reference-types="true"
         data-initializer="initializer.js"
         data-wasm-no-import />
+    <style>
+        html,
+        body {
+            margin: 0;
+            height: 100%;
+            overflow: hidden;
+            background: black;
+        }
+
+        #view {
+            display: block;
+            width: 100%;
+            height: 100%;
+            /* Drags and pinches are the app's, not the browser's. */
+            touch-action: none;
+        }
+
+        #message {
+            position: fixed;
+            inset: 0 0 auto;
+            margin: 0;
+            padding: 1rem;
+            background: #400;
+            color: white;
+            font-family: sans-serif;
+        }
+    </style>
 </head>
+
+<body>
+    <canvas id="view"></canvas>
+    <!--
+        What stops the app, where there is no app to say it: to begin with, what
+        keeps it from starting on a page that is not cross-origin isolated, as in
+        a private window, where coi-serviceworker.js cannot run.
+    -->
+    <p id="message" role="alert" hidden>
+        rsfractal runs on WebAssembly threads, which a browser allows only on a cross-origin isolated page, and it has
+        not isolated this one. The page's service worker sets that up on https or localhost, but not in a private window
+        or with service workers turned off: try a regular window.
+    </p>
+</body>
 
 </html>

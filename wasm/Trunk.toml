@@ -10,12 +10,13 @@ filehash = true
 minify = "on_release"
 
 [tools]
-# 4.0.11's standalone binary carries a code signature macOS 27 rejects:
-# the kernel kills it on launch and the build fails.
-tailwindcss = "4.3.5"
+# Left out, trunk runs whichever one is installed. index.html asks it for -O4
+# alone: measured, the passes that used to follow took a minute more for nothing,
+# and -O3 and -Os draw deep views some 5% slower.
+wasm_opt = "version_134"
 
 [watch]
-watch = ["../mandelbrot", "src", "index.html", "index.css", "initializer.js", "coi-serviceworker.js"]
+watch = ["../mandelbrot", "../gpu", "../viewer", "src", "index.html", "initializer.js", "coi-serviceworker.js"]
 
 [serve.headers]
 "Cross-Origin-Opener-Policy" = "same-origin"

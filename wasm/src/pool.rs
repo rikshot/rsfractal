@@ -18,7 +18,7 @@
 
 use std::io;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use js_sys::{Array, JsString, Promise};
 use rayon::{ThreadBuilder, ThreadPool, ThreadPoolBuilder};
@@ -77,9 +77,10 @@ impl Started {
         Self::new(asked, threads, failure)
     }
 
-    /// The status line's note when the pool is short of threads.
+    /// What to tell the visitor when the pool is short of threads.
     pub fn shortfall(&self) -> Option<String> {
-        (self.threads < self.asked).then(|| format!("{} of {} threads", self.threads, self.asked))
+        let why = self.failure.as_deref().unwrap_or("no reason was given");
+        (self.threads < self.asked).then(|| format!("Running on {} of {} threads: {why}.", self.threads, self.asked))
     }
 }
 
@@ -104,24 +105,26 @@ extern "C" {
 static THREADS: OnceLock<Mutex<Receiver<ThreadBuilder>>> = OnceLock::new();
 static POOL: OnceLock<ThreadPool> = OnceLock::new();
 
-/// Starts the workers and builds the pool on those that started.
-pub async fn start(asked: usize) -> Result<Started, String> {
-    let sender = queue(asked)?;
-    let main_js = MAIN_JS.with(Clone::clone);
-    let answer = JsFuture::from(start_workers(
-        wasm_bindgen::module(),
-        wasm_bindgen::memory(),
-        main_js,
-        asked,
-        WORKER_TIMEOUT_MS,
-    ))
-    .await
-    .map_err(|e| format!("The render threads did not start: {}", describe(&e)))?;
-    let answer = Array::from(&answer);
-    let started = Started::answered(asked, answer.get(0).as_f64(), answer.get(1).as_string())?;
-    build(started.threads, sender)?;
-    run_workers();
-    Ok(started)
+/// Starts the workers, which load from the call on; what it returns waits for
+/// them, and builds the pool on those that started.
+pub fn start(asked: usize) -> impl Future<Output = Result<Started, String>> {
+    let loading = queue(asked).map(|sender| {
+        let (module, memory) = (wasm_bindgen::module(), wasm_bindgen::memory());
+        let main_js = MAIN_JS.with(Clone::clone);
+        let workers = start_workers(module, memory, main_js, asked, WORKER_TIMEOUT_MS);
+        (sender, JsFuture::from(workers))
+    });
+    async move {
+        let (sender, workers) = loading?;
+        let answer = workers
+            .await
+            .map_err(|e| format!("The render threads did not start: {}", describe(&e)))?;
+        let answer = Array::from(&answer);
+        let started = Started::answered(asked, answer.get(0).as_f64(), answer.get(1).as_string())?;
+        build(started.threads, sender)?;
+        run_workers();
+        Ok(started)
+    }
 }
 
 /// Sets up the queue that up to `asked` workers take their threads from, and
@@ -149,12 +152,29 @@ fn build(threads: usize, sender: SyncSender<ThreadBuilder>) -> Result<(), String
         .build()
         .map_err(|e| format!("The render threads did not start: {e}"))?;
     POOL.set(pool)
-        .map_err(|_| "The render pool was built twice.".to_string())
+        .map_err(|_| "The render pool was built twice.".to_string())?;
+    // Only the page's thread spawns, and this is it: none is added meanwhile.
+    for job in std::mem::take(&mut *waiting()) {
+        spawn(job);
+    }
+    Ok(())
 }
 
-/// Runs `job` on the pool. False, and the job dropped, before the pool is up.
-pub fn spawn(job: impl FnOnce() + Send + 'static) -> bool {
-    POOL.get().map(|pool| pool.spawn(job)).is_some()
+type Job = Box<dyn FnOnce() + Send>;
+
+/// The jobs spawned before the pool was up.
+static WAITING: Mutex<Vec<Job>> = Mutex::new(Vec::new());
+
+fn waiting() -> MutexGuard<'static, Vec<Job>> {
+    WAITING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Runs `job` on the pool, once it is up.
+pub fn spawn(job: Job) {
+    match POOL.get() {
+        Some(pool) => pool.spawn(job),
+        None => waiting().push(job),
+    }
 }
 
 /// A worker's life once the pool is built: it takes a thread and runs it for
@@ -200,7 +220,10 @@ mod tests {
         let full = Started::new(8, 8, None).unwrap();
         assert_eq!(full.shortfall(), None);
         let short = Started::new(8, 5, Some("worker 6: its script failed to load".into())).unwrap();
-        assert_eq!(short.shortfall().as_deref(), Some("5 of 8 threads"));
+        assert_eq!(
+            short.shortfall().as_deref(),
+            Some("Running on 5 of 8 threads: worker 6: its script failed to load.")
+        );
     }
 
     #[test]
@@ -228,9 +251,11 @@ mod tests {
     /// it holds under a harness that runs tests side by side in one process.
     #[test]
     fn workers_take_the_queued_threads_and_run_the_renders() {
-        // Before the start there is no pool to run on, and no thread to take.
-        assert!(!spawn(|| unreachable!("there is no pool to run on")));
+        // Before the start there is no thread to take, and a job waits.
         rsfractal_pool_thread();
+        let (early, ran) = std::sync::mpsc::channel();
+        spawn(Box::new(move || early.send(rayon::current_num_threads()).unwrap()));
+        assert!(ran.try_recv().is_err());
 
         let sender = queue(8).unwrap();
         assert!(queue(8).unwrap_err().contains("twice"));
@@ -243,11 +268,12 @@ mod tests {
         let mut reached = POOL.get().unwrap().broadcast(|thread| thread.index());
         reached.sort();
         assert_eq!(reached, [0, 1, 2]);
+        assert_eq!(ran.recv(), Ok(3));
 
         let (done, finished) = std::sync::mpsc::channel();
         for job in 0..6 {
             let done = done.clone();
-            assert!(spawn(move || {
+            spawn(Box::new(move || {
                 let thread = rayon::current_thread_index();
                 done.send((job, thread, rayon::current_num_threads())).unwrap();
             }));

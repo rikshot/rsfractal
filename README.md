@@ -1,34 +1,38 @@
 # Rusty fractals
 
-Explore the mandelbrot set in your browser using Rust, WebAssembly and WebWorkers,
-or natively on the GPU. Deep views are drawn by perturbation around a
+Explore the mandelbrot set on the GPU, natively or in your browser, using Rust,
+wgpu and WebAssembly. Deep views are drawn by perturbation around a
 high-precision reference orbit, down to a half-width of 1e-300 (see
 [Deep zoom](#deep-zoom)), and coloured by a choice of palettes and mappings,
 stripes and shading (see [Colouring](#colouring)).
 
 - `mandelbrot/` — the library: the view and its colouring, the CPU renderers,
   the reference orbit and perturbation, and the benchmark flight.
-- `gui/` — `rsfractal-gui`, the native viewer (winit, wgpu, egui), drawing on the
-  GPU or the CPU, with headless modes for re-rendering and benchmarking.
-- `wasm/` — the web app (leptos), drawing on the CPU across a pool of web workers.
+- `gpu/` — `rsfractal-gpu`, the same renderer on the GPU (wgpu) and its shaders:
+  whole frames for the viewer, or a piece at a time without ever waiting, as a
+  web page has to.
+- `viewer/` — `rsfractal-viewer`, the viewer itself (egui): the panel, the input
+  and the frames, drawn on the GPU or the CPU, for a window or a web page.
+- `gui/` — `rsfractal-gui`, its native window (winit), with headless modes for
+  re-rendering and benchmarking.
+- `wasm/` — its web page (eframe), with links and a pool of web workers.
 - `tools/` — `rsfractal-tools`, the development tools: see
   [docs/tools.md](docs/tools.md).
 
 ## The web app
 
-Click to zoom in, shift-click to zoom out, drag to pan, scroll or pinch to zoom,
-and H hides the panel. The panel sets the resolution, the quality, the
-iteration budget and the bailout, anti-aliasing, the
-[colouring](#colouring) — palette, mapping, stripes and the distance and relief
-shading — and the rotation; colour cycling is the native viewer's alone. Fly
-flies the native viewer's benchmark zoom from the default view, the same route,
-steered on the render threads a step per frame, and reports its frames per
-second; new colours, shading or stripes leave it flying, and any other change
-to the view stops it. With anti-aliasing on (the default), a view that holds
-still is drawn again a subframe a render, each pixel sampled off its centre,
-and averaged up to the chosen samples (16 by default, at most 256); any change
-shows the plain frame at once and starts again. The refining waits while a
-pointer is down, and a frame larger than about 4K UHD stays plain.
+The web app is the [native viewer](#the-native-viewer) on a page: the same panel,
+and the same frames, drawn by the browser's GPU through WebGPU. Where a browser
+has no WebGPU, or takes the GPU away, the CPU draws on a pool of web workers,
+and WebGL shows the frames. Drag to pan, scroll or pinch to zoom, double-click
+to zoom in and shift-double-click to zoom out; H hides the panel, which starts
+out hidden on a narrow screen, with a button to bring it back.
+
+A browser forbids its page to wait, so what the window does in place is done a
+piece at a time here: a frame is cut into pieces of some 40 ms each, and the
+benchmark's steps, new references and the CPU's frames are worked out on the
+pool, while the last frame stays on show. The pictures are the window's own. A
+frame the CPU draws is refined only up to about 4K UHD.
 
 The address follows the view: its fragment is a link to it, so a copied
 address opens the same view, drawn at the opening page's own size. A new view's
@@ -58,35 +62,40 @@ range.
 
 It builds with [trunk](https://trunkrs.dev) (0.22) on nightly Rust: threads on
 wasm32 need `+atomics` and `-Z build-std`, which only nightly has, and
-`wasm/rust-toolchain` selects it inside `wasm/`. Trunk fetches wasm-bindgen,
-wasm-opt and tailwindcss (4.3.5, pinned in `wasm/Trunk.toml`) itself; the
-release build's post-build hook also writes gzip and brotli copies, so it needs
-`brotli` on the path.
+`wasm/rust-toolchain` selects it inside `wasm/`. Trunk fetches wasm-bindgen
+and wasm-opt (134, pinned in `wasm/Trunk.toml`) itself; the release build's
+post-build hook also writes gzip and brotli copies, so it needs `brotli` on the
+path.
 
 ```sh
 rustup toolchain install nightly --profile minimal --component rust-src --target wasm32-unknown-unknown
-cd wasm
-cargo check --target wasm32-unknown-unknown    # a quick check
-trunk serve --release                          # http://127.0.0.1:8080, rebuilt on every change
-trunk build --release                          # into wasm/dist
+trunk -C wasm serve --release              # http://127.0.0.1:8080, rebuilt on every change
+trunk -C wasm build --release              # into wasm/dist
+node tools/browser_check.mjs chrome        # opens the build in a browser and checks it: or firefox
+cargo +nightly check -p rsfractal-wasm --target wasm32-unknown-unknown    # a quick check
 ```
 
-The renders run on WebAssembly threads, which a browser allows only on a
+All from the project's root: `-C wasm` has trunk work inside `wasm/`, where that
+nightly is picked. A `Trunk.toml` in the root would build with the root's stable
+Rust, and fail.
+
+The app runs on WebAssembly threads, which a browser allows only on a
 cross-origin isolated page. `trunk serve` isolates it with the two headers in
 `Trunk.toml` (`Cross-Origin-Opener-Policy: same-origin` and
 `Cross-Origin-Embedder-Policy: require-corp`). A host that cannot send them,
 such as a plain static file server, has `coi-serviceworker.js` add them: it
 installs itself as a service worker and reloads the page once. Service workers run only on https
 or localhost and not in private windows; there the page says why it cannot
-draw.
+start.
 
 ## The native viewer
 
 ```sh
-cargo run --release -p rsfractal-gui
+cargo run --release
 ```
 
-Drag to pan, scroll to zoom, H toggles the panel and Escape quits. The panel
+Drag to pan, scroll, pinch or double-click to zoom (with Shift, a double click
+zooms out), H toggles the panel and Escape quits. The panel
 picks the renderer (GPU or CPU), the quality on the CPU (Fast fills the black
 regions rather than iterating them, and draws the same image as Smooth),
 anti-aliasing, the [colouring](#colouring) — palette, mapping, colour cycling,
@@ -284,8 +293,8 @@ to detect.
   of its own in the native viewer, while the window goes on drawing with the
   reference it has, which stays exact unless the view has outgrown its table.
   The benchmark flight waits for each instead, so that every frame it times is
-  drawn with its own view's reference. In the web app the reference work runs
-  with the render on the worker pool, never on the page's thread.
+  drawn with its own view's reference. The web app works them out on its worker
+  pool, the flight's with each of its steps.
 - **On the GPU** the orbit and its table are storage buffers as long as the
   budget; a view whose orbit is longer than the adapter can bind is drawn on the
   CPU instead.
@@ -297,22 +306,21 @@ with [cargo-llvm-cov](https://github.com/taiki-e/cargo-llvm-cov) through it:
 
 ```sh
 cargo install --locked cargo-nextest cargo-llvm-cov
-cargo nextest run       # mandelbrot, gui, and the web app's logic, natively
+cargo tests             # every crate's, the web app's logic natively too
 cargo cov               # coverage, a summary per file
 cargo cov --html        # a browsable report in target/llvm-cov/html
 ```
 
 The toolchain file pulls in `llvm-tools`, which cargo-llvm-cov needs.
 
-The GUI's renderer tests draw on a real GPU — headless, through wgpu, with no
+The GPU renderer's tests draw on a real one — headless, through wgpu, with no
 window — and need an adapter to run. The control panel is tested with
 [egui_kittest](https://docs.rs/egui_kittest), which drives it through its
-accessibility tree. The web app's logic is tested natively too, and its panel
-is rendered to HTML there (through tachys's server-side rendering, a dev
-dependency) and checked. What is left to be exercised by running the apps is
-their shells: the winit event loop in `gui/src/main.rs`, and the browser wiring
-in `wasm/src/main.rs` and `wasm/src/pool.rs` — DOM events, the canvas, the
-address and the web workers.
+accessibility tree, and so are the web page's frames, with threads standing in
+for its workers. What is left to be exercised by running the apps is their
+shells: the winit event loop in `gui/src/main.rs`, and the browser wiring in
+`wasm/src/page.rs` and `wasm/src/pool.js`, which `tools/browser_check.mjs` runs
+in a headless Chrome or Firefox.
 
 ## Regression renders
 
@@ -416,17 +424,17 @@ explicit `fma`, so:
   `float::fma` on the CPU, `fma()` in WGSL — nested the same way on both sides.
 - No library division, `sqrt`, `log`, `exp` or `pow` on anything that reaches a
   pixel. `mandelbrot/src/float.rs` has `log2`, `exp2` and `pow` built from fmas,
-  with their WGSL twins in `gui/src/common.wgsl`; or the CPU computes the value
+  with their WGSL twins in `gpu/src/common.wgsl`; or the CPU computes the value
   and hands it to the shader.
 - Subnormals are zero on the GPU: `float::flush` wherever the CPU could make one
   that matters.
 
 The rules in full are at the top of
 [`mandelbrot/src/float.rs`](mandelbrot/src/float.rs), and the headers of
-[`common.wgsl`](gui/src/common.wgsl),
-[`mandelbrot.wgsl`](gui/src/mandelbrot.wgsl) and
-[`perturbation.wgsl`](gui/src/perturbation.wgsl) point back to them. The exact
-GPU tests in `gui/src/renderer.rs` enforce them by drawing views on both and
+[`common.wgsl`](gpu/src/common.wgsl),
+[`mandelbrot.wgsl`](gpu/src/mandelbrot.wgsl) and
+[`perturbation.wgsl`](gpu/src/perturbation.wgsl) point back to them. The exact
+GPU tests in `gpu/src/renderer.rs` enforce them by drawing views on both and
 requiring the same bytes, with no tolerance:
 `the_gpu_draws_what_the_cpu_draws`,
 `every_quality_and_colouring_draws_alike_on_both` (which allows Fast only its
@@ -442,4 +450,4 @@ beside those builds to be matched.
 
 Shaders have one more rule: they are compiled without wgpu's guard against
 endless loops, so every loop must count up to a bound on its own (the SAFETY
-note at `fractal_module` in `gui/src/renderer.rs`).
+note at `fractal_module` in `gpu/src/renderer.rs`).

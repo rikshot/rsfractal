@@ -11,31 +11,31 @@ license.workspace = true
 
 [dependencies]
 rsfractal-mandelbrot = { path = "../mandelbrot" }
-# The page's thread hands renders to the pool, which takes rayon's locks, and a
+# The page's thread hands work to the pool, which takes rayon's locks, and a
 # browser traps a wait on the page's thread: with this they spin there instead.
 rayon = { version = "*", features = ["web_spin_lock"] }
-wasm-bindgen = { version = "*", features = ["enable-interning"] }
+wasm-bindgen = "*"
 wasm-bindgen-futures = "*"
 js-sys = "*"
-leptos = { version = "*", features = ["csr"] }
-console_error_panic_hook = "*"
-futures = { version = "*", default-features = false }
-strum = { version = "*", features = ["derive"] }
-# The exact centres of two deep views are subtracted to tell them apart, and
-# written to links in hexadecimal.
+# The exact centre of a deep view, written to links in hexadecimal.
 dashu = { version = "*", default-features = false, features = ["std"] }
 # Views saved and loaded as the native viewer's debug dumps.
 serde_json = "*"
 
-[dependencies.web-sys]
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+rsfractal-gpu = { path = "../gpu" }
+rsfractal-viewer = { path = "../viewer" }
+# glow, WebGL, shows the CPU's frames in a browser without WebGPU.
+eframe = { version = "*", default-features = false, features = ["glow", "wgpu_no_default_features"] }
+log = "*"
+web-time = "*"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies.web-sys]
 version = "*"
 features = [
     "Blob",
     "BlobPropertyBag",
-    "CanvasRenderingContext2d",
-    "ContextAttributes2d",
     "Document",
-    "DomRect",
     "Element",
     "File",
     "FileList",
@@ -43,20 +43,9 @@ features = [
     "HtmlAnchorElement",
     "HtmlCanvasElement",
     "HtmlInputElement",
-    "ImageData",
-    "KeyboardEvent",
     "Location",
-    "MediaQueryList",
-    "MouseEvent",
     "Navigator",
-    "PointerEvent",
+    "Performance",
     "Url",
-    "WheelEvent",
     "Window",
 ]
-
-# The native tests render the panel to HTML, which takes tachys's server-side
-# rendering: leptos's `ssr` would bring a server along with it. The page itself
-# only ever renders in the browser.
-[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-tachys = { version = "*", features = ["ssr"] }

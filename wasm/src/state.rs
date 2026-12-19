@@ -13,16 +13,19 @@
 //! every digit of a longer one takes dashu's decimal-to-binary conversion,
 //! which would add a tenth to the page's download.
 
+use std::ops::RangeInclusive;
 use std::str::FromStr;
 
 use dashu::complex::CBig;
 use dashu::float::FBig;
-use rsfractal_mandelbrot::antialias::DEFAULT_SAMPLES;
-use rsfractal_mandelbrot::mandelbrot::{Coloring, Mandelbrot, Mapping, Rendering};
-use rsfractal_mandelbrot::shading::Shading;
+use rsfractal_mandelbrot::antialias::{DEFAULT_SAMPLES, MAX_SAMPLES};
+use rsfractal_mandelbrot::mandelbrot::{
+    BAILOUT_RANGE, Coloring, DENSITY_RANGE, EXPONENT_RANGE, MAX_ITERATIONS, Mandelbrot, Mapping, PERIOD_RANGE,
+    Rendering, turned,
+};
+use rsfractal_mandelbrot::shading::{LIGHT_HEIGHT_RANGE, SPECULAR_RANGE, Shading};
+use rsfractal_mandelbrot::stripes::{STRIPE_DENSITY_RANGE, STRIPE_MEMORY_RANGE};
 use rsfractal_mandelbrot::vector::Vector;
-
-use crate::input;
 
 /// The link to a view: the fragment, without its `#`.
 pub fn to_link(m: &Mandelbrot) -> String {
@@ -122,37 +125,45 @@ pub fn from_link(fragment: &str) -> Result<Option<Mandelbrot>, String> {
             "im" => centre.1 = Some(Coordinate::parse(value).ok_or_else(bad)?),
             "zoom" => m.zoom.x = number(value).filter(|z| *z > 0.0).ok_or_else(bad)?,
             "rot" => m.rotation = number(value).ok_or_else(bad)?,
-            "iter" => m.max_iterations = input::iterations(value).ok_or_else(bad)?,
+            "iter" => {
+                m.max_iterations = whole(value, 1..=MAX_ITERATIONS as u32)
+                    .map(|n| n as usize)
+                    .ok_or_else(bad)?
+            }
             "render" => m.rendering = Rendering::from_str(value).map_err(|_| bad())?,
             "color" => m.coloring = Coloring::from_str(value).map_err(|_| bad())?,
             "palette" => m.selected_palette = value.parse().map_err(|_| bad())?,
             "exp" => {
-                m.exponent = input::exponent(value).ok_or_else(bad)?;
+                m.exponent = within(value, EXPONENT_RANGE).ok_or_else(bad)?;
                 exponent = true;
             }
             "map" => {
                 m.mapping = Mapping::from_str(value).map_err(|_| bad())?;
                 mapped = true;
             }
-            "density" => m.density = input::density(value).ok_or_else(bad)?,
-            "phase" => m.phase = input::phase(value).ok_or_else(bad)?,
-            "period" => m.period = input::period(value).ok_or_else(bad)?,
+            "density" => m.density = within(value, DENSITY_RANGE).ok_or_else(bad)?,
+            "phase" => m.phase = wrapped(value, 1.0).ok_or_else(bad)?,
+            "period" => m.period = whole(value, PERIOD_RANGE).ok_or_else(bad)?,
             "rev" => m.reverse = flag(value).ok_or_else(bad)?,
             "stripes" => {
-                m.stripes.density = input::stripe_density(value).ok_or_else(bad)?;
+                m.stripes.density = whole(value, STRIPE_DENSITY_RANGE).ok_or_else(bad)?;
                 m.stripes.enabled = true;
             }
             "distance" => m.shading.distance = flag(value).ok_or_else(bad)?,
             "relief" => m.shading.relief = flag(value).ok_or_else(bad)?,
-            "light" => m.shading.light_angle = input::light_angle(value).ok_or_else(bad)?,
-            "height" => m.shading.light_height = input::light_height(value).ok_or_else(bad)?,
-            "strength" => m.shading.relief_strength = input::relief_strength(value).ok_or_else(bad)?,
-            "highlight" => m.shading.specular = input::highlight(value).ok_or_else(bad)?,
-            "blend" => m.stripes.blend = input::stripe_blend(value).ok_or_else(bad)?,
-            "memory" => m.stripes.memory = input::stripe_memory(value).ok_or_else(bad)?,
-            "bailout" => m.bailout = input::bailout(value).ok_or_else(bad)?,
+            "light" => m.shading.light_angle = wrapped(value, 360.0).ok_or_else(bad)?,
+            "height" => m.shading.light_height = within(value, LIGHT_HEIGHT_RANGE).ok_or_else(bad)?,
+            "strength" => m.shading.relief_strength = within(value, 0.0..=1.0).ok_or_else(bad)?,
+            "highlight" => m.shading.specular = within(value, SPECULAR_RANGE).ok_or_else(bad)?,
+            "blend" => m.stripes.blend = within(value, 0.0..=1.0).ok_or_else(bad)?,
+            "memory" => m.stripes.memory = within(value, STRIPE_MEMORY_RANGE).ok_or_else(bad)?,
+            "bailout" => m.bailout = within(value, BAILOUT_RANGE).ok_or_else(bad)?,
             "aa" => m.antialiasing = flag(value).ok_or_else(bad)?,
-            "samples" => m.samples = input::samples(value).ok_or_else(bad)?,
+            "samples" => {
+                m.samples = whole(value, 1..=MAX_SAMPLES as u32)
+                    .map(|n| n as usize)
+                    .ok_or_else(bad)?
+            }
             // Someone else's fragment, or a field from a later version.
             _ => continue,
         }
@@ -240,6 +251,24 @@ fn flag(text: &str) -> Option<bool> {
     }
 }
 
+/// Any number but NaN, clamped into `range`.
+fn within(text: &str, range: RangeInclusive<f32>) -> Option<f32> {
+    let value = text.trim().parse::<f32>().ok().filter(|v| !v.is_nan())?;
+    Some(value.clamp(*range.start(), *range.end()))
+}
+
+/// Any number but NaN, rounded to a whole one and clamped into `range`.
+fn whole(text: &str, range: RangeInclusive<u32>) -> Option<u32> {
+    let value = text.trim().parse::<f64>().ok().filter(|v| !v.is_nan())?;
+    Some(value.round().clamp(*range.start() as f64, *range.end() as f64) as u32)
+}
+
+/// Any finite number, wrapped into the first `period`, as a loaded view's is.
+fn wrapped(text: &str, period: f32) -> Option<f32> {
+    let value = text.trim().parse::<f32>().ok().filter(|v| v.is_finite())?;
+    Some(turned(value, period))
+}
+
 /// A finite number: `inf` and `NaN` parse, and mean nothing here.
 fn number(text: &str) -> Option<f64> {
     text.parse::<f64>().ok().filter(|v| v.is_finite())
@@ -247,33 +276,24 @@ fn number(text: &str) -> Option<f64> {
 
 /// The page's address, kept a link to the view on the screen.
 ///
-/// Every pointer move changes the view, and Safari refuses a page that
-/// replaces its address more than a hundred times in thirty seconds, so a
-/// change only schedules a write, and the write takes the view as it is by
-/// then. The last link written is kept, so that the page passes over its own
-/// changes to the address when told of them.
+/// The last link written is kept, so that the page passes over its own changes
+/// to the address when it looks there for the visitor's.
 pub struct Address {
     last: String,
-    due: bool,
 }
 
 impl Address {
-    /// For a page that opened on `link`'s view: the default view, which the
-    /// address shows without one until the view changes.
-    pub fn new(link: String) -> Self {
-        Self { last: link, due: false }
+    /// For a page that opens on the default view, which the address shows
+    /// without a link until the view changes.
+    pub fn new() -> Self {
+        Self {
+            last: to_link(&Mandelbrot::default()),
+        }
     }
 
-    /// The view changed. True when a write is to be scheduled, false when
-    /// one already is.
-    pub fn schedule(&mut self) -> bool {
-        !std::mem::replace(&mut self.due, true)
-    }
-
-    /// The scheduled write, of `link`: the fragment to put in the address,
-    /// unless the address already holds it.
+    /// The view is `link`'s: the fragment to put in the address, unless it
+    /// already holds it.
     pub fn write(&mut self, link: String) -> Option<String> {
-        self.due = false;
         (self.last != link).then(|| {
             let fragment = format!("#{link}");
             self.last = link;
@@ -640,30 +660,49 @@ mod tests {
         assert_eq!(exact.im().to_f64().value(), 0.25);
     }
 
-    /// A burst of changes makes one write, of the view as it is when the write
-    /// is due, and only if the address does not hold it already.
+    /// A number is held to its range, rounded where it is to be whole, and turned
+    /// into its first period where it has one; what is no number is refused.
     #[test]
-    fn the_address_is_written_once_per_burst_of_changes() {
+    fn numbers_are_brought_into_range() {
+        assert_eq!(within(" 0.25 ", 0.0..=1.0), Some(0.25));
+        assert_eq!(within("-inf", 4.0..=1e18), Some(4.0));
+        assert_eq!(within("1e300", 4.0..=1e18), Some(1e18));
+        assert_eq!(whole(" 2.6 ", 1..=32), Some(3));
+        assert_eq!(whole("-5", 1..=32), Some(1));
+        assert_eq!(whole("inf", 1..=32), Some(32));
+        assert_eq!(wrapped(" 30 ", 360.0), Some(30.0));
+        assert_eq!(wrapped("-90", 360.0), Some(270.0));
+        assert_eq!(wrapped("360", 360.0), Some(0.0));
+        assert_eq!(wrapped("-1e-7", 360.0), Some(0.0));
+        assert_eq!(wrapped("inf", 360.0), None);
+        for nonsense in ["nan", "", "east", "1x"] {
+            assert_eq!(within(nonsense, 0.0..=1.0), None, "{nonsense}");
+            assert_eq!(whole(nonsense, 1..=32), None, "{nonsense}");
+            assert_eq!(wrapped(nonsense, 1.0), None, "{nonsense}");
+        }
+        // One step past the largest bailout, |z|² is still finite.
+        let z2 = (*BAILOUT_RANGE.end() + 2.0) * (*BAILOUT_RANGE.end() + 2.0);
+        assert!(z2.is_finite());
+    }
+
+    #[test]
+    fn the_address_is_written_only_as_the_view_changes() {
         let home = to_link(&Mandelbrot::default());
-        let mut address = Address::new(home.clone());
-        assert!(address.schedule());
-        assert!(!address.schedule() && !address.schedule());
-        // The view came back to where it was: nothing to write.
-        assert_eq!(address.write(home.clone()), None);
-        assert!(address.schedule(), "a write is due again after one is done");
+        let mut address = Address::new();
+        // The view is the one a page without a link opens on.
+        assert_eq!(address.write(home), None);
         let mut m = Mandelbrot::default();
         m.zoom.x = 0.5;
         let link = to_link(&m);
         assert_eq!(address.write(link.clone()), Some(format!("#{link}")));
-        assert!(address.schedule());
         assert_eq!(address.write(link.clone()), None);
-        // The page is told of its own write: it is not followed.
+        // The page finds its own write there: it is not followed.
         assert_eq!(address.follow(&format!("#{link}")).map(|m| m.is_some()), Ok(false));
     }
 
     #[test]
     fn the_address_follows_links_to_other_views() {
-        let mut address = Address::new(to_link(&Mandelbrot::default()));
+        let mut address = Address::new();
         let followed = address.follow("#re=-1&im=0&zoom=0.25").unwrap().unwrap();
         assert_eq!((followed.position.x, followed.zoom.x), (-1.0, 0.25));
         // Followed once: told of it again, as by a second hashchange, it is

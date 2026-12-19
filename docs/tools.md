@@ -138,6 +138,19 @@ with its steps printed. A case that runs past `--seconds` (30 by default) ends
 the run; since the limit is wall time, a timeout counts only if it repeats under
 `tools/perf_lock.py exclusive`.
 
+## The web app in a browser
+
+`node tools/browser_check.mjs chrome|firefox [--no-gpu] [--shots DIR] [--link '#re=...']` opens the
+built page (`trunk -C wasm build --release` first) in a headless browser on a
+temporary profile, so it touches no tab or login of yours. It opens a few links,
+waits for each picture to come to rest, then drives the page by the wheel, a
+drag, a double click and a key, checking that the address follows and that the
+console has no errors; in Chrome it then crashes the GPU's process, which the
+page has to outlive. `--no-gpu` hides WebGPU from the page, for its fallback to
+the CPU; `--shots` keeps the screenshots, and `--link '#re=...'` opens that link
+alone. `CHROME` and `FIREFOX` name other
+binaries than those in `/Applications`.
+
 ## The benchmark flight
 
 | Tool | What it is for |

@@ -504,7 +504,7 @@ fn opaque(m: &Mandelbrot, pixels: &[u8]) -> Result<(), String> {
 fn step(rng: &mut Rng, m: &mut Mandelbrot, other: &mut Mandelbrot) -> Result<String, String> {
     let small = |rng: &mut Rng| rng.pick(&[0usize, 1, 2, 3, 7, 33, 64, 640, 4096]);
     Ok(match rng.below(21) {
-        0 | 1 => {
+        0 | 1 | 3 => {
             let (fx, fy) = (rng.wild(1.0) + 0.5, rng.wild(1.0) + 0.5);
             let factor = if rng.chance(0.7) {
                 rng.pick(&[0.5, 0.96, 1.04, 2.0, 1e-3, 1e3])
@@ -519,11 +519,6 @@ fn step(rng: &mut Rng, m: &mut Mandelbrot, other: &mut Mandelbrot) -> Result<Str
             let factor = rng.pick(&[1e-30, 1e-300, 1e30, 1e300, 0.96, f64::NAN, 0.0, -0.5]);
             m.zoom_toward_offset(offset, factor);
             format!("zoom_toward_offset({offset:?}, {factor})")
-        }
-        3 => {
-            let (x, y, f) = (rng.wild(1e3) as f32, rng.wild(1e3) as f32, rng.wild(4.0) as f32);
-            m.zoom(x, y, f);
-            format!("zoom({x}, {y}, {f})")
         }
         4 | 5 => {
             let (dx, dy) = (rng.wild(1e3), rng.wild(1e3));

@@ -22,7 +22,7 @@ use rsfractal_tools::timing::{median, median_of, time};
 /// - `in` / `out`: 24 wheel notches towards, or away from, a point at
 ///   (0.8, 0.3) of the frame, each `0.997^40` as egui scrolls a line.
 /// - `pan`: 40 drags of a tenth of the width.
-/// - `click`: the web app's click, a 4x zoom recentred on (0.8, 0.3).
+/// - `click`: a double click, a 4x zoom about (0.8, 0.3).
 /// - `rotate`: a turn of the slider, which re-places the reference.
 ///
 /// For each action prints the worst single update (the stall) and, after
@@ -147,7 +147,6 @@ fn main() {
                 });
                 print!("  orbit {median:8.1}");
             }
-            let (w, h) = (warm.width as f32, warm.height as f32);
             let notch = WHEEL_ZOOM.powi(40);
             let actions: [(&str, usize, Step); 6] = [
                 (
@@ -173,7 +172,7 @@ fn main() {
                 (
                     "click",
                     1,
-                    Box::new(move |m: &mut Mandelbrot| m.zoom(AT.0 as f32 * w, AT.1 as f32 * h, 0.25)),
+                    Box::new(move |m: &mut Mandelbrot| m.zoom_toward(AT.0, AT.1, 0.25)),
                 ),
                 (
                     "rotate",

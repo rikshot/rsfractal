@@ -1651,23 +1651,6 @@ impl Mandelbrot {
         (z, iterations, dz)
     }
 
-    /// Re-centres on pixel `(x, y)` and zooms by `zoom_factor` about the new
-    /// centre.
-    ///
-    /// As with [`Self::zoom_toward_offset`], a factor that is not positive is
-    /// no zoom, and the click does nothing.
-    pub fn zoom(&mut self, x: f32, y: f32, zoom_factor: f32) {
-        if zoom_factor.is_nan() || zoom_factor <= 0.0 {
-            return;
-        }
-        let offset = (
-            (x as f64 / self.width.max(1) as f64 * 2.0 - 1.0) * self.zoom.x,
-            (y as f64 / self.height.max(1) as f64 * 2.0 - 1.0) * self.zoom.y,
-        );
-        self.translate(self.view_to_plane(offset));
-        self.set_zoom(self.zoom.x * zoom_factor as f64);
-    }
-
     /// Moves the view with a drag of `(screen_dx, screen_dy)` pixels, so the
     /// point under the cursor stays under it.
     pub fn pan(&mut self, screen_dx: f64, screen_dy: f64) {
@@ -2053,10 +2036,9 @@ impl Mandelbrot {
     /// centre in high precision, at least as wide as the zoom asks for, so that
     /// every later move lands exactly. True when the view needs perturbation.
     ///
-    /// Computes no orbit, so it is cheap. For a caller that moves the view on
-    /// one thread and renders it on another, calling this after every move and
-    /// leaving the reference to the render: the web app, whose UI thread can
-    /// neither wait for a reference search nor run one.
+    /// Computes no orbit, so it is cheap: for a caller that moves the view on
+    /// one thread and has its reference found on another, as the viewer does
+    /// with a view from a link or a file, and a web page with a flight's step.
     pub fn update_high_precision_position(&mut self) -> bool {
         let center = [self.position.x as f64, self.position.y as f64];
         if !needs_perturbation((self.zoom.x, self.zoom.y), self.width, center) {
@@ -2478,6 +2460,8 @@ impl ReferenceJob {
     pub fn run(self) -> Option<ReferenceUpdate> {
         let mut view = *self.view;
         view.update_perturbation_state_cancellable(Some(&self.cancel)).ok()?;
+        // Kept with the orbit, so that no frame has to walk all of it first.
+        view.stripe_table();
         view.reference_update()
     }
 }
@@ -3115,22 +3099,17 @@ mod tests {
         }
     }
 
+    /// At depth the high-precision centre moves with the zoom, half way to a
+    /// point zoomed in on twofold, which only the difference taken in high
+    /// precision can resolve.
     #[test]
-    fn zoom_recentres_on_the_pixel() {
-        let mut m = view((-0.5, 0.0), 1.0, 100, 100, 100);
-        let target = m.view_basis(100.0, 100.0).at(25.0, 75.0);
-        m.zoom(25.0, 75.0, 0.5);
-        assert!((m.position.x - target.re).abs() < 1e-6 && (m.position.y - target.im).abs() < 1e-6);
-        assert_eq!(m.zoom.x, 0.5);
-
-        // At depth the high-precision centre moves by the same offset, which
-        // only the difference taken in high precision can resolve.
+    fn zoom_toward_moves_a_deep_centre_exactly() {
         let mut deep = view(SEAHORSE, 1e-12, 100, 100, 100);
         let before = deep.high_precision_position.clone().unwrap();
-        deep.zoom(75.0, 50.0, 0.5);
+        deep.zoom_toward(0.75, 0.5, 0.5);
         let [dx, dy] = to_f64_parts(&(deep.high_precision_position.as_ref().unwrap() - &before));
         assert!(
-            (dx - 0.5e-12).abs() < 1e-24 && dy.abs() < 1e-24,
+            (dx - 0.25e-12).abs() < 1e-24 && dy.abs() < 1e-24,
             "moved by ({dx}, {dy})"
         );
     }
@@ -3733,9 +3712,9 @@ mod tests {
         assert_eq!(m.active_orbit().map(Arc::as_ptr), first);
     }
 
-    /// The web app moves the view on its UI thread and leaves the reference to
-    /// the render: there the centre has to go exact with the depth on its own,
-    /// computing no orbit, and come out where the full update puts it.
+    /// Where the view is moved on one thread and its reference found on another,
+    /// the centre has to go exact with the depth on its own, computing no orbit,
+    /// and come out where the full update puts it.
     #[test]
     fn the_exact_centre_follows_the_depth_without_an_orbit() {
         let mut light = view(SEAHORSE, 1e-3, 64, 48, 300);
@@ -3745,8 +3724,8 @@ mod tests {
 
         // Off-centre clicks, so every one moves the centre, to 1e-18.
         for _ in 0..25 {
-            light.zoom(40.0, 10.0, 0.25);
-            full.zoom(40.0, 10.0, 0.25);
+            light.zoom_toward(0.6, 0.2, 0.25);
+            full.zoom_toward(0.6, 0.2, 0.25);
             let deep = light.update_high_precision_position();
             full.update_perturbation_state();
             assert_eq!(deep, full.perturbation_active);
@@ -5114,14 +5093,13 @@ mod tests {
             m.pan(f64::NEG_INFINITY, 0.0);
             for factor in [f64::NAN, 0.0, -0.5] {
                 m.zoom_toward(0.25, 0.5, factor);
-                m.zoom(10.0, 10.0, factor as f32);
             }
             assert_eq!((m.position.x, m.position.y, m.zoom.x), (position.x, position.y, zoom));
 
-            // A view of no size is taken as one pixel wide, as a drag already
-            // was: a click on it moves somewhere finite.
+            // A view of no size is taken as one pixel wide: what moves it moves
+            // it somewhere finite.
             m.set_resolution(0, 0);
-            m.zoom(1.0, 1.0, 0.5);
+            m.zoom_toward(1.0, 1.0, 0.5);
             m.pan(3.0, 3.0);
             assert!(m.position.x.is_finite() && m.position.y.is_finite());
             assert_eq!(m.zoom.x, zoom * 0.5);

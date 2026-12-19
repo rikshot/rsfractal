@@ -1,25 +1,24 @@
 //! The window: winit's event loop, the surface, and presenting. Everything a
-//! frame does short of that is the [`Viewer`]'s, which runs without a window.
+//! frame does short of that is the [`Shell`]'s, which runs without a window.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use egui_wgpu::wgpu;
+use rsfractal_gpu::{device::request_device, wgpu};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalSize};
 use winit::event::{ElementState, StartCause, WindowEvent};
 use winit::event_loop::{ControlFlow, EventLoop};
+use winit::keyboard::KeyCode;
 use winit::window::Window;
 
 mod bench;
-mod flight;
 mod headless;
-mod renderer;
-mod viewer;
+mod shell;
 
-use renderer::FractalResources;
-use viewer::Viewer;
+use rsfractal_viewer::paint;
+use shell::Shell;
 
 const MIN_WIDTH: u32 = 1280;
 const MIN_HEIGHT: u32 = 720;
@@ -90,7 +89,7 @@ struct Graphics {
 
 #[derive(Default)]
 struct App {
-    viewer: Viewer,
+    shell: Shell,
     graphics: Option<Graphics>,
     egui_ctx: egui::Context,
 }
@@ -123,7 +122,7 @@ impl ApplicationHandler for App {
         let window_size = window.inner_size();
         let instance = wgpu::Instance::default();
         let surface = instance.create_surface(window.clone()).unwrap();
-        let (adapter, device, queue) = headless::request_device(&instance, Some(&surface));
+        let (adapter, device, queue) = request_device(&instance, Some(&surface));
 
         let surface_config = surface_config(
             &surface.get_capabilities(&adapter),
@@ -141,10 +140,10 @@ impl ApplicationHandler for App {
             None,
         );
         let mut egui_renderer =
-            renderer::egui_renderer(&device, &queue, &self.viewer.mandelbrot, surface_config.format);
+            paint::egui_renderer(&device, &queue, &self.shell.viewer.mandelbrot, surface_config.format);
         // Built while the window opens and the first views are looked at, so
         // that turning on the shading or the stripes does not stall a frame.
-        FractalResources::of(&mut egui_renderer).renderer.precompile();
+        paint::resources(&mut egui_renderer).renderer.precompile();
 
         window.request_redraw();
         self.graphics = Some(Graphics {
@@ -199,8 +198,8 @@ impl ApplicationHandler for App {
                 // Frames were skipped while hidden; draw one now it shows again.
                 graphics.window.request_redraw();
             }
-            // Only keys egui left alone: Escape cancels an edit in a text field,
-            // and H is a letter typed into one, before either is a shortcut.
+            // Only keys egui left alone: Escape cancels an edit in a text field
+            // before it closes the window.
             WindowEvent::KeyboardInput {
                 event:
                     winit::event::KeyEvent {
@@ -210,7 +209,7 @@ impl ApplicationHandler for App {
                     },
                 ..
             } if !egui_consumed => {
-                if self.viewer.on_key(key) {
+                if key == KeyCode::Escape {
                     event_loop.exit();
                 } else {
                     graphics.window.request_redraw();
@@ -222,7 +221,7 @@ impl ApplicationHandler for App {
                     size_in_pixels: [graphics.gpu.surface_config.width, graphics.gpu.surface_config.height],
                     pixels_per_point: graphics.window.scale_factor() as f32,
                 };
-                let mut frame = self.viewer.begin_frame(
+                let mut frame = self.shell.begin_frame(
                     &self.egui_ctx,
                     raw_input,
                     &graphics.gpu.device,
@@ -256,7 +255,7 @@ impl ApplicationHandler for App {
                 }
 
                 match after_frame(
-                    self.viewer.flight.is_some(),
+                    self.shell.viewer.flight.is_some(),
                     repaint_delay,
                     stale || retry,
                     Instant::now(),

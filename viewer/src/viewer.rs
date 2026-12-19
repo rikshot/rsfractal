@@ -1,15 +1,11 @@
-//! The viewer: the fractal's state, the control panel, and everything a frame
-//! does short of acquiring a surface and presenting it — which is all the
-//! window adds, in `main.rs`. Kept apart so it runs, and is tested, headless.
+//! The viewer: the fractal's state, the control panel, and what a frame of the
+//! fractal is drawn from.
 
-use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use anyhow::{Context, Result};
-use egui_wgpu::wgpu;
+use rsfractal_gpu::{ColourParams, FractalResources, Frame, FrameContent, PaletteKey, Uniforms, wgpu};
 use rsfractal_mandelbrot::antialias::{MAX_SAMPLES, Refinement, subframe_offset};
-use rsfractal_mandelbrot::cancel::Cancel;
 use rsfractal_mandelbrot::histogram::HistogramMode;
 use rsfractal_mandelbrot::mandelbrot::{
     Coloring, DENSITY_RANGE, EXPONENT_RANGE, MAX_ITERATIONS, Mandelbrot, Mapping, PERIOD_RANGE, PIXEL_CENTRE,
@@ -18,13 +14,11 @@ use rsfractal_mandelbrot::mandelbrot::{
 use rsfractal_mandelbrot::perturbation::ReferenceOrbit;
 use rsfractal_mandelbrot::shading::{LIGHT_HEIGHT_RANGE, SPECULAR_RANGE};
 use rsfractal_mandelbrot::stripes::{STRIPE_DENSITY_RANGE, STRIPE_MEMORY_RANGE};
-use winit::keyboard::KeyCode;
+use web_time::Instant;
 
 use crate::flight::Flight;
-use crate::headless::{render_cpu, save_png};
-use crate::renderer::{
-    ColourParams, FractalCallback, FractalResources, Frame, FrameContent, MandelbrotRenderer, PaletteKey, Uniforms,
-};
+use crate::paint::FractalCallback;
+use crate::work::{self, Spawn, Work};
 
 /// Everything a frame of the fractal is iterated from. Equal keys iterate the
 /// same escapes, so a frame is iterated again exactly when this changes; while
@@ -33,7 +27,7 @@ use crate::renderer::{
 /// handed to the renderer, not listed field by field, so an input added to the
 /// uniforms is covered without anyone remembering to.
 #[derive(PartialEq)]
-struct FrameKey {
+pub(crate) struct FrameKey {
     /// The view, iteration cap, bailout, reference offset, table depth and
     /// what the loops carry for the stripes and the shading: what a frame is
     /// iterated from, on either renderer.
@@ -43,14 +37,14 @@ struct FrameKey {
     orbit: Option<*const ReferenceOrbit>,
     /// `None` on the GPU; on the CPU, the quality it renders at.
     cpu: Option<Rendering>,
-    size: (u32, u32),
+    pub(crate) size: (u32, u32),
 }
 
 /// Everything a frame's colours are drawn from, given its escapes: a change
 /// here alone recolours the GPU's frame from its planes, in a pass far
 /// cheaper than iterating it. A CPU frame is rendered again whole.
 #[derive(PartialEq)]
-struct ColourKey {
+pub(crate) struct ColourKey {
     /// What the palette buffer was written from: its table and its map, the
     /// mapping, density, phase and period among them.
     palette: PaletteKey,
@@ -62,42 +56,47 @@ struct ColourKey {
     antialiasing: bool,
 }
 
-pub(crate) struct Viewer {
-    pub(crate) mandelbrot: Mandelbrot,
-    last_frame_key: Option<FrameKey>,
-    last_colour_key: Option<ColourKey>,
-    pub(crate) gpu_rendering: bool,
+pub struct Viewer {
+    pub mandelbrot: Mandelbrot,
+    pub(crate) last_frame_key: Option<FrameKey>,
+    pub(crate) last_colour_key: Option<ColourKey>,
+    pub gpu_rendering: bool,
     last_frame: Option<Instant>,
     fps: f64,
-    pub(crate) show_ui: bool,
-    pub(crate) flight: Option<Flight>,
+    pub show_ui: bool,
+    pub flight: Option<Flight>,
+    /// Whether the fractal is drawn a pixel of the screen to each of its own,
+    /// rather than one of egui's points, which are larger on a dense screen.
+    pub(crate) dense: bool,
     /// The rotation slider has moved since the reference was last re-placed.
     rotation_unsettled: bool,
-    /// The panel asked for a dump this frame. Taken by [`Self::begin_frame`],
-    /// which has the GPU the dump renders on.
-    dump_requested: bool,
-    /// Where dumps are written: the working directory, unless a test says not.
-    dump_dir: PathBuf,
+    /// What its viewport shows the fractal with.
+    pub(crate) screen: Screen,
+    /// The view was left, by a reset say: what is being worked out and drawn of
+    /// it elsewhere is for nothing. For [`crate::Page`] to act on.
+    pub(crate) left: bool,
+    /// Where work that would hold up a frame is run.
+    pub(crate) spawn: Spawn,
     /// The reference work in flight for the view, if any: see
     /// [`Self::update_reference`].
-    reference_work: Option<ReferenceWork>,
+    pub(crate) reference_work: Option<Work<Option<ReferenceUpdate>>>,
     /// The colours turning round a cyclic mapping, at this many cycles a
     /// second, or `None`.
     cycling: Option<f32>,
     /// Subframes averaged into the frame on show: one for a plain frame, up to
     /// the view's sample count once a still view is anti-aliased.
-    subframes: usize,
+    pub(crate) subframes: usize,
     /// A CPU frame's subframes.
-    refinement: Refinement,
+    pub(crate) refinement: Refinement,
 }
 
-/// A search, an orbit or a table being worked out on a thread of its own
-/// ([`Mandelbrot::reference_job`]).
-struct ReferenceWork {
-    /// Stops it, and marks what it hands back as given up: see
-    /// [`Viewer::abandon_reference_work`].
-    cancel: Cancel,
-    handle: std::thread::JoinHandle<Option<ReferenceUpdate>>,
+/// What the viewport shows the fractal with.
+pub(crate) enum Screen {
+    /// The GPU that draws the panel too, by [`FractalCallback`].
+    Gpu,
+    /// No GPU: a texture of egui's the CPU's frames are put in, once there is
+    /// one.
+    Texture(Option<egui::TextureHandle>),
 }
 
 /// A button of the panel's that acts at the end of the pass.
@@ -123,9 +122,11 @@ impl Default for Viewer {
             fps: 0.0,
             show_ui: true,
             flight: None,
+            dense: false,
             rotation_unsettled: false,
-            dump_requested: false,
-            dump_dir: PathBuf::from("."),
+            screen: Screen::Gpu,
+            left: false,
+            spawn: work::thread,
             reference_work: None,
             cycling: None,
             subframes: 0,
@@ -134,27 +135,11 @@ impl Default for Viewer {
     }
 }
 
-/// A frame whose CPU-side work is done — the panel run, the fractal prepared,
-/// egui's buffers written — waiting for a target to draw into. The window
-/// acquires its surface only now, so the frame's work is not held up waiting
-/// for one.
-pub(crate) struct PendingFrame {
-    encoder: wgpu::CommandEncoder,
-    commands: Vec<wgpu::CommandBuffer>,
-    paint_jobs: Vec<egui::ClippedPrimitive>,
-    free: Vec<egui::TextureId>,
-    screen: egui_wgpu::ScreenDescriptor,
-    /// For the window to act on: the cursor, the clipboard, links opened.
-    pub(crate) platform_output: egui::PlatformOutput,
-    /// How long egui is content to wait for the next frame.
-    pub(crate) repaint_delay: Duration,
-}
-
 impl Viewer {
     /// Starts the flight from the default view, so a run is reproducible. The
     /// window drops what it held for its old view; it follows the flight's from
     /// the first frame.
-    pub(crate) fn start_flight(&mut self) {
+    pub fn start_flight(&mut self) {
         self.reset_view();
         self.flight = Some(Flight::new());
     }
@@ -166,34 +151,30 @@ impl Viewer {
         self.abandon_reference_work();
     }
 
+    /// Shows `mandelbrot` instead, at the size the view has, as a link or a file
+    /// asks: its half-width is kept, and the half-height follows the size.
+    pub fn show(&mut self, mut mandelbrot: Mandelbrot) {
+        mandelbrot.set_resolution(self.mandelbrot.width, self.mandelbrot.height);
+        mandelbrot.update_high_precision_position();
+        self.mandelbrot = mandelbrot;
+        self.flight = None;
+        self.abandon_reference_work();
+    }
+
     /// Leaves the reference work in flight behind, for a reference the view
     /// has given up: what it hands back is not taken up, and it stops rather
     /// than run on. A search at depth runs for seconds on the thread pool
     /// the frames render on — minibrot298's, at a budget of 2^21, for three —
     /// and slowed the first frames of a flight started meanwhile.
-    fn abandon_reference_work(&self) {
+    fn abandon_reference_work(&mut self) {
         if let Some(work) = &self.reference_work {
             work.cancel.cancel();
         }
+        self.left = true;
     }
 
-    /// A key the panel did not take. True when it asks the app to quit.
-    pub(crate) fn on_key(&mut self, key: KeyCode) -> bool {
-        match key {
-            KeyCode::Escape => true,
-            KeyCode::KeyH => {
-                self.show_ui = !self.show_ui;
-                false
-            }
-            _ => false,
-        }
-    }
-
-    /// The start of a frame, before any input: the frame rate, and the flight's
-    /// step. Before the panel, so its readouts describe the frame it is about
-    /// to trigger, and before the perturbation update, so that update sees the
-    /// view and reference the flight handed over.
-    fn tick(&mut self, now: Instant) {
+    /// The start of a frame: the rate they come at.
+    pub fn tick(&mut self, now: Instant) {
         if let Some(last) = self.last_frame {
             let dt = now.duration_since(last).as_secs_f64();
             if dt > 0.0 {
@@ -201,14 +182,16 @@ impl Viewer {
             }
         }
         self.last_frame = Some(now);
-        self.advance_flight();
     }
 
     /// The flight's step, if one is flying, ending it once it has gone as deep
-    /// as it can.
-    fn advance_flight(&mut self) {
+    /// as it can. For a window's frame, before any input: before the panel, so
+    /// its readouts describe the frame it is about to trigger, and before the
+    /// perturbation update, so that update sees the view and reference the
+    /// flight handed over. A page flies elsewhere: see [`crate::Page::prepare`].
+    pub fn advance_flight(&mut self) {
         if let Some(flight) = &mut self.flight
-            && !flight.advance(&mut self.mandelbrot)
+            && !flight.route.advance(&mut self.mandelbrot)
         {
             self.flight = None;
         }
@@ -217,16 +200,26 @@ impl Viewer {
     /// One step of the flight with nothing drawn: the view moved and its
     /// perturbation state brought up to date, as a frame would. False once
     /// there is no flight left to fly.
-    pub(crate) fn fly_undrawn(&mut self) -> bool {
+    pub fn fly_undrawn(&mut self) -> bool {
         self.advance_flight();
         self.mandelbrot.update_perturbation_state();
         self.flight.is_some()
     }
 
-    /// The control panel and the fractal's viewport. The panel's buttons act at
-    /// the end of the pass, except a dump, which needs the GPU and is left for
-    /// [`Self::begin_frame`].
-    pub(crate) fn ui(&mut self, root_ui: &mut egui::Ui) {
+    /// The control panel and the fractal's viewport. What shows the viewer adds
+    /// to the panel what only it can do: `buttons`, beside the one that resets
+    /// the view, and whatever is to stand at its `foot`. The panel's own buttons
+    /// act at the end of the pass.
+    pub fn ui(
+        &mut self,
+        root_ui: &mut egui::Ui,
+        buttons: impl FnOnce(&mut egui::Ui),
+        foot: impl FnOnce(&mut egui::Ui),
+    ) {
+        // Unless it is a letter typed into a field.
+        if !root_ui.ctx().egui_wants_keyboard_input() && root_ui.input(|i| i.key_pressed(egui::Key::H)) {
+            self.show_ui = !self.show_ui;
+        }
         // Colour cycling turns the phase by the time since the last frame, and
         // asks for the next. Each turn recolours the frame on the GPU, from
         // the escapes it already holds.
@@ -240,7 +233,12 @@ impl Viewer {
 
         let clicked = if self.show_ui {
             let panel = egui::Panel::right("controls").default_size(240.0);
-            panel.show(root_ui, |ui| self.panel(ui)).inner
+            // Scrolled, as a window can be shorter than the panel is.
+            let scrolled = |ui: &mut egui::Ui| {
+                let contents = |ui: &mut egui::Ui| self.panel(ui, buttons, foot);
+                egui::ScrollArea::vertical().show(ui, contents).inner
+            };
+            panel.show(root_ui, scrolled).inner
         } else {
             None
         };
@@ -261,7 +259,12 @@ impl Viewer {
 
     /// The control panel, and the button clicked on it that is left to the end
     /// of the pass.
-    fn panel(&mut self, ui: &mut egui::Ui) -> Option<Button> {
+    fn panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        buttons: impl FnOnce(&mut egui::Ui),
+        foot: impl FnOnce(&mut egui::Ui),
+    ) -> Option<Button> {
         let mut clicked = None;
         ui.heading("rsfractal");
         ui.separator();
@@ -276,28 +279,33 @@ impl Viewer {
         self.view_controls(ui);
         ui.separator();
         ui.horizontal(|ui| {
-            if ui.button("Debug Dump").clicked() {
-                self.dump_requested = true;
-            }
             if ui.button("Reset View").clicked() {
                 clicked = Some(Button::Reset);
             }
+            buttons(ui);
         });
         if self.flight_controls(ui) {
             clicked = Some(Button::Flight);
         }
         ui.separator();
-        ui.small("H: toggle UI");
-        ui.small("Drag: pan | Scroll: zoom");
+        if ui.small_button("Hide panel (H)").clicked() {
+            self.show_ui = false;
+        }
+        ui.small("Drag: pan | Scroll or pinch: zoom");
+        ui.small("Double-click: zoom in | with Shift: out");
+        foot(ui);
         clicked
     }
 
     fn renderer_controls(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.label("Renderer:");
-            ui.selectable_value(&mut self.gpu_rendering, true, "GPU");
-            ui.selectable_value(&mut self.gpu_rendering, false, "CPU");
-        });
+        // Without a GPU there is nothing to choose.
+        if matches!(self.screen, Screen::Gpu) {
+            ui.horizontal(|ui| {
+                ui.label("Renderer:");
+                ui.selectable_value(&mut self.gpu_rendering, true, "GPU");
+                ui.selectable_value(&mut self.gpu_rendering, false, "CPU");
+            });
+        }
 
         if !self.gpu_rendering {
             ui.horizontal(|ui| {
@@ -573,12 +581,12 @@ impl Viewer {
             .clicked();
         if let Some(flight) = &self.flight {
             let elapsed = flight.started.elapsed().as_secs_f64();
-            ui.label(format!("  frame {} in {:.1}s", flight.frames(), elapsed));
+            ui.label(format!("  frame {} in {:.1}s", flight.route.frames(), elapsed));
             ui.label(format!(
                 "  {:.1} frames/s avg",
-                flight.frames() as f64 / elapsed.max(1e-3)
+                flight.route.frames() as f64 / elapsed.max(1e-3)
             ));
-            let (deepest, capped) = flight.readout();
+            let (deepest, capped) = flight.route.readout();
             ui.label(format!("  deepest escape: {deepest}"));
             ui.label(format!("  at the cap: {:.1}%", capped * 100.0));
         }
@@ -590,22 +598,40 @@ impl Viewer {
     fn viewport(&mut self, ui: &mut egui::Ui) {
         let available = ui.available_size();
 
-        let (rect, response) = ui.allocate_exact_size(available, egui::Sense::drag());
+        let (rect, response) = ui.allocate_exact_size(available, egui::Sense::click_and_drag());
 
         // The fractal renders at the viewport's size, and every coordinate
         // mapping reads it from here.
-        let vp_w = (available.x as usize).max(1);
-        let vp_h = (available.y as usize).max(1);
+        let scale = if self.dense { ui.ctx().pixels_per_point() } else { 1.0 };
+        let vp_w = ((available.x * scale) as usize).max(1);
+        let vp_h = ((available.y * scale) as usize).max(1);
         if self.mandelbrot.width != vp_w || self.mandelbrot.height != vp_h {
             self.mandelbrot.set_resolution(vp_w, vp_h);
         }
+        let zoom_at = |mandelbrot: &mut Mandelbrot, at: egui::Pos2, factor: f64| {
+            let at = (at - rect.min) / rect.size();
+            mandelbrot.zoom_toward(at.x as f64, at.y as f64, factor);
+        };
 
-        if response.dragged() {
-            let delta = response.drag_delta();
-            // Taking the wheel ends the flight: its steering would fight the
-            // drag, and a view moved by hand is off the benchmark's route anyway.
+        // Taking the wheel ends the flight: its steering would fight the drag,
+        // and a view moved by hand is off the benchmark's route anyway.
+        if let Some(touch) = ui.input(|i| i.multi_touch()).filter(|_| response.contains_pointer()) {
+            // Two fingers: the pointer, which is the first of them, drags too.
+            self.flight = None;
+            let delta = touch.translation_delta * scale;
+            self.mandelbrot.pan(delta.x as f64, delta.y as f64);
+            zoom_at(&mut self.mandelbrot, touch.center_pos, 1.0 / touch.zoom_delta as f64);
+        } else if response.dragged() {
+            let delta = response.drag_delta() * scale;
             self.flight = None;
             self.mandelbrot.pan(delta.x as f64, delta.y as f64);
+        }
+        if response.double_clicked()
+            && let Some(at) = response.interact_pointer_pos()
+        {
+            self.flight = None;
+            let out = ui.input(|i| i.modifiers.shift);
+            zoom_at(&mut self.mandelbrot, at, if out { 4.0 } else { 0.25 });
         }
 
         // Handle zoom via raw scroll events (bypass egui's smoothing which
@@ -613,84 +639,66 @@ impl Viewer {
         // as egui scrolls: a trackpad reports points, but a wheel notch arrives
         // as one line and a page key as one page.
         let line = ui.ctx().options(|o| o.input_options.line_scroll_speed) as f64;
-        let raw_scroll: f64 = if response.hovered() {
+        let factor: f64 = if response.hovered() {
             ui.input(|i| {
                 i.events
                     .iter()
                     .map(|e| match e {
                         egui::Event::MouseWheel { unit, delta, .. } => {
-                            delta.y as f64
+                            let scrolled = delta.y as f64
                                 * match unit {
                                     egui::MouseWheelUnit::Point => 1.0,
                                     egui::MouseWheelUnit::Line => line,
                                     egui::MouseWheelUnit::Page => rect.height() as f64,
-                                }
+                                };
+                            f64::powf(WHEEL_ZOOM, scrolled)
                         }
-                        _ => 0.0,
+                        // A trackpad's pinch.
+                        egui::Event::Zoom(by) => 1.0 / *by as f64,
+                        _ => 1.0,
                     })
-                    .sum()
+                    .product()
             })
         } else {
-            0.0
+            1.0
         };
-        if raw_scroll != 0.0 {
+        if factor != 1.0 {
             self.flight = None;
-            if let Some(pos) = response.hover_pos() {
-                let size = rect.size();
-                self.mandelbrot.zoom_toward(
-                    (pos.x - rect.left()) as f64 / size.x as f64,
-                    (pos.y - rect.top()) as f64 / size.y as f64,
-                    f64::powf(WHEEL_ZOOM, raw_scroll),
-                );
+            if let Some(at) = response.hover_pos() {
+                zoom_at(&mut self.mandelbrot, at, factor);
             }
         }
 
-        ui.painter()
-            .add(egui_wgpu::Callback::new_paint_callback(rect, FractalCallback));
-    }
-
-    /// Writes the state and a CPU and a GPU render of it, the latter unless its
-    /// reference is past what the GPU can bind, into a new directory, which it
-    /// returns. Fails rather than panics: a dump is for keeping a view, and
-    /// losing the session to a read-only directory would lose the view too.
-    fn debug_dump(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        renderer: &mut MandelbrotRenderer,
-    ) -> Result<PathBuf> {
-        // The renders are of the state as it will be drawn: mid-flight, the view
-        // has moved since the perturbation state was last brought up to date.
-        self.mandelbrot.update_perturbation_state();
-
-        let timestamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .context("reading the clock")?
-            .as_millis();
-        let dir = self.dump_dir.join(format!("debug_dump_{timestamp}"));
-        // Not `create_dir_all`: an existing directory is an earlier dump.
-        std::fs::create_dir(&dir).with_context(|| format!("creating {}", dir.display()))?;
-        let path = |name: &str| dir.join(name).to_string_lossy().into_owned();
-
-        let json = serde_json::to_string_pretty(&self.mandelbrot)?;
-        std::fs::write(path("state.json"), &json).with_context(|| format!("writing {}", path("state.json")))?;
-
-        // At the fractal viewport's size, which the panel keeps the state at.
-        save_png(&path("cpu_render.png"), &self.mandelbrot, render_cpu(&self.mandelbrot))?;
-        if let Some(pixels) = renderer.render_to_image(device, queue, &self.mandelbrot) {
-            save_png(&path("gpu_render.png"), &self.mandelbrot, pixels)?;
+        match &self.screen {
+            Screen::Gpu => {
+                let callback = egui_wgpu::Callback::new_paint_callback(rect, FractalCallback);
+                ui.painter().add(callback);
+            }
+            Screen::Texture(Some(texture)) => {
+                let whole = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+                ui.painter().image(texture.id(), rect, whole, egui::Color32::WHITE);
+            }
+            Screen::Texture(None) => {}
         }
-
-        eprintln!("Debug dump saved to {}/", dir.display());
-        Ok(dir)
+        // For a screen with no H to press.
+        if !self.show_ui {
+            let corner = egui::Rect::from_min_size(rect.right_top() + egui::vec2(-64.0, 8.0), egui::vec2(56.0, 24.0));
+            if ui
+                .put(corner, egui::Button::new("Panel"))
+                .on_hover_text("Show the panel (H)")
+                .clicked()
+            {
+                self.show_ui = true;
+            }
+        }
     }
 
-    /// Prepares this frame of the fractal for [`FractalCallback::prepare`] to
+    /// Prepares this frame of the fractal for [`FractalCallback`] to
     /// draw, after egui has applied this frame's input. Re-renders only when
     /// the [`FrameKey`] changed: on the CPU path a render is the whole cost.
     /// Whether the view then wants another subframe, so that the window should
     /// come straight back for it.
-    fn prepare_fractal(
+    pub fn prepare_fractal(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -700,21 +708,15 @@ impl Viewer {
         // Nothing is uploaded for frames the CPU draws. A reference past what
         // the GPU can bind is drawn there too.
         let on_gpu = self.gpu_rendering && resources.renderer.sync(device, queue, &self.mandelbrot);
+        self.prepare_frame(resources, on_gpu)
+    }
 
+    /// [`Self::prepare_fractal`], the view's reference being up to date and what
+    /// the GPU holds of it, if the frame is `on_gpu`.
+    pub(crate) fn prepare_frame(&mut self, resources: &mut FractalResources, on_gpu: bool) -> bool {
         let size = (self.mandelbrot.width as u32, self.mandelbrot.height as u32);
-        let uniforms = Uniforms::of(&self.mandelbrot, size, PIXEL_CENTRE);
-        let key = FrameKey {
-            uniforms,
-            orbit: self.mandelbrot.active_orbit().map(Arc::as_ptr),
-            cpu: (!on_gpu).then_some(self.mandelbrot.rendering),
-            size,
-        };
-        let colour = self.colour_params(size.0);
-        let colour_key = ColourKey {
-            palette: PaletteKey::of(&self.mandelbrot),
-            colour,
-            antialiasing: self.mandelbrot.antialiasing,
-        };
+        let (key, colour_key) = self.keys(&self.mandelbrot, on_gpu);
+        let (uniforms, colour) = (key.uniforms, colour_key.colour);
         let same_escapes = resources.frame.is_some() && self.last_frame_key.as_ref() == Some(&key);
         if same_escapes && self.last_colour_key.as_ref() == Some(&colour_key) {
             // A Live histogram frame drawn by the last frame's table is
@@ -751,11 +753,28 @@ impl Viewer {
         self.wants_subframe()
     }
 
+    /// What `view`'s frame is iterated from, and coloured, on either renderer.
+    pub(crate) fn keys(&self, view: &Mandelbrot, on_gpu: bool) -> (FrameKey, ColourKey) {
+        let size = (view.width as u32, view.height as u32);
+        let key = FrameKey {
+            uniforms: Uniforms::of(view, size, PIXEL_CENTRE),
+            orbit: view.active_orbit().map(Arc::as_ptr),
+            cpu: (!on_gpu).then_some(view.rendering),
+            size,
+        };
+        let colour_key = ColourKey {
+            palette: PaletteKey::of(view),
+            colour: self.colour_params(view, size.0),
+            antialiasing: view.antialiasing,
+        };
+        (key, colour_key)
+    }
+
     /// What the frame's colours are drawn with: the view's, the histogram's
     /// table frozen while the flight flies, where each frame's own would
     /// recolour the whole frame as the zoom moves the ranks.
-    fn colour_params(&self, width: u32) -> ColourParams {
-        let colour = ColourParams::of(&self.mandelbrot, width);
+    fn colour_params(&self, view: &Mandelbrot, width: u32) -> ColourParams {
+        let colour = ColourParams::of(view, width);
         match self.flight {
             Some(_) => colour.with_histogram(HistogramMode::Frozen),
             None => colour,
@@ -768,7 +787,7 @@ impl Viewer {
     /// reference work is in flight: the frame on show is drawn with the
     /// reference being replaced, and the new one, once adopted, is a new frame
     /// key and starts the image again — no subframe is averaged across it.
-    fn wants_subframe(&self) -> bool {
+    pub(crate) fn wants_subframe(&self) -> bool {
         self.mandelbrot.antialiasing
             && self.flight.is_none()
             && self.reference_work.is_none()
@@ -789,7 +808,7 @@ impl Viewer {
         if on_gpu {
             let content = FrameContent::Subframe {
                 uniforms: Uniforms::of(&self.mandelbrot, size, subframe_offset(index)),
-                colour: self.colour_params(size.0),
+                colour: self.colour_params(&self.mandelbrot, size.0),
                 index,
             };
             resources.put(size, content);
@@ -813,6 +832,12 @@ impl Viewer {
         self.wants_subframe()
     }
 
+    /// How long until a frame is to look for the reference work in flight, if
+    /// any is.
+    pub fn reference_poll(&self) -> Option<Duration> {
+        self.reference_work.is_some().then_some(REFERENCE_POLL)
+    }
+
     /// Brings the view's perturbation state up to date for this frame.
     ///
     /// The reference work — a search, an orbit, a table — runs on a thread of
@@ -829,134 +854,31 @@ impl Viewer {
     /// be drawn with the reference its view gets, however long that takes —
     /// not with whichever one happened to be ready.
     fn update_reference(&mut self) {
-        if self
-            .reference_work
-            .as_ref()
-            .is_some_and(|work| work.handle.is_finished())
-        {
-            let work = self.reference_work.take().expect("checked above");
-            // A job that panicked has nothing to offer; the next one starts below.
-            if let Ok(Some(update)) = work.handle.join()
-                && !work.cancel.is_cancelled()
-            {
-                self.mandelbrot.adopt_reference(update);
-            }
-        }
+        self.take_reference();
         if self.flight.is_some() {
             self.mandelbrot.update_perturbation_state();
-        } else if self.mandelbrot.update_perturbation_state_deferred() && self.reference_work.is_none() {
+        } else {
+            self.update_reference_deferred();
+        }
+    }
+
+    /// The part of [`Self::update_reference`] that does not wait: the state
+    /// brought up to date but for a new reference, and the work for one started
+    /// where it is due and none is in flight. The flight finds its own.
+    pub(crate) fn update_reference_deferred(&mut self) {
+        let due = self.mandelbrot.update_perturbation_state_deferred();
+        if due && self.flight.is_none() && self.reference_work.is_none() {
             let job = self.mandelbrot.reference_job();
-            self.reference_work = Some(ReferenceWork {
-                cancel: job.cancel_token(),
-                handle: std::thread::spawn(move || job.run()),
-            });
+            self.reference_work = Some(Work::start(self.spawn, job.cancel_token(), move || job.run()));
         }
     }
 
-    /// The CPU-side work of a frame: the frame rate and the flight, the panel
-    /// over `raw_input`, a dump if one was asked for, the fractal brought up to
-    /// date, and egui's shapes tessellated and written. What is left — drawing
-    /// into a target and submitting — is [`PendingFrame::finish`].
-    pub(crate) fn begin_frame(
-        &mut self,
-        ctx: &egui::Context,
-        raw_input: egui::RawInput,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        egui_renderer: &mut egui_wgpu::Renderer,
-        screen: egui_wgpu::ScreenDescriptor,
-    ) -> PendingFrame {
-        self.tick(Instant::now());
-        let full_output = ctx.run_ui(raw_input, |ui| self.ui(ui));
-        let mut repaint_delay = full_output
-            .viewport_output
-            .get(&egui::ViewportId::ROOT)
-            .map(|v| v.repaint_delay)
-            .unwrap_or(Duration::MAX);
-
-        let resources = FractalResources::of(egui_renderer);
-        if std::mem::take(&mut self.dump_requested)
-            && let Err(e) = self.debug_dump(device, queue, &mut resources.renderer)
+    /// Takes up the reference the work in flight settled on, once it has.
+    pub(crate) fn take_reference(&mut self) {
+        if let Some((cancel, Some(update))) = work::finished(&mut self.reference_work)
+            && !cancel.is_cancelled()
         {
-            eprintln!("Debug dump failed: {e:#}");
-        }
-        // After egui has applied this frame's zoom, pan and settings. A still
-        // view being anti-aliased comes straight back for its next subframe.
-        if self.prepare_fractal(device, queue, resources) {
-            repaint_delay = Duration::ZERO;
-        }
-        if self.reference_work.is_some() {
-            repaint_delay = repaint_delay.min(REFERENCE_POLL);
-        }
-
-        let paint_jobs = ctx.tessellate(full_output.shapes, full_output.pixels_per_point);
-        // `TexturesDelta` asserts on drop that every delta was applied, so drain it.
-        let mut textures_delta = full_output.textures_delta;
-        for (id, deltas) in textures_delta.set.drain() {
-            for delta in deltas {
-                egui_renderer.update_texture(device, queue, id, &delta);
-            }
-        }
-
-        let mut encoder = device.create_command_encoder(&Default::default());
-        // Calls FractalCallback::prepare(), rendering the fractal offscreen.
-        // egui's contract: the command buffers it collects from callback
-        // `prepare()`s run before the pass that consumes them.
-        let commands = egui_renderer.update_buffers(device, queue, &mut encoder, &paint_jobs, &screen);
-        // A Live histogram frame just drawn by the last frame's table comes
-        // back to be recoloured by its own, so a still view ends on it.
-        if FractalResources::of(egui_renderer).renderer.lags() {
-            repaint_delay = Duration::ZERO;
-        }
-
-        PendingFrame {
-            encoder,
-            commands,
-            paint_jobs,
-            free: textures_delta.free.drain().collect(),
-            screen,
-            platform_output: full_output.platform_output,
-            repaint_delay,
-        }
-    }
-}
-
-impl PendingFrame {
-    /// Draws the frame into `target` — the fractal blitted under egui's widgets
-    /// — and submits it. With no target, because the surface had no frame to
-    /// give, the work is still submitted, so queued writes (egui's staging
-    /// belt) are flushed instead of growing unbounded.
-    pub(crate) fn finish(
-        mut self,
-        queue: &wgpu::Queue,
-        egui_renderer: &mut egui_wgpu::Renderer,
-        target: Option<&wgpu::TextureView>,
-    ) {
-        if let Some(view) = target {
-            let mut rpass = self
-                .encoder
-                .begin_render_pass(&wgpu::RenderPassDescriptor {
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view,
-                        resolve_target: None,
-                        depth_slice: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    ..Default::default()
-                })
-                .forget_lifetime();
-            // Calls FractalCallback::paint(), blitting the fractal under the widgets.
-            egui_renderer.render(&mut rpass, &self.paint_jobs, &self.screen);
-        }
-        self.commands.push(self.encoder.finish());
-        queue.submit(self.commands);
-
-        // Freed after painting: this frame's paint jobs may still reference them.
-        for id in self.free {
-            egui_renderer.free_texture(&id);
+            self.mandelbrot.adopt_reference(update);
         }
     }
 }
@@ -989,20 +911,24 @@ fn swatch(ui: &mut egui::Ui, colours: &[[u8; 4]], size: egui::Vec2) -> egui::Res
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::headless::tests::{gpu, gpu_binding_at_most, scratch_dir};
-    use crate::headless::{input, screen};
-    use crate::renderer::{FRACTAL_FORMAT, egui_renderer, read_back, texture};
     use egui::accesskit::Role;
     use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
+    use rsfractal_gpu::testing::{gpu, gpu_binding_at_most, in_the_bulb, seahorse};
+    use rsfractal_mandelbrot::cancel::Cancel;
     use rsfractal_mandelbrot::vector::Vector;
 
     const SIZE: egui::Vec2 = egui::vec2(1000.0, 700.0);
 
+    /// The viewer, with nothing of what shows it on its panel.
+    fn show(ui: &mut egui::Ui, viewer: &mut Viewer) {
+        viewer.ui(ui, |_| {}, |_| {});
+    }
+
     fn harness(viewer: Viewer) -> Harness<'static, Viewer> {
         let mut harness = Harness::builder()
             .with_size(SIZE)
-            .build_ui_state(|ui, viewer: &mut Viewer| viewer.ui(ui), viewer);
+            .build_ui_state(|ui, viewer: &mut Viewer| show(ui, viewer), viewer);
         harness.run();
         harness
     }
@@ -1032,12 +958,10 @@ mod tests {
     /// A viewer looking into Seahorse Valley at `zoom`, its perturbation state
     /// brought up to date.
     fn deep_viewer(zoom: f64) -> Viewer {
-        let mut viewer = Viewer::default();
-        viewer.mandelbrot.set_resolution(64, 48);
-        viewer.mandelbrot.position = Vector::new(-0.743_643_9, 0.131_825_9);
-        viewer.mandelbrot.set_zoom(zoom);
-        viewer.mandelbrot.update_perturbation_state();
-        viewer
+        Viewer {
+            mandelbrot: seahorse(zoom, 64, 48, 1000),
+            ..Viewer::default()
+        }
     }
 
     /// [`deep_viewer`] centred in the period-3 bulb, whose reference never
@@ -1045,20 +969,14 @@ mod tests {
     /// more than a GPU that binds 128 KiB can hold.
     fn unbound_viewer(zoom: f64) -> Viewer {
         let mut viewer = deep_viewer(zoom);
-        viewer.mandelbrot.high_precision_position = None;
-        viewer.mandelbrot.position = Vector::new(-0.122_561_17, 0.744_861_8);
         viewer.mandelbrot.max_iterations = 10_000;
+        viewer.mandelbrot = in_the_bulb(viewer.mandelbrot);
         viewer
     }
 
     /// The resources a viewer's frames are put to and drawn with.
     fn resources(device: &wgpu::Device, queue: &wgpu::Queue, viewer: &Viewer) -> FractalResources {
-        FractalResources::new(MandelbrotRenderer::new(
-            device,
-            queue,
-            &viewer.mandelbrot,
-            FRACTAL_FORMAT,
-        ))
+        rsfractal_gpu::testing::resources(device, queue, &viewer.mandelbrot)
     }
 
     /// Waits out the reference work in flight, then prepares the frame again,
@@ -1071,10 +989,8 @@ mod tests {
         resources: &mut FractalResources,
     ) -> bool {
         let mut refining = false;
-        while let Some(work) = &viewer.reference_work {
-            while !work.handle.is_finished() {
-                std::thread::sleep(Duration::from_millis(1));
-            }
+        while viewer.reference_work.is_some() {
+            std::thread::sleep(Duration::from_millis(1));
             refining = viewer.prepare_fractal(device, queue, resources);
         }
         refining
@@ -1176,13 +1092,19 @@ mod tests {
     fn the_flight_freezes_the_histogram() {
         let mut viewer = budget_viewer();
         viewer.mandelbrot.mapping = Mapping::Histogram;
-        let live = viewer.colour_params(64);
+        let live = viewer.colour_params(&viewer.mandelbrot, 64);
         assert_eq!(live, ColourParams::of(&viewer.mandelbrot, 64));
         viewer.flight = Some(Flight::new());
-        assert_eq!(viewer.colour_params(64), live.with_histogram(HistogramMode::Frozen));
-        assert!(viewer.colour_params(64) != live);
+        assert_eq!(
+            viewer.colour_params(&viewer.mandelbrot, 64),
+            live.with_histogram(HistogramMode::Frozen)
+        );
+        assert!(viewer.colour_params(&viewer.mandelbrot, 64) != live);
         viewer.mandelbrot.mapping = Mapping::Cyclic;
-        assert_eq!(viewer.colour_params(64), ColourParams::of(&viewer.mandelbrot, 64));
+        assert_eq!(
+            viewer.colour_params(&viewer.mandelbrot, 64),
+            ColourParams::of(&viewer.mandelbrot, 64)
+        );
     }
 
     /// The linear mapping takes a period where the cyclic one takes a
@@ -1356,10 +1278,7 @@ mod tests {
         let orbit = h.state().mandelbrot.active_orbit().cloned().unwrap();
         assert!(h.query_by_label("Perturbation: active").is_some());
         let cancel = Cancel::new();
-        h.state_mut().reference_work = Some(ReferenceWork {
-            cancel: cancel.clone(),
-            handle: std::thread::spawn(|| None),
-        });
+        h.state_mut().reference_work = Some(Work::start(work::thread, cancel.clone(), || None));
         slide(&h, "Rotation", 45.0);
         h.run();
         assert!(cancel.is_cancelled());
@@ -1372,7 +1291,7 @@ mod tests {
     }
 
     #[test]
-    fn the_buttons_reset_start_and_stop_and_dump() {
+    fn the_buttons_reset_start_and_stop() {
         let mut viewer = Viewer::default();
         viewer.mandelbrot.position = Vector::new(0.3, 0.3);
         viewer.mandelbrot.rotation = 1.0;
@@ -1387,10 +1306,26 @@ mod tests {
         assert!(h.query_by_label_contains("frames/s avg").is_some());
         click(&mut h, "Stop Benchmark");
         assert!(h.state().flight.is_none());
+    }
 
-        assert!(!h.state().dump_requested);
-        click(&mut h, "Debug Dump");
-        assert!(h.state().dump_requested, "left for the frame, which has the GPU");
+    /// What shows the viewer has its own buttons on the panel, and its own say
+    /// at the foot of it.
+    #[test]
+    fn the_panel_has_room_for_what_shows_it() {
+        let mut h = Harness::builder().with_size(SIZE).build_ui_state(
+            |ui, (viewer, asked): &mut (Viewer, bool)| {
+                let buttons = |ui: &mut egui::Ui| *asked |= ui.button("Print").clicked();
+                viewer.ui(ui, buttons, |ui| drop(ui.label("Out of paper")));
+            },
+            (Viewer::default(), false),
+        );
+        h.run();
+        let reset = h.get_by_label("Reset View").rect();
+        assert_eq!(h.get_by_label("Print").rect().min.y, reset.min.y, "beside it");
+        assert!(h.get_by_label("Out of paper").rect().min.y > h.get_by_label("Hide panel (H)").rect().max.y);
+        h.get_by_label("Print").click();
+        h.run();
+        assert!(h.state().1);
     }
 
     /// The fractal's viewport sizes the render, beside the panel or, hidden,
@@ -1402,12 +1337,26 @@ mod tests {
         assert!(beside > SIZE.x as usize / 2 && beside < SIZE.x as usize - 100);
         assert!(height > SIZE.y as usize - 50);
 
-        assert!(!h.state_mut().on_key(KeyCode::KeyH));
+        h.key_press(egui::Key::H);
         h.run();
         assert!(h.query_by_label("rsfractal").is_none());
         // The panel's width goes to the fractal; the height stays.
         assert!(h.state().mandelbrot.width > beside + 100);
         assert_eq!(h.state().mandelbrot.height, height);
+
+        // And back, by the button there is for a screen without keys.
+        click(&mut h, "Panel");
+        assert!(h.query_by_label("rsfractal").is_some() && h.state().mandelbrot.width == beside);
+        click(&mut h, "Hide panel (H)");
+        assert!(!h.state().show_ui);
+
+        // A pixel of the screen to each of its own, where asked for.
+        h.set_pixels_per_point(2.0);
+        h.run();
+        let points = h.state().mandelbrot.height;
+        h.state_mut().dense = true;
+        h.run();
+        assert_eq!(h.state().mandelbrot.height, 2 * points);
     }
 
     #[test]
@@ -1445,6 +1394,103 @@ mod tests {
         assert_eq!(viewer.mandelbrot.position.y, before.y);
     }
 
+    /// In a window shorter than the panel, the wheel over it brings up what is
+    /// below, and leaves the fractal alone.
+    #[test]
+    fn a_panel_taller_than_the_window_scrolls() {
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(900.0, 300.0))
+            .build_ui_state(|ui, viewer: &mut Viewer| show(ui, viewer), Viewer::default());
+        h.run();
+        let zoom = h.state().mandelbrot.zoom.x;
+        assert!(h.get_by_label("Hide panel (H)").rect().min.y > 300.0);
+        h.event(egui::Event::PointerMoved(egui::pos2(800.0, 150.0)));
+        h.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -2000.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.run_steps(20);
+        assert!(h.get_by_label("Hide panel (H)").rect().max.y <= 300.0);
+        assert_eq!(h.state().mandelbrot.zoom.x, zoom);
+    }
+
+    /// A double click zooms in on its point, and with Shift out from it; a
+    /// trackpad's pinch zooms about the pointer, and two fingers move and zoom
+    /// at once. Each ends the flight.
+    #[test]
+    fn clicks_and_pinches_zoom_about_their_point() {
+        // At a frame rate at which two clicks are near enough to be one double.
+        let mut h = Harness::builder()
+            .with_size(SIZE)
+            .with_step_dt(1.0 / 60.0)
+            .build_ui_state(|ui, viewer: &mut Viewer| show(ui, viewer), Viewer::default());
+        h.run();
+        let at = viewport_centre(&h) + egui::vec2(100.0, -50.0);
+        let start = h.state().mandelbrot.zoom.x;
+        let click = |h: &mut Harness<'_, Viewer>, modifiers: egui::Modifiers| {
+            h.state_mut().flight = Some(Flight::new());
+            h.event(egui::Event::PointerMoved(at));
+            h.step();
+            for _ in 0..2 {
+                for pressed in [true, false] {
+                    h.event_modifiers(
+                        egui::Event::PointerButton {
+                            pos: at,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers,
+                        },
+                        modifiers,
+                    );
+                    h.step();
+                }
+            }
+            assert!(h.state().flight.is_none());
+        };
+        let held = |h: &Harness<'_, Viewer>| {
+            // `at` is a hundred points right of the view's centre.
+            let m = &h.state().mandelbrot;
+            m.position.x as f64 + 200.0 / m.width as f64 * m.zoom.x
+        };
+        let point = held(&h);
+        // To within the margin the test's window leaves around the viewport,
+        // which `viewport_centre` does not count.
+        let margin = 12.0 * 2.0 * start / h.state().mandelbrot.width as f64;
+        click(&mut h, egui::Modifiers::NONE);
+        assert!((h.state().mandelbrot.zoom.x / start - 0.25).abs() < 1e-9);
+        assert!((held(&h) - point).abs() < margin, "the point stays under the pointer");
+        // Not a third click of the same.
+        h.run_steps(60);
+        click(&mut h, egui::Modifiers::SHIFT);
+        assert!((h.state().mandelbrot.zoom.x / start - 1.0).abs() < 1e-9);
+
+        h.event(egui::Event::Zoom(2.0));
+        h.step();
+        assert!((h.state().mandelbrot.zoom.x / start - 0.5).abs() < 1e-6);
+        assert!((held(&h) - point).abs() < margin);
+
+        let touch = |h: &mut Harness<'_, Viewer>, phase, spread: f32| {
+            for (id, side) in [(1, -1.0), (2, 1.0)] {
+                h.event(egui::Event::Touch {
+                    device_id: egui::TouchDeviceId(0),
+                    id: egui::TouchId(id),
+                    phase,
+                    pos: at + egui::vec2(side * spread, 0.0),
+                    force: None,
+                });
+            }
+            h.step();
+        };
+        h.state_mut().flight = Some(Flight::new());
+        touch(&mut h, egui::TouchPhase::Start, 50.0);
+        touch(&mut h, egui::TouchPhase::Move, 100.0);
+        assert!((h.state().mandelbrot.zoom.x / start - 0.25).abs() < 1e-3);
+        assert!(h.state().flight.is_none());
+    }
+
     /// A wheel notch is a line, which egui counts as forty points; a trackpad
     /// reports points; a page is the viewport's height.
     #[test]
@@ -1479,18 +1525,7 @@ mod tests {
     }
 
     #[test]
-    fn escape_quits_and_h_toggles_the_panel() {
-        let mut viewer = Viewer::default();
-        assert!(viewer.on_key(KeyCode::Escape));
-        assert!(!viewer.on_key(KeyCode::KeyH));
-        assert!(!viewer.show_ui);
-        assert!(!viewer.on_key(KeyCode::KeyH));
-        assert!(viewer.show_ui);
-        assert!(!viewer.on_key(KeyCode::KeyQ));
-    }
-
-    #[test]
-    fn tick_measures_the_frame_rate_and_ends_a_finished_flight() {
+    fn tick_measures_the_frame_rate() {
         let mut viewer = Viewer::default();
         let start = Instant::now();
         viewer.tick(start);
@@ -1499,12 +1534,18 @@ mod tests {
         // A repeated instant leaves the rate alone rather than dividing by zero.
         viewer.tick(start + Duration::from_millis(20));
         assert!((viewer.fps - 50.0).abs() < 1e-6);
+    }
 
-        viewer.flight = Some(Flight::new());
-        viewer.tick(start + Duration::from_millis(40));
+    #[test]
+    fn a_flight_ends_at_the_deepest_zoom() {
+        let mut viewer = Viewer {
+            flight: Some(Flight::new()),
+            ..Viewer::default()
+        };
+        viewer.advance_flight();
         assert!(viewer.flight.is_some(), "a flight in progress carries on");
         viewer.flight = Some(Flight::ending());
-        viewer.tick(start + Duration::from_millis(60));
+        viewer.advance_flight();
         assert!(viewer.flight.is_none(), "one at the deepest zoom ends");
     }
 
@@ -1616,11 +1657,6 @@ mod tests {
     #[test]
     fn a_still_view_is_refined_up_to_its_sample_count() {
         let (device, queue) = gpu();
-        let antialiased = |m: &Mandelbrot, samples: usize| {
-            let mut pixels = vec![0u8; m.width * m.height * 4];
-            m.render_antialiased(&mut pixels, samples);
-            pixels
-        };
         for (gpu_rendering, zoom) in [(true, 1e-7), (false, 1e-7), (true, 0.05)] {
             let mut viewer = deep_viewer(zoom);
             viewer.gpu_rendering = gpu_rendering;
@@ -1628,7 +1664,7 @@ mod tests {
             let mut resources = resources(&device, &queue, &viewer);
             let mut frame = |viewer: &mut Viewer| frame(viewer, (&device, &queue), &mut resources);
             let (plain, refining) = frame(&mut viewer);
-            assert!(plain == render_cpu(&viewer.mandelbrot));
+            assert!(plain == viewer.mandelbrot.image(1));
             assert!(refining && viewer.subframes == 1);
             let mut shown = plain.clone();
             for drawn in 2..=4 {
@@ -1637,15 +1673,12 @@ mod tests {
                 assert_eq!(viewer.subframes, drawn);
                 assert_eq!(refining, drawn < 4);
             }
-            assert!(
-                shown != plain && shown == antialiased(&viewer.mandelbrot, 4),
-                "{zoom:e}"
-            );
+            assert!(shown != plain && shown == viewer.mandelbrot.image(4), "{zoom:e}");
             assert!(frame(&mut viewer) == (shown, false) && viewer.subframes == 4);
 
             viewer.mandelbrot.samples = 6;
             frame(&mut viewer);
-            assert!(frame(&mut viewer) == (antialiased(&viewer.mandelbrot, 6), false));
+            assert!(frame(&mut viewer) == (viewer.mandelbrot.image(6), false));
 
             viewer.mandelbrot.antialiasing = false;
             assert!(frame(&mut viewer) == (plain.clone(), false));
@@ -1654,7 +1687,7 @@ mod tests {
             assert_eq!(viewer.subframes, 1);
 
             viewer.mandelbrot.pan(1.0, 0.0);
-            assert!(frame(&mut viewer).0 == render_cpu(&viewer.mandelbrot));
+            assert!(frame(&mut viewer).0 == viewer.mandelbrot.image(1));
             viewer.flight = Some(Flight::new());
             assert!(!frame(&mut viewer).1 && viewer.subframes == 1);
         }
@@ -1672,7 +1705,7 @@ mod tests {
         (viewer.mandelbrot.mapping, viewer.mandelbrot.histogram) = (Mapping::Histogram, HistogramMode::Live);
         viewer.mandelbrot.samples = 2;
         let still = viewer.mandelbrot.clone();
-        let own = render_cpu(&still);
+        let own = still.image(1);
         let mut resources = resources(&device, &queue, &viewer);
         // What is on show, and whether it waits for its own counts.
         let frame = |viewer: &mut Viewer, resources: &mut FractalResources| {
@@ -1752,7 +1785,6 @@ mod tests {
         // draw binds, but not for an orbit of ten thousand.
         let (device, queue) = gpu_binding_at_most(128 << 10);
         let mut viewer = unbound_viewer(1e-7);
-        viewer.dump_dir = scratch_dir("unbound");
         let mut resources = resources(&device, &queue, &viewer);
         viewer.prepare_fractal(&device, &queue, &mut resources);
         settle(&mut viewer, &device, &queue, &mut resources);
@@ -1761,10 +1793,6 @@ mod tests {
             resources.frame.as_ref().unwrap().content,
             FrameContent::Cpu(_)
         ));
-
-        let dir = viewer.debug_dump(&device, &queue, &mut resources.renderer).unwrap();
-        assert!(dir.join("cpu_render.png").exists());
-        assert!(!dir.join("gpu_render.png").exists());
     }
 
     /// The CPU frame that stands in for one the GPU cannot bind follows the
@@ -1799,7 +1827,7 @@ mod tests {
                 panic!("a CPU frame was expected");
             };
             assert!(resources.needs_render, "{zoom:e}: the frame was not redrawn");
-            assert!(*pixels == render_cpu(&viewer.mandelbrot), "{zoom:e}: a stale frame");
+            assert!(*pixels == viewer.mandelbrot.image(1), "{zoom:e}: a stale frame");
         }
     }
 
@@ -1853,34 +1881,18 @@ mod tests {
         viewer.mandelbrot.replace_reference();
         viewer.abandon_reference_work();
         assert!(first.is_cancelled());
-        while !viewer.reference_work.as_ref().unwrap().handle.is_finished() {
+        while viewer
+            .reference_work
+            .as_ref()
+            .is_some_and(|work| work.cancel.is_cancelled())
+        {
             std::thread::sleep(Duration::from_millis(1));
+            viewer.prepare_fractal(&device, &queue, &mut resources);
         }
-        viewer.prepare_fractal(&device, &queue, &mut resources);
         let again = viewer.reference_work.as_ref().expect("the turned view's own search");
         assert!(!again.cancel.is_cancelled());
         settle(&mut viewer, &device, &queue, &mut resources);
         assert!(!viewer.mandelbrot.update_perturbation_state_deferred());
-    }
-
-    /// While reference work is in flight the window keeps drawing, to look
-    /// for it landing — nothing else would wake it — and the panel says so.
-    #[test]
-    fn a_frame_with_work_in_flight_asks_to_be_drawn_again() {
-        let (device, queue) = gpu();
-        let format = FRACTAL_FORMAT;
-        let ctx = egui::Context::default();
-        let mut viewer = deep_viewer(1e-7);
-        viewer.mandelbrot.max_iterations *= 8;
-        let mut renderer = egui_renderer(&device, &queue, &viewer.mandelbrot, format);
-        let (input, screen) = (input(480, 320), screen(480, 320));
-        let frame = viewer.begin_frame(&ctx, input, &device, &queue, &mut renderer, screen);
-        assert!(viewer.reference_work.is_some());
-        assert!(frame.repaint_delay <= REFERENCE_POLL);
-        frame.finish(&queue, &mut renderer, None);
-
-        let h = harness(viewer);
-        assert!(h.query_by_label("  Updating the reference…").is_some());
     }
 
     /// The flight's frames wait for their reference: each is the benchmark's
@@ -1895,124 +1907,5 @@ mod tests {
         viewer.prepare_fractal(&device, &queue, &mut resources);
         assert!(viewer.reference_work.is_none());
         assert!(!viewer.mandelbrot.update_perturbation_state_deferred(), "up to date");
-    }
-
-    #[test]
-    fn a_dump_writes_the_state_and_both_renders() {
-        let (device, queue) = gpu();
-        let mut viewer = deep_viewer(1e-7);
-        viewer.dump_dir = scratch_dir("dump");
-        let renderer = &mut resources(&device, &queue, &viewer).renderer;
-        let dir = viewer.debug_dump(&device, &queue, renderer).unwrap();
-        let state = std::fs::read_to_string(dir.join("state.json")).unwrap();
-        let loaded = Mandelbrot::load_state(&state).unwrap();
-        assert_eq!(
-            loaded.high_precision_position,
-            viewer.mandelbrot.high_precision_position
-        );
-        for png in ["cpu_render.png", "gpu_render.png"] {
-            assert_eq!(image::open(dir.join(png)).unwrap().width(), 64);
-        }
-
-        // A directory that cannot be written is an error, not a panic.
-        viewer.dump_dir = viewer.dump_dir.join("missing").join("deeper");
-        assert!(viewer.debug_dump(&device, &queue, renderer).is_err());
-    }
-
-    /// A whole frame, panel and fractal, drawn into an offscreen target as it
-    /// would be into the window's surface.
-    #[test]
-    fn a_frame_draws_the_fractal_under_the_panel() {
-        let (device, queue) = gpu();
-        let (width, height) = (480u32, 320u32);
-        let format = FRACTAL_FORMAT;
-        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC;
-        let target = texture(&device, "target", (width, height), format, usage);
-        let view = target.create_view(&Default::default());
-
-        let ctx = egui::Context::default();
-        let mut viewer = Viewer {
-            dump_dir: scratch_dir("frame"),
-            ..Default::default()
-        };
-        let mut renderer = egui_renderer(&device, &queue, &viewer.mandelbrot, format);
-        let (input, screen) = (|| input(width, height), || screen(width, height));
-        // egui lays out over two passes, and a dump requested in one is taken
-        // by the frame.
-        for _ in 0..2 {
-            viewer.dump_requested = true;
-            let frame = viewer.begin_frame(&ctx, input(), &device, &queue, &mut renderer, screen());
-            // A still view being anti-aliased asks to be drawn again at once.
-            assert!(frame.repaint_delay.is_zero());
-            frame.finish(&queue, &mut renderer, Some(&view));
-        }
-        assert!(!viewer.dump_requested);
-        assert_eq!(std::fs::read_dir(&viewer.dump_dir).unwrap().count(), 2);
-
-        let pixels = read_back(&device, &queue, &target);
-        let at = |x: u32, y: u32| -> [u8; 4] { pixels[((y * width + x) * 4) as usize..][..4].try_into().unwrap() };
-        let (fractal_width, fractal_height) = (viewer.mandelbrot.width as u32, viewer.mandelbrot.height as u32);
-        assert!(fractal_width < width, "the panel takes the right");
-        // The view centre, at -0.5, is inside the set; the corner far outside.
-        assert_eq!(at(fractal_width / 2, fractal_height / 2), [0, 0, 0, 255]);
-        assert_ne!(at(1, 1), [0, 0, 0, 255]);
-        // The panel is drawn over the rest.
-        assert_ne!(at(width - 20, height / 2), [0, 0, 0, 255]);
-
-        // A Live histogram frame drawn by the last frame's table comes
-        // straight back to be recoloured by its own, and then rests.
-        (viewer.mandelbrot.mapping, viewer.mandelbrot.histogram) = (Mapping::Histogram, HistogramMode::Live);
-        viewer.mandelbrot.antialiasing = false;
-        let comes_back = |viewer: &mut Viewer, renderer: &mut egui_wgpu::Renderer| {
-            let frame = viewer.begin_frame(&ctx, input(), &device, &queue, renderer, screen());
-            let delay = frame.repaint_delay;
-            frame.finish(&queue, renderer, Some(&view));
-            delay.is_zero()
-        };
-        // Once egui has laid its panel out anew.
-        assert!((0..8).any(|_| !comes_back(&mut viewer, &mut renderer)));
-        viewer.mandelbrot.pan(4.0, 0.0);
-        assert!(comes_back(&mut viewer, &mut renderer), "lagging");
-        assert!(!comes_back(&mut viewer, &mut renderer), "recoloured");
-
-        // With no target the frame's work is still submitted; a dump that
-        // cannot be written is reported, and the frame goes on.
-        viewer.dump_dir = viewer.dump_dir.join("missing").join("deeper");
-        viewer.dump_requested = true;
-        let frame = viewer.begin_frame(&ctx, input(), &device, &queue, &mut renderer, screen());
-        frame.finish(&queue, &mut renderer, None);
-        assert!(!viewer.dump_requested);
-    }
-
-    /// A window shrunk to almost nothing — a single pixel, narrower than the
-    /// panel, a sliver, or minimised to no size at all — still lays out,
-    /// renders on either path, and draws a frame.
-    #[test]
-    fn a_window_of_almost_nothing_still_draws() {
-        let (device, queue) = gpu();
-        let format = FRACTAL_FORMAT;
-        let ctx = egui::Context::default();
-        let mut viewer = Viewer::default();
-        let mut renderer = egui_renderer(&device, &queue, &viewer.mandelbrot, format);
-        for (width, height) in [(0u32, 0u32), (1, 1), (100, 1), (1, 300), (60, 40)] {
-            // The surface is never configured smaller than a pixel.
-            let (side, up) = (width.max(1), height.max(1));
-            let usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
-            let view = texture(&device, "target", (side, up), format, usage).create_view(&Default::default());
-            for gpu_rendering in [true, false] {
-                viewer.gpu_rendering = gpu_rendering;
-                let (input, screen) = (input(width, height), screen(side, up));
-                let frame = viewer.begin_frame(&ctx, input, &device, &queue, &mut renderer, screen);
-                frame.finish(&queue, &mut renderer, Some(&view));
-                let m = &viewer.mandelbrot;
-                assert!(
-                    m.width >= 1 && m.height >= 1,
-                    "{width}x{height}: {}x{}",
-                    m.width,
-                    m.height
-                );
-                assert!(m.zoom.y.is_finite() && m.zoom.y > 0.0);
-            }
-        }
     }
 }

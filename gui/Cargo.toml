@@ -11,18 +11,18 @@ license.workspace = true
 
 [dependencies]
 rsfractal-mandelbrot = { path = "../mandelbrot" }
+rsfractal-gpu = { path = "../gpu" }
+rsfractal-viewer = { path = "../viewer" }
 winit = "*"
-# egui 0.37 stopped bundling its fonts by default; the panel needs them.
-egui = { version = "*", features = ["default_fonts"] }
-# wgpu comes through egui-wgpu's re-export, so the two can never be different
-# versions: a second wgpu would not share a Device with egui's renderer.
+egui = "*"
+# Its wgpu and rsfractal-gpu's have to be the same version: see gpu/Cargo.toml.
 egui-wgpu = "*"
 egui-winit = "*"
 anyhow = "*"
-bytemuck = { version = "*", features = ["derive"] }
 image = { version = "*", default-features = false, features = ["png"] }
 serde_json = "*"
 
 [dev-dependencies]
-# Drives the egui panel in tests through its accessibility tree.
+rsfractal-gpu = { path = "../gpu", features = ["testing"] }
+# Drives the panel in tests through its accessibility tree.
 egui_kittest = "*"

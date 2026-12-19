@@ -1,5 +1,6 @@
 use clap::Parser;
-use egui_wgpu::wgpu;
+use rsfractal_gpu::device::request_device;
+use rsfractal_gpu::{read_back, texture, wgpu};
 use rsfractal_mandelbrot::mandelbrot::linear_to_srgb;
 use rsfractal_tools::rng::Rng;
 use rsfractal_tools::timing::quantile;
@@ -22,17 +23,6 @@ use rsfractal_tools::timing::quantile;
 #[derive(Parser)]
 #[command(verbatim_doc_comment)]
 struct Args;
-
-fn block_on<F: std::future::Future>(f: F) -> F::Output {
-    let mut f = std::pin::pin!(f);
-    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-    loop {
-        if let std::task::Poll::Ready(v) = f.as_mut().poll(&mut cx) {
-            return v;
-        }
-        std::thread::yield_now();
-    }
-}
 
 /// A f32 with a full mantissa, uniform in `[lo, hi)`.
 fn uniform(rng: &mut Rng, lo: f64, hi: f64) -> f32 {
@@ -63,14 +53,8 @@ fn texels(b: &[u8]) -> Vec<[f32; 4]> {
 
 impl Gpu {
     fn new() -> Self {
-        let instance = wgpu::Instance::default();
-        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            ..Default::default()
-        }))
-        .expect("a GPU adapter");
+        let (adapter, device, queue) = request_device(&wgpu::Instance::default(), None);
         println!("adapter: {:?}", adapter.get_info().name);
-        let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).expect("a device");
         Gpu { device, queue }
     }
 
@@ -261,28 +245,8 @@ fn fs_main(@builtin(position) p: vec4f) -> @location(0) vec4f {{
         });
         assert!(input.len().is_multiple_of(256));
         let (width, height) = (256u32, input.len() as u32 / 256);
-        let target = device.create_texture(&wgpu::TextureDescriptor {
-            label: None,
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
-        let texel = format.block_copy_size(None).unwrap();
-        let row = (width * texel).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-        let staging = device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size: (row * height) as u64,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
+        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC;
+        let target = texture(device, "target", (width, height), format, usage);
         let view = target.create_view(&Default::default());
         let mut encoder = device.create_command_encoder(&Default::default());
         {
@@ -302,33 +266,8 @@ fn fs_main(@builtin(position) p: vec4f) -> @location(0) vec4f {{
             pass.set_bind_group(0, &bind_group, &[]);
             pass.draw(0..3, 0..1);
         }
-        encoder.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture: &target,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &staging,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(row),
-                    rows_per_image: Some(height),
-                },
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
         self.queue.submit(std::iter::once(encoder.finish()));
-        let data = self.read(&staging);
-        data.chunks(row as usize)
-            .flat_map(|r| &r[..(width * texel) as usize])
-            .copied()
-            .collect()
+        read_back(device, &self.queue, &target)
     }
 }
 

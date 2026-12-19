@@ -1,5 +1,5 @@
-# Native builds are stable: mandelbrot, gui, tools, and the wasm crate's
-# plain-Rust modules, which are tested natively. The web app is not: wasm32
+# Native builds are stable: every crate's, the wasm crate's plain-Rust modules
+# among them, which are tested natively. The web app is not: wasm32
 # needs +atomics and -Z build-std for shared-memory threading, both
 # nightly-only, so wasm/rust-toolchain picks nightly inside wasm/, where trunk
 # builds it (see the README).

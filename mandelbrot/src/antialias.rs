@@ -15,7 +15,7 @@
 //! subframe alike to the bit, as they draw a frame. They average alike too:
 //! both decode the sRGB bytes each subframe is drawn as through
 //! [`srgb_decode_table`], sum them in f32 in subframe order, and encode the
-//! mean through the shared [`srgb_encode_table`] — `accumulate.wgsl` in the GUI
+//! mean through the shared [`srgb_encode_table`] — `accumulate.wgsl` on the GPU
 //! is [`Accumulator`] operation for operation. Averaging the bytes rather than
 //! the colours before they are encoded costs a subframe at most half a code
 //! value, which the average shrinks; in return the fractal shaders stay as they
@@ -207,6 +207,13 @@ impl Mandelbrot {
             accumulator.add(&subframe);
         }
         accumulator.resolve(pixels);
+    }
+
+    /// [`Self::render_antialiased`] into a buffer of its own: RGBA, row-major.
+    pub fn image(&self, samples: usize) -> Vec<u8> {
+        let mut pixels = vec![0; self.width * self.height * 4];
+        self.render_antialiased(&mut pixels, samples);
+        pixels
     }
 }
 

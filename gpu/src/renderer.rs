@@ -1,15 +1,21 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
+#[cfg(not(target_arch = "wasm32"))]
 use std::thread::JoinHandle;
 
-use egui_wgpu::wgpu::{self, util::DeviceExt};
 use rsfractal_mandelbrot::antialias::{resolve_scale, srgb_decode_table, subframe_offset};
 use rsfractal_mandelbrot::histogram::{BINS, Bins, HistogramMode, HistogramState, QUANTILES, Quantiles};
 use rsfractal_mandelbrot::mandelbrot::{COLORING_LUT_SIZE, Coloring, Mandelbrot, Mapping, srgb_encode_table};
 use rsfractal_mandelbrot::perturbation::{OrbitValue, ReferenceOrbit};
 use rsfractal_mandelbrot::stripes::{STRIPE_RUNS, StripeTable};
 
-use crate::bench::GpuTimer;
+use wgpu::util::DeviceExt;
+
+use crate::timer::GpuTimer;
+
+mod pieces;
+
+use pieces::Pieces;
 
 /// The format every fractal target is rendered in — the offscreen texture, the
 /// image a dump reads back, the CPU path's upload. Fixed rather than the
@@ -20,7 +26,7 @@ use crate::bench::GpuTimer;
 /// through the CPU's own table, where an sRGB target's hardware encode is off
 /// by a code value for one input in seventy. The blit reads the same texture
 /// through [`FRACTAL_VIEW_FORMAT`], to filter it in linear light.
-pub(crate) const FRACTAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+pub const FRACTAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
 /// How the blit sees the offscreen texture: as the sRGB it holds.
 const FRACTAL_VIEW_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
@@ -131,7 +137,7 @@ struct ColourUniforms {
 /// buffer. Everything here changes the colours alone, so a frame whose
 /// uniforms are unchanged is recoloured from its planes, not iterated again.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct ColourParams {
+pub struct ColourParams {
     uniforms: ColourUniforms,
     /// How the table a frame is ranked by is kept, for [`Mapping::Histogram`]
     /// alone.
@@ -139,7 +145,7 @@ pub(crate) struct ColourParams {
 }
 
 impl ColourParams {
-    pub(crate) fn of(mandelbrot: &Mandelbrot, viewport_width: u32) -> Self {
+    pub fn of(mandelbrot: &Mandelbrot, viewport_width: u32) -> Self {
         let mut shading = mandelbrot.shading_params(viewport_width as f64).bits();
         (shading[1], shading[8]) = (0, 0);
         let stripes = mandelbrot.stripes.setup(mandelbrot.bailout);
@@ -157,7 +163,7 @@ impl ColourParams {
 
     /// These colours with the histogram's table kept as `mode` says, where
     /// the frame is ranked by one: Frozen while the flight flies.
-    pub(crate) fn with_histogram(self, mode: HistogramMode) -> Self {
+    pub fn with_histogram(self, mode: HistogramMode) -> Self {
         Self {
             histogram: self.histogram.and(Some(mode)),
             ..self
@@ -253,7 +259,7 @@ enum LoopParams {
 /// What one draw's escapes are iterated from: a function of the view alone,
 /// whatever the GPU holds of it.
 #[derive(Clone, Copy)]
-pub(crate) struct Uniforms {
+pub struct Uniforms {
     variant: Variant,
     params: LoopParams,
 }
@@ -261,7 +267,7 @@ pub(crate) struct Uniforms {
 impl Uniforms {
     /// For drawing `mandelbrot` on a `width × height` target, every pixel
     /// sampled `jitter` pixels from its centre.
-    pub(crate) fn of(mandelbrot: &Mandelbrot, (width, height): (u32, u32), jitter: (f64, f64)) -> Self {
+    pub fn of(mandelbrot: &Mandelbrot, (width, height): (u32, u32), jitter: (f64, f64)) -> Self {
         let size = (width as f64, height as f64);
         Self {
             variant: Variant::of(mandelbrot),
@@ -279,13 +285,22 @@ impl Uniforms {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn perturbed(&self) -> bool {
+    /// Whether it is iterated around a reference.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn perturbed(&self) -> bool {
         matches!(self.params, LoopParams::Perturbation(_))
     }
 
+    /// The budget: the most iterations a pixel of the frame takes.
+    fn max_iterations(&self) -> u32 {
+        match &self.params {
+            LoopParams::Direct(params) => params.max_iterations,
+            LoopParams::Perturbation(params) => params.max_iterations,
+        }
+    }
+
     /// Whether the frame writes the extra plane as well as the escape plane.
-    pub(crate) fn extra(&self) -> bool {
+    pub fn extra(&self) -> bool {
         self.variant.extra()
     }
 }
@@ -337,6 +352,7 @@ impl Variant {
 
     /// Every one there is, in the order a session is likely to want them
     /// precompiled: its first frame, direct and plain, builds its own meanwhile.
+    #[cfg(not(target_arch = "wasm32"))]
     fn all() -> impl Iterator<Item = Self> {
         let perturbed = |interior, scaled| Loop::Perturbed { interior, scaled };
         let paths = [
@@ -500,16 +516,26 @@ fn draw_fullscreen(
     bind_group: &wgpu::BindGroup,
     timestamps: Option<wgpu::RenderPassTimestampWrites>,
 ) {
-    draw_fullscreen_with(encoder, &[target], pipeline, &[bind_group], timestamps);
+    draw_fullscreen_with(encoder, &[target], pipeline, &[bind_group], None, timestamps);
+}
+
+/// Part of a frame, in pixels from its top left.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Region {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
 }
 
 /// [`draw_fullscreen`] into several targets, with bind groups numbered from
-/// zero.
+/// zero; or into `region` of them alone, the rest left as it is.
 fn draw_fullscreen_with(
     encoder: &mut wgpu::CommandEncoder,
     targets: &[&wgpu::TextureView],
     pipeline: &wgpu::RenderPipeline,
     bind_groups: &[&wgpu::BindGroup],
+    region: Option<Region>,
     timestamps: Option<wgpu::RenderPassTimestampWrites>,
 ) {
     let attachments: Vec<_> = targets
@@ -519,7 +545,10 @@ fn draw_fullscreen_with(
                 view,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    load: match region {
+                        None => wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        Some(_) => wgpu::LoadOp::Load,
+                    },
                     store: wgpu::StoreOp::Store,
                 },
                 depth_slice: None,
@@ -531,6 +560,9 @@ fn draw_fullscreen_with(
         timestamp_writes: timestamps,
         ..Default::default()
     });
+    if let Some(Region { x, y, width, height }) = region {
+        rpass.set_scissor_rect(x, y, width, height);
+    }
     rpass.set_pipeline(pipeline);
     for (index, bind_group) in bind_groups.iter().enumerate() {
         rpass.set_bind_group(index as u32, *bind_group, &[]);
@@ -640,13 +672,13 @@ fn bind_group(
 /// from, and the map ahead of the table, [`Mandelbrot::palette_map`]. Equal
 /// keys, equal buffers.
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub(crate) struct PaletteKey {
+pub struct PaletteKey {
     table: (Coloring, usize, bool),
     map: [u32; 8],
 }
 
 impl PaletteKey {
-    pub(crate) fn of(mandelbrot: &Mandelbrot) -> Self {
+    pub fn of(mandelbrot: &Mandelbrot) -> Self {
         Self {
             table: mandelbrot.lut_key(),
             map: mandelbrot.palette_map(),
@@ -676,7 +708,7 @@ fn write_palette(queue: &wgpu::Queue, palette: &wgpu::Buffer, mandelbrot: &Mande
     }
 }
 
-pub(crate) struct MandelbrotRenderer {
+pub struct MandelbrotRenderer {
     /// What iterates the frames. Shared with the thread of
     /// [`Self::precompile`].
     pipelines: Arc<Pipelines>,
@@ -738,7 +770,7 @@ pub(crate) struct MandelbrotRenderer {
 /// A frame's escapes, as the iteration pipelines write them for the colour
 /// pass: [`ESCAPE_FORMAT`] and, for a frame that stripes or shades,
 /// [`EXTRA_FORMAT`], eight and sixteen bytes a pixel.
-pub(crate) struct Planes {
+pub struct Planes {
     escape: wgpu::Texture,
     escape_view: wgpu::TextureView,
     extra: Option<(wgpu::Texture, wgpu::TextureView)>,
@@ -827,13 +859,15 @@ impl Histogram {
 
     /// Counts `planes`' escapes after what `encoder` holds, submitted with
     /// it, and copies the counts out for reading, once the counts on their
-    /// way back before them are in the table; the submission.
+    /// way back before them are in the table; the submission. `arrived` is
+    /// called once they can be read.
     fn send(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         mut encoder: wgpu::CommandEncoder,
         planes: &Planes,
+        arrived: impl FnOnce() + Send + 'static,
     ) -> wgpu::SubmissionIndex {
         self.settle(device, queue);
         encoder.clear_buffer(&self.counts, 0, None);
@@ -848,7 +882,9 @@ impl Histogram {
         }
         encoder.copy_buffer_to_buffer(&self.counts, 0, &self.readback, 0, None);
         let submission = queue.submit(std::iter::once(encoder.finish()));
-        self.readback.slice(..).map_async(wgpu::MapMode::Read, |_| ());
+        self.readback
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |_| arrived());
         submission
     }
 
@@ -919,7 +955,7 @@ impl Planes {
 }
 
 /// Where anti-aliased subframes are drawn and summed, at one size.
-pub(crate) struct Accumulation {
+pub struct Accumulation {
     /// Each subframe in turn, drawn by the fractal pipelines as a frame is.
     subframe: wgpu::Texture,
     subframe_view: wgpu::TextureView,
@@ -1066,7 +1102,7 @@ pub(crate) fn buffer(device: &wgpu::Device, label: &str, size: u64, usage: wgpu:
 }
 
 /// A `width × height` texture of `format`, for `usage`.
-pub(crate) fn texture(
+pub fn texture(
     device: &wgpu::Device,
     label: &str,
     (width, height): (u32, u32),
@@ -1091,7 +1127,10 @@ pub(crate) fn texture(
 
 impl MandelbrotRenderer {
     /// `surface_format` is the blit's target, the only one that is the window's.
-    pub(crate) fn new(
+    // A browser's pipelines stay on the thread that made them, and so does the
+    // `Arc` there.
+    #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
+    pub fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         mandelbrot: &Mandelbrot,
@@ -1206,8 +1245,10 @@ impl MandelbrotRenderer {
     /// Builds every iteration pipeline on a thread of its own, so that the
     /// first frame to want one need not wait while it is built. One that is
     /// not there yet is built by the frame, as it would be without this:
-    /// nothing waits for the thread.
-    pub(crate) fn precompile(&self) -> JoinHandle<()> {
+    /// nothing waits for the thread. Not in a browser, whose pipelines belong
+    /// to the thread that made the device.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn precompile(&self) -> JoinHandle<()> {
         let pipelines = Arc::clone(&self.pipelines);
         std::thread::Builder::new()
             .name("pipelines".into())
@@ -1229,7 +1270,7 @@ impl MandelbrotRenderer {
     /// where a deep view's orbit or table is past what the device can bind:
     /// that view is left to the CPU.
     #[must_use]
-    pub(crate) fn sync(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, mandelbrot: &Mandelbrot) -> bool {
+    pub fn sync(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, mandelbrot: &Mandelbrot) -> bool {
         let palette = PaletteKey::of(mandelbrot);
         if palette != self.palette_written {
             write_palette(
@@ -1328,7 +1369,7 @@ impl MandelbrotRenderer {
     }
 
     /// Planes for a `width × height` frame, the extra one too where `extra`.
-    pub(crate) fn planes(&self, device: &wgpu::Device, (width, height): (u32, u32), extra: bool) -> Planes {
+    pub fn planes(&self, device: &wgpu::Device, (width, height): (u32, u32), extra: bool) -> Planes {
         let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
             | wgpu::TextureUsages::TEXTURE_BINDING
             | wgpu::TextureUsages::COPY_SRC;
@@ -1376,16 +1417,36 @@ impl MandelbrotRenderer {
         }
     }
 
+    /// Makes the anchor planes ones `uniforms`' frame of `size` can be iterated
+    /// into, its escapes not counted yet.
+    fn fit_anchor(&mut self, device: &wgpu::Device, size: (u32, u32), uniforms: &Uniforms) {
+        let mut anchor = self.anchor.take();
+        self.ensure_planes(device, &mut anchor, size, uniforms.extra());
+        (self.anchor, self.counted) = (anchor, None);
+    }
+
+    /// The mode the escapes `content` is coloured from are still to be counted
+    /// by, if they are: counted once a mode since they were iterated, and never
+    /// for a subframe, which is ranked by its frame's table.
+    fn uncounted(&self, content: &FrameContent) -> Option<HistogramMode> {
+        match content {
+            FrameContent::Gpu { colour, .. } | FrameContent::Recolour(colour) => colour.histogram,
+            _ => None,
+        }
+        .filter(|&mode| self.counted != Some(mode))
+    }
+
     /// Writes `uniforms` and iterates the pipeline they are for into `planes`,
-    /// which must have the extra plane if the frame writes one, timing the pass
-    /// when given `timestamps` to write. [`Self::sync`] has the view's buffers
-    /// resident.
-    pub(crate) fn iterate(
+    /// which must have the extra plane if the frame writes one: all of them, or
+    /// `region` alone. Times the pass when given `timestamps` to write.
+    /// [`Self::sync`] has the view's buffers resident.
+    fn iterate(
         &self,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         planes: &Planes,
         uniforms: &Uniforms,
+        region: Option<Region>,
         timestamps: Option<wgpu::RenderPassTimestampWrites>,
     ) {
         #[cfg(test)]
@@ -1407,12 +1468,12 @@ impl MandelbrotRenderer {
         };
         queue.write_buffer(buffer, 0, uniforms.bytes());
         let pipeline = self.pipelines.get(uniforms.variant);
-        draw_fullscreen_with(encoder, &targets, &pipeline, &groups, timestamps);
+        draw_fullscreen_with(encoder, &targets, &pipeline, &groups, region, timestamps);
     }
 
     /// Writes `colour` and colours `planes` into `target`, timing the pass
     /// when given `timestamps` to write.
-    pub(crate) fn colour(
+    pub fn colour(
         &self,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
@@ -1435,7 +1496,7 @@ impl MandelbrotRenderer {
     /// `timer` times both passes together. A frame ranked by the histogram
     /// is counted between the two, unless its table is frozen and made.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn draw(
+    pub fn draw(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -1470,10 +1531,17 @@ impl MandelbrotRenderer {
         };
         // Iterated in a submission of its own, which the counts follow.
         let mut iteration = device.create_command_encoder(&Default::default());
-        self.iterate(queue, &mut iteration, planes, uniforms, timer.map(GpuTimer::begins));
+        self.iterate(
+            queue,
+            &mut iteration,
+            planes,
+            uniforms,
+            None,
+            timer.map(GpuTimer::begins),
+        );
         let defer = mode == HistogramMode::Smoothed || (lag && mode == HistogramMode::Live);
         if defer && self.histogram.state.table().is_some() {
-            let submission = self.histogram.send(device, queue, iteration, planes);
+            let submission = self.histogram.send(device, queue, iteration, planes, || ());
             self.histogram.pending = Some((mode, submission));
         } else {
             self.count(device, queue, iteration, planes, mode);
@@ -1494,7 +1562,7 @@ impl MandelbrotRenderer {
         colour: &ColourParams,
         timer: Option<&GpuTimer>,
     ) {
-        self.iterate(queue, encoder, planes, uniforms, timer.map(GpuTimer::begins));
+        self.iterate(queue, encoder, planes, uniforms, None, timer.map(GpuTimer::begins));
         self.colour(queue, encoder, planes, target, colour, timer.map(GpuTimer::ends));
     }
 
@@ -1510,20 +1578,20 @@ impl MandelbrotRenderer {
         planes: &Planes,
         mode: HistogramMode,
     ) -> Bins {
-        let submission = self.histogram.send(device, queue, encoder, planes);
+        let submission = self.histogram.send(device, queue, encoder, planes, || ());
         self.histogram.receive(device, queue, mode, submission)
     }
 
     /// Whether the frame on show is a Live histogram frame ranked by the last
     /// frame's table, its own counts on their way back: the window comes back
     /// for it, to recolour it by them.
-    pub(crate) fn lags(&self) -> bool {
+    pub fn lags(&self) -> bool {
         self.histogram.lags()
     }
 
     /// Somewhere to draw and sum `width × height` subframes, or `None` if the
     /// sums are past what the device can bind: that view is not refined.
-    pub(crate) fn accumulation(&self, device: &wgpu::Device, width: u32, height: u32) -> Option<Accumulation> {
+    pub fn accumulation(&self, device: &wgpu::Device, width: u32, height: u32) -> Option<Accumulation> {
         let size = 3 * size_of::<f32>() as u64 * width as u64 * height as u64;
         if size > largest_binding(device) {
             return None;
@@ -1562,7 +1630,7 @@ impl MandelbrotRenderer {
     /// Adds the subframe `accumulation` holds to its sums, as the `samples`th,
     /// and draws the mean of all `samples` into `target`, timing the pass when
     /// given `timestamps` to write. The first starts the sums afresh.
-    pub(crate) fn add_subframe(
+    pub fn add_subframe(
         &self,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
@@ -1587,7 +1655,7 @@ impl MandelbrotRenderer {
     /// iterated into planes of their own, so the anchor's, which the plain
     /// frame was coloured from, can still be recoloured. False, and nothing
     /// drawn, for a view whose sums the device cannot bind.
-    pub(crate) fn refine(
+    fn refine(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -1595,26 +1663,41 @@ impl MandelbrotRenderer {
         (uniforms, colour): (&Uniforms, &ColourParams),
         index: usize,
     ) -> bool {
-        let Some(offscreen) = &self.offscreen else {
+        if !self.prepare_refinement(device, uniforms) {
+            return false;
+        }
+        let scratch = self.scratch.as_ref().expect("prepared");
+        self.iterate(queue, encoder, scratch, uniforms, None, None);
+        self.average(queue, encoder, colour, index);
+        true
+    }
+
+    /// Makes what [`Self::refine`] draws the next subframe into, at the size of
+    /// the frame on show: the sums and planes. False where the device cannot
+    /// bind the sums, or there is no frame.
+    fn prepare_refinement(&mut self, device: &wgpu::Device, uniforms: &Uniforms) -> bool {
+        let Some(size @ (width, height)) = self.offscreen.as_ref().map(|o| (o.width, o.height)) else {
             return false;
         };
-        let (width, height) = (offscreen.width, offscreen.height);
         if self
             .accumulation
             .as_ref()
-            .is_none_or(|a| (a.subframe.width(), a.subframe.height()) != (width, height))
+            .is_none_or(|a| (a.subframe.width(), a.subframe.height()) != size)
         {
             self.accumulation = self.accumulation(device, width, height);
         }
-        if self.accumulation.is_none() {
-            return false;
-        }
         let mut scratch = self.scratch.take();
-        self.ensure_planes(device, &mut scratch, (width, height), uniforms.extra());
+        self.ensure_planes(device, &mut scratch, size, uniforms.extra());
         self.scratch = scratch;
+        self.accumulation.is_some()
+    }
+
+    /// Colours the subframe the scratch planes hold, as the `index`th after the
+    /// plain frame, and leaves the mean so far in the offscreen target.
+    fn average(&self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, colour: &ColourParams, index: usize) {
         let (Some(offscreen), Some(accumulation), Some(scratch)) = (&self.offscreen, &self.accumulation, &self.scratch)
         else {
-            return false;
+            return;
         };
         if index <= 1 {
             encoder.copy_texture_to_texture(
@@ -1624,17 +1707,8 @@ impl MandelbrotRenderer {
             );
             self.add_subframe(queue, encoder, accumulation, &offscreen.view, 1, None);
         }
-        self.draw_uncounted(
-            queue,
-            encoder,
-            scratch,
-            &accumulation.subframe_view,
-            uniforms,
-            colour,
-            None,
-        );
+        self.colour(queue, encoder, scratch, &accumulation.subframe_view, colour, None);
         self.add_subframe(queue, encoder, accumulation, &offscreen.view, index + 1, None);
-        true
     }
 
     fn ensure_offscreen(&mut self, device: &wgpu::Device, width: u32, height: u32) {
@@ -1715,9 +1789,8 @@ impl MandelbrotRenderer {
         }
         match content {
             FrameContent::Gpu { uniforms, colour } => {
-                let mut anchor = self.anchor.take();
-                self.ensure_planes(device, &mut anchor, (width, height), uniforms.extra());
-                let anchor = anchor.expect("made above");
+                self.fit_anchor(device, (width, height), uniforms);
+                let anchor = self.anchor.take().expect("made above");
                 let target = &self.offscreen.as_ref().expect("made above").view.clone();
                 self.draw_lagging(device, queue, encoder, &anchor, target, (uniforms, colour), timer, true);
                 self.counted = colour.histogram;
@@ -1732,9 +1805,7 @@ impl MandelbrotRenderer {
                 if anchor.size() == (width, height) {
                     // Counted afresh where the frame has not been since it
                     // was iterated, or the table is to be kept another way.
-                    if let Some(mode) = colour.histogram
-                        && self.counted != Some(mode)
-                    {
+                    if let Some(mode) = self.uncounted(content) {
                         if !self.histogram.keeps(device, queue, mode) {
                             let encoder = device.create_command_encoder(&Default::default());
                             self.count(device, queue, encoder, &anchor, mode);
@@ -1753,31 +1824,54 @@ impl MandelbrotRenderer {
             } => {
                 self.refine(device, queue, encoder, (uniforms, colour), *index);
             }
-            FrameContent::Cpu(pixels) => queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &self.offscreen.as_ref().expect("made above").texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                pixels,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(width * 4),
-                    rows_per_image: None,
-                },
-                wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-            ),
+            FrameContent::Cpu(pixels) => self.upload(queue, pixels),
+        }
+    }
+
+    /// Writes `pixels`, a frame the CPU drew, into the offscreen target, which is
+    /// of its size.
+    fn upload(&self, queue: &wgpu::Queue, pixels: &[u8]) {
+        let Some(offscreen) = &self.offscreen else {
+            return;
+        };
+        queue.write_texture(
+            offscreen.texture.as_image_copy(),
+            pixels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(offscreen.width * 4),
+                rows_per_image: None,
+            },
+            offscreen.texture.size(),
+        );
+    }
+
+    /// What is left of `content` once its planes are iterated, and counted if
+    /// they are to be: coloured into the offscreen target, averaged into it, or
+    /// uploaded.
+    fn finish(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        (width, height): (u32, u32),
+        content: &FrameContent,
+    ) {
+        self.ensure_offscreen(device, width, height);
+        match content {
+            FrameContent::Gpu { colour, .. } | FrameContent::Recolour(colour) => {
+                if let (Some(offscreen), Some(anchor)) = (&self.offscreen, &self.anchor) {
+                    self.colour(queue, encoder, anchor, &offscreen.view, colour, None);
+                }
+            }
+            FrameContent::Subframe { colour, index, .. } => self.average(queue, encoder, colour, *index),
+            FrameContent::Cpu(pixels) => self.upload(queue, pixels),
         }
     }
 
     /// Draws `mandelbrot` on the GPU at its own resolution and reads it back as
     /// RGBA bytes, for a dump; `None` when the GPU cannot hold its reference.
-    pub(crate) fn render_to_image(
+    pub fn render_to_image(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -1789,7 +1883,7 @@ impl MandelbrotRenderer {
     /// [`Self::render_to_image`] anti-aliased: the mean of `samples` subframes,
     /// as [`Mandelbrot::render_antialiased`] draws it on the CPU, to the bit.
     /// `None` as well when the device cannot bind the sums.
-    pub(crate) fn render_to_image_antialiased(
+    pub fn render_to_image_antialiased(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -1850,7 +1944,7 @@ impl MandelbrotRenderer {
 /// The contents of `texture`, read back row by row without the padding a copy
 /// to a buffer has to have: four bytes a texel for a frame, eight or sixteen
 /// for a plane.
-pub(crate) fn read_back(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture) -> Vec<u8> {
+pub fn read_back(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture) -> Vec<u8> {
     let (width, height) = (texture.width(), texture.height());
     let texel = texture.format().block_copy_size(None).expect("a colour format");
     let unpadded_bytes_per_row = width * texel;
@@ -1908,89 +2002,114 @@ pub(crate) fn read_back(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wg
     result
 }
 
-/// egui's renderer for a `format` target, holding the fractal's resources for
-/// its paint callback: what the window draws with, and the frame tests too.
-pub(crate) fn egui_renderer(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    mandelbrot: &Mandelbrot,
-    format: wgpu::TextureFormat,
-) -> egui_wgpu::Renderer {
-    let mut renderer = egui_wgpu::Renderer::new(device, format, Default::default());
-    renderer
-        .callback_resources
-        .insert(FractalResources::new(MandelbrotRenderer::new(
-            device, queue, mandelbrot, format,
-        )));
-    renderer
-}
-
-/// Persistent GPU resources for the fractal, stored in egui's CallbackResources.
-pub(crate) struct FractalResources {
+/// What shows the fractal holds of it from one frame to the next: the renderer,
+/// and the frame to draw.
+pub struct FractalResources {
     pub renderer: MandelbrotRenderer,
     /// Replaced, after the perturbation update, whenever the view changed.
     pub frame: Option<Frame>,
-    /// Set true when `frame` is replaced. prepare() clears after rendering.
+    /// Set true when `frame` is replaced, and cleared once it is drawn.
     pub needs_render: bool,
     /// Times each GPU frame's pass, for the headless flight.
     pub timer: Option<GpuTimer>,
+    /// How far the frame has come, where it is drawn in pieces.
+    pieces: Option<Pieces>,
 }
 
 impl FractalResources {
-    pub(crate) fn new(renderer: MandelbrotRenderer) -> Self {
+    pub fn new(renderer: MandelbrotRenderer) -> Self {
         Self {
             renderer,
             frame: None,
-            needs_render: true,
+            needs_render: false,
             timer: None,
+            pieces: None,
         }
     }
 
-    /// The fractal's, of those [`egui_renderer`] made its renderer with.
-    pub(crate) fn of(renderer: &mut egui_wgpu::Renderer) -> &mut Self {
-        renderer
-            .callback_resources
-            .get_mut()
-            .expect("the renderer was given the fractal's resources")
+    /// [`Self::new`] for what may not wait for the GPU, as a web page's thread
+    /// may not: [`Self::draw`] then takes a frame as far as it goes without, a
+    /// piece at a time, and is to be called again while [`Self::needs_render`].
+    /// `clock` is the time in milliseconds, from any origin.
+    pub fn in_pieces(renderer: MandelbrotRenderer, clock: fn() -> f64) -> Self {
+        Self {
+            pieces: Some(Pieces::new(clock)),
+            ..Self::new(renderer)
+        }
     }
 
-    /// Has the next paint draw `content` at `size`.
-    pub(crate) fn put(&mut self, (width, height): (u32, u32), content: FrameContent) {
+    /// Has the next paint draw `content` at `size`. Of a frame put before it and
+    /// not drawn to its end, nothing is shown.
+    pub fn put(&mut self, (width, height): (u32, u32), content: FrameContent) {
         self.frame = Some(Frame { width, height, content });
         self.needs_render = true;
-    }
-
-    /// Draws the frame last [`Self::put`] offscreen, if it is not drawn yet.
-    fn draw(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder) {
-        if std::mem::take(&mut self.needs_render)
-            && let Some(Frame { width, height, content }) = &self.frame
-        {
-            let timer = self.timer.as_ref();
-            self.renderer
-                .show(device, queue, encoder, (*width, *height), content, timer);
+        if let Some(pieces) = &mut self.pieces {
+            pieces.restart();
         }
     }
 
-    /// [`Self::draw`], submitted: what is then on show.
-    #[cfg(test)]
-    pub(crate) fn drawn(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Vec<u8> {
+    /// Shows `pixels`, a frame of `size` the CPU drew, in place of any other: as
+    /// [`Self::put`] does of [`FrameContent::Cpu`], for a caller that keeps them.
+    pub fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, size: (u32, u32), pixels: &[u8]) {
+        self.renderer.ensure_offscreen(device, size.0, size.1);
+        self.renderer.upload(queue, pixels);
+        (self.frame, self.needs_render) = (None, false);
+    }
+
+    /// Draws the frame last [`Self::put`] offscreen, if it is not drawn yet: to
+    /// its end, or [`Self::in_pieces`] as far as it goes without waiting. The
+    /// frame before it stays on show until then. A [`FrameContent::Recolour`] or
+    /// a subframe is of the frame on show, so it is only to follow one that was
+    /// drawn to its end.
+    pub fn draw(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder) {
+        let (true, Some(frame)) = (self.needs_render, &self.frame) else {
+            return;
+        };
+        self.needs_render = match &mut self.pieces {
+            Some(pieces) => !pieces.advance(&mut self.renderer, (device, queue), frame),
+            None => {
+                let size = (frame.width, frame.height);
+                self.renderer
+                    .show(device, queue, encoder, size, &frame.content, self.timer.as_ref());
+                false
+            }
+        };
+    }
+
+    /// Scales the frame last drawn onto the whole of `pass`'s viewport; nothing
+    /// before there is one.
+    pub fn paint(&self, pass: &mut wgpu::RenderPass) {
+        if let Some(offscreen) = &self.renderer.offscreen {
+            pass.set_pipeline(&self.renderer.blit_pipeline);
+            pass.set_bind_group(0, &offscreen.bind_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+    }
+
+    /// The frame last drawn; `None` before there is one.
+    pub fn shown(&self) -> Option<&wgpu::Texture> {
+        self.renderer.offscreen.as_ref().map(|offscreen| &offscreen.texture)
+    }
+
+    /// [`Self::draw`], submitted, and read back: what is then on show.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn drawn(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Vec<u8> {
         let mut encoder = device.create_command_encoder(&Default::default());
         self.draw(device, queue, &mut encoder);
         queue.submit(std::iter::once(encoder.finish()));
-        let offscreen = self.renderer.offscreen.as_ref().expect("a frame was drawn");
-        read_back(device, queue, &offscreen.texture)
+        read_back(device, queue, self.shown().expect("a frame was drawn"))
     }
 }
 
 /// One frame of the fractal at `width × height`, drawn into the offscreen
-/// texture by [`FractalCallback::prepare`].
-pub(crate) struct Frame {
+/// texture by [`FractalResources::draw`].
+pub struct Frame {
     pub width: u32,
     pub height: u32,
     pub content: FrameContent,
 }
 
-pub(crate) enum FrameContent {
+pub enum FrameContent {
     /// Iterated by the GPU from these uniforms into the anchor planes, and
     /// coloured from them.
     Gpu { uniforms: Uniforms, colour: ColourParams },
@@ -2009,75 +2128,14 @@ pub(crate) enum FrameContent {
     },
 }
 
-/// Lightweight per-frame marker passed as an egui PaintCallback.
-/// Actual params are in FractalResources (updated after perturbation).
-pub(crate) struct FractalCallback;
-
-impl egui_wgpu::CallbackTrait for FractalCallback {
-    fn prepare(
-        &self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        _screen_descriptor: &egui_wgpu::ScreenDescriptor,
-        encoder: &mut wgpu::CommandEncoder,
-        callback_resources: &mut egui_wgpu::CallbackResources,
-    ) -> Vec<wgpu::CommandBuffer> {
-        callback_resources
-            .get_mut::<FractalResources>()
-            .unwrap()
-            .draw(device, queue, encoder);
-        Vec::new()
-    }
-
-    fn paint<'a>(
-        &'a self,
-        _info: egui::PaintCallbackInfo,
-        render_pass: &mut wgpu::RenderPass<'static>,
-        callback_resources: &'a egui_wgpu::CallbackResources,
-    ) {
-        let res = callback_resources.get::<FractalResources>().unwrap();
-
-        if let Some(offscreen) = &res.renderer.offscreen {
-            render_pass.set_pipeline(&res.renderer.blit_pipeline);
-            render_pass.set_bind_group(0, &offscreen.bind_group, &[]);
-            render_pass.draw(0..3, 0..1);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::headless::tests::gpu;
-    use crate::headless::{render_cpu, screen};
-    use egui_wgpu::CallbackTrait;
+    use crate::testing::{gpu, gpu_binding_at_most, in_the_bulb, resources, seahorse};
     use rsfractal_mandelbrot::mandelbrot::{DENSITY_RANGE, EscapeFrame, MIN_ZOOM, PIXEL_CENTRE, Rendering};
     use rsfractal_mandelbrot::perturbation::complex_from_f64;
     use rsfractal_mandelbrot::shading::Shading;
-    use rsfractal_mandelbrot::vector::Vector;
     use std::collections::HashSet;
-
-    /// Seahorse Valley at `zoom`, `width × height`, its perturbation state up
-    /// to date — a view the perturbation path draws once `zoom` is deep.
-    fn seahorse(zoom: f64, width: usize, height: usize, max_iterations: usize) -> Mandelbrot {
-        let mut m = Mandelbrot::default();
-        m.max_iterations = max_iterations;
-        m.rendering = Rendering::Smooth;
-        m.set_resolution(width, height);
-        m.position = Vector::new(-0.743_643_9, 0.131_825_9);
-        m.set_zoom(zoom);
-        m.update_perturbation_state();
-        m
-    }
-
-    /// `m` moved to the centre of the period-3 bulb, whose reference never
-    /// escapes: its orbit runs the whole budget.
-    fn in_the_bulb(mut m: Mandelbrot) -> Mandelbrot {
-        m.high_precision_position = None;
-        m.position = Vector::new(-0.122_561_17, 0.744_861_8);
-        m.update_perturbation_state();
-        m
-    }
 
     /// At the deepest zoom there is, turned, beside the boundary point given.
     fn deepest((re, im): (f64, f64), width: usize, height: usize) -> Mandelbrot {
@@ -2109,7 +2167,7 @@ mod tests {
             let uniforms = Uniforms::of(mandelbrot, size, PIXEL_CENTRE);
             let planes = self.planes(device, size, uniforms.extra());
             let mut encoder = device.create_command_encoder(&Default::default());
-            self.iterate(queue, &mut encoder, &planes, &uniforms, None);
+            self.iterate(queue, &mut encoder, &planes, &uniforms, None, None);
             Some((planes, encoder))
         }
 
@@ -2211,7 +2269,7 @@ mod tests {
         for m in [shallow, turned, deep, deep_turned, untabled] {
             let mut renderer = MandelbrotRenderer::new(&device, &queue, &m, FRACTAL_FORMAT);
             let gpu = renderer.render_to_image(&device, &queue, &m).unwrap();
-            let cpu = render_cpu(&m);
+            let cpu = m.image(1);
             assert_eq!(differing(&cpu, &gpu, 0), 0.0, "zoom {:e}", m.zoom.x);
             // A frame builds the one pipeline it draws through. A table with
             // no run stored over an exponent has one that never reads any.
@@ -2445,7 +2503,7 @@ mod tests {
                 let plain = {
                     let mut plain = m.clone();
                     plain.stripes.enabled = false;
-                    render_cpu(&plain)
+                    plain.image(1)
                 };
                 let escaped = plain.chunks(4).filter(|p| *p != [0, 0, 0, 0xFF]).count();
                 if blend == 0.0 {
@@ -2668,7 +2726,7 @@ fn twins(@builtin(global_invocation_id) id: vec3u) {
         m: &Mandelbrot,
         case: &str,
     ) -> Vec<u8> {
-        let (cpu, gpu) = (render_cpu(m), renderer.render_to_image(device, queue, m).unwrap());
+        let (cpu, gpu) = (m.image(1), renderer.render_to_image(device, queue, m).unwrap());
         let differing: Vec<_> = cpu.chunks(4).zip(gpu.chunks(4)).filter(|(p, q)| p != q).collect();
         match m.rendering {
             Rendering::Smooth => assert!(differing.is_empty(), "{case}: {} pixels differ", differing.len()),
@@ -2742,7 +2800,7 @@ fn twins(@builtin(global_invocation_id) id: vec3u) {
                     if shading.relief && rendering == Rendering::Smooth {
                         let mut plain = m.clone();
                         plain.shading = Shading::default();
-                        let unshaded = render_cpu(&plain);
+                        let unshaded = plain.image(1);
                         let escaped = unshaded.chunks(4).filter(|p| *p != [0, 0, 0, 0xFF]).count();
                         let changed = cpu.chunks(4).zip(unshaded.chunks(4)).filter(|(p, q)| p != q).count();
                         assert!(
@@ -2773,7 +2831,7 @@ fn twins(@builtin(global_invocation_id) id: vec3u) {
             assert!(m.active_orbit().unwrap().never_escapes());
             let mut renderer = MandelbrotRenderer::new(&device, &queue, &m, FRACTAL_FORMAT);
             let gpu = renderer.render_to_image(&device, &queue, &m).unwrap();
-            let cpu = render_cpu(&m);
+            let cpu = m.image(1);
             assert_eq!(differing(&cpu, &gpu, 0), 0.0, "zoom {:e}", m.zoom.x);
             // Runs over a minibrot's period are stored over exponents, which
             // the pipelines that read them fold into the scale.
@@ -2797,7 +2855,7 @@ fn twins(@builtin(global_invocation_id) id: vec3u) {
         assert!(m.active_orbit().unwrap().watches_interior());
         let mut renderer = MandelbrotRenderer::new(&device, &queue, &m, FRACTAL_FORMAT);
         let gpu = renderer.render_to_image(&device, &queue, &m).unwrap();
-        assert_eq!(differing(&render_cpu(&m), &gpu, 0), 0.0);
+        assert_eq!(differing(&m.image(1), &gpu, 0), 0.0);
         assert!(
             gpu.chunks(4).all(|p| p == [0, 0, 0, 0xFF]),
             "the nucleus's view is all inside"
@@ -2829,7 +2887,7 @@ fn twins(@builtin(global_invocation_id) id: vec3u) {
         assert!(last > 0, "no pixel escapes on the last iteration");
         let mut renderer = MandelbrotRenderer::new(&device, &queue, &m, FRACTAL_FORMAT);
         let gpu = renderer.render_to_image(&device, &queue, &m).unwrap();
-        assert_eq!(differing(&render_cpu(&m), &gpu, 0), 0.0);
+        assert_eq!(differing(&m.image(1), &gpu, 0), 0.0);
     }
 
     /// At the deepest zoom there is, where the scale exponent both loops start
@@ -2849,7 +2907,7 @@ fn twins(@builtin(global_invocation_id) id: vec3u) {
 
             let mut renderer = MandelbrotRenderer::new(&device, &queue, &m, FRACTAL_FORMAT);
             let gpu = renderer.render_to_image(&device, &queue, &m).unwrap();
-            let cpu = render_cpu(&m);
+            let cpu = m.image(1);
             assert_eq!(differing(&cpu, &gpu, 0), 0.0, "{re}+{im}i");
             let colours: std::collections::HashSet<&[u8]> = cpu.chunks(4).collect();
             assert!(
@@ -2867,6 +2925,10 @@ fn twins(@builtin(global_invocation_id) id: vec3u) {
     /// on all the pipelines, shaded or not, the shading's own uniforms NaN.
     #[test]
     fn degenerate_uniforms_still_finish() {
+        // Low, as macOS takes a pixel that holds the GPU for some 45 ms while
+        // another program wants it for a hang: it drops the draw, and the draws
+        // of every program beside it.
+        const CAP: u32 = 10_000;
         let (device, queue) = gpu();
         let mut deep = seahorse(1e-20, 16, 16, 3000);
         // With a stripe table bound.
@@ -2898,7 +2960,7 @@ fn twins(@builtin(global_invocation_id) id: vec3u) {
                     step_x: nan,
                     origin: nan,
                     bailout: f32::INFINITY,
-                    max_iterations: 100_000,
+                    max_iterations: CAP,
                     distance,
                     stripes,
                     ..direct
@@ -2908,7 +2970,7 @@ fn twins(@builtin(global_invocation_id) id: vec3u) {
                         d_step_x: nan,
                         d_origin: nan,
                         bailout: f32::INFINITY,
-                        max_iterations: 100_000,
+                        max_iterations: CAP,
                         scale_exponent: i32::MIN,
                         distance,
                         stripes,
@@ -2917,7 +2979,7 @@ fn twins(@builtin(global_invocation_id) id: vec3u) {
                     LoopParams::Perturbation(PerturbationParams {
                         d_step_x: [f32::INFINITY; 2],
                         bailout: f32::NAN,
-                        max_iterations: 100_000,
+                        max_iterations: CAP,
                         scale_exponent: i32::MAX,
                         distance,
                         stripes,
@@ -2927,14 +2989,6 @@ fn twins(@builtin(global_invocation_id) id: vec3u) {
             };
             degenerate.extend(params.into_iter().map(|params| Uniforms { variant, params }));
         }
-        let target = texture(
-            &device,
-            "target",
-            (16, 16),
-            FRACTAL_FORMAT,
-            wgpu::TextureUsages::RENDER_ATTACHMENT,
-        );
-        let view = target.create_view(&Default::default());
         let planes = renderer.planes(&device, (16, 16), true);
         // The colours of NaN too: the exponent, the blend and the light.
         let mut colour = ColourParams::of(&deep, 16);
@@ -2956,6 +3010,14 @@ fn twins(@builtin(global_invocation_id) id: vec3u) {
             if i == 1 {
                 colour = nan_colour;
             }
+            let target = texture(
+                &device,
+                "target",
+                (16, 16),
+                FRACTAL_FORMAT,
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            );
+            let view = target.create_view(&Default::default());
             let mut encoder = device.create_command_encoder(&Default::default());
             renderer.draw(&device, &queue, &mut encoder, &planes, &view, &uniforms, &colour, None);
             queue.submit(std::iter::once(encoder.finish()));
@@ -2965,6 +3027,12 @@ fn twins(@builtin(global_invocation_id) id: vec3u) {
                     timeout: Some(std::time::Duration::from_secs(30)),
                 })
                 .expect("the draw finishes");
+            // A draw the system gave up on is over too, but leaves nothing behind.
+            let drawn = read_back(&device, &queue, &target);
+            assert!(
+                drawn.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 255),
+                "case {i} was not drawn"
+            );
         }
     }
 
@@ -3050,7 +3118,7 @@ fn twins(@builtin(global_invocation_id) id: vec3u) {
                 }
                 let mut coloured = vec![0; m.width * m.height * 4];
                 m.colour_escapes(&cpu, &mut coloured);
-                assert!(coloured == render_cpu(&m), "{case}: coloured");
+                assert!(coloured == m.image(1), "{case}: coloured");
             }
         }
     }
@@ -3076,7 +3144,7 @@ fn twins(@builtin(global_invocation_id) id: vec3u) {
         assert!(uniforms.perturbed());
         let colour = ColourParams::of(&m, width);
         let (shown, iterated) = show(&m, FrameContent::Gpu { uniforms, colour });
-        assert!(shown == render_cpu(&m));
+        assert!(shown == m.image(1));
         type Change = fn(&mut Mandelbrot);
         let changes: [Change; 8] = [
             |m| m.coloring = Coloring::Palette,
@@ -3092,7 +3160,7 @@ fn twins(@builtin(global_invocation_id) id: vec3u) {
             change(&mut m);
             let (shown, now) = show(&m, FrameContent::Recolour(ColourParams::of(&m, width)));
             assert_eq!(now, iterated, "change {case}: iterated");
-            assert!(shown == render_cpu(&m), "change {case}");
+            assert!(shown == m.image(1), "change {case}");
         }
         // A subframe iterates into planes of its own; the anchor's still
         // recolour.
@@ -3103,10 +3171,10 @@ fn twins(@builtin(global_invocation_id) id: vec3u) {
         };
         let (refined, now) = show(&m, subframe);
         assert_eq!(now, iterated + 1);
-        assert!(refined != render_cpu(&m));
+        assert!(refined != m.image(1));
         m.phase = 0.75;
         let (shown, _) = show(&m, FrameContent::Recolour(ColourParams::of(&m, width)));
-        assert!(shown == render_cpu(&m));
+        assert!(shown == m.image(1));
         // A recolouring at a size the anchor is not draws nothing new.
         resources.put((8, 8), FrameContent::Recolour(ColourParams::of(&m, 8)));
         resources.drawn(&device, &queue);
@@ -3144,7 +3212,7 @@ fn twins(@builtin(global_invocation_id) id: vec3u) {
             // hide some, and move every rank.
             m.rendering = Rendering::Fast;
             assert!(
-                render_cpu(&m) == renderer.render_to_image(&device, &queue, &m).unwrap(),
+                m.image(1) == renderer.render_to_image(&device, &queue, &m).unwrap(),
                 "{name}, Fast"
             );
             if view % 5 == 0 {
@@ -3225,7 +3293,7 @@ fn twins(@builtin(global_invocation_id) id: vec3u) {
                     let settled = show(&mut resources, &view, false);
                     let renderer = &mut resources.renderer;
                     assert!(!renderer.lags());
-                    assert!(settled == render_cpu(&view), "{mode}, frame {frame}, settled");
+                    assert!(settled == view.image(1), "{mode}, frame {frame}, settled");
                     let waited = renderer.render_to_image(&device, &queue, &view).unwrap();
                     assert!(settled == waited, "{mode}, frame {frame}: settled as waited for");
                 }
@@ -3238,7 +3306,7 @@ fn twins(@builtin(global_invocation_id) id: vec3u) {
         m.histogram = HistogramMode::Live;
         show(&mut resources, &m, true);
         m.mapping = Mapping::Histogram;
-        assert!(show(&mut resources, &m, false) == render_cpu(&m));
+        assert!(show(&mut resources, &m, false) == m.image(1));
         // Frozen: the table the frame on show was ranked by, whatever comes.
         m.histogram = HistogramMode::Frozen;
         let iterated = resources.renderer.iterations_drawn();
@@ -3252,7 +3320,7 @@ fn twins(@builtin(global_invocation_id) id: vec3u) {
         let renderer = &resources.renderer;
         assert_eq!(renderer.iterations_drawn(), iterated + 1);
         assert_eq!(renderer.histogram.state.table(), frozen.as_ref());
-        assert!(cpu != render_cpu(&deeper), "a live table would rank the zoom anew");
+        assert!(cpu != deeper.image(1), "a live table would rank the zoom anew");
     }
 
     /// Sums past what the device can bind are not made: that view is drawn
@@ -3261,7 +3329,7 @@ fn twins(@builtin(global_invocation_id) id: vec3u) {
     fn sums_the_gpu_cannot_bind_are_not_made() {
         // Room for the palette and the encode table, 64 KiB each, but not for
         // twelve bytes a pixel over twenty thousand pixels.
-        let (device, queue) = crate::headless::tests::gpu_binding_at_most(128 << 10);
+        let (device, queue) = gpu_binding_at_most(128 << 10);
         let mut m = Mandelbrot::default();
         m.set_resolution(200, 100);
         let mut renderer = MandelbrotRenderer::new(&device, &queue, &m, FRACTAL_FORMAT);
@@ -3343,7 +3411,7 @@ fn twins(@builtin(global_invocation_id) id: vec3u) {
             m.coloring = coloring;
             shallow.coloring = coloring;
             for view in [&m, &shallow] {
-                assert!(renderer.render_to_image(&device, &queue, view).unwrap() == render_cpu(view));
+                assert!(renderer.render_to_image(&device, &queue, view).unwrap() == view.image(1));
             }
             assert_eq!(renderer.palette_written, PaletteKey::of(&m));
         }
@@ -3359,7 +3427,7 @@ fn twins(@builtin(global_invocation_id) id: vec3u) {
                 (view.mapping, view.density, view.phase) = (mapping, density, phase);
             }
             for view in [&m, &shallow] {
-                assert!(renderer.render_to_image(&device, &queue, view).unwrap() == render_cpu(view));
+                assert!(renderer.render_to_image(&device, &queue, view).unwrap() == view.image(1));
             }
             assert_eq!(renderer.palette_written, PaletteKey::of(&m));
         }
@@ -3379,7 +3447,7 @@ fn twins(@builtin(global_invocation_id) id: vec3u) {
         shallow.stripes.enabled = true;
         assert!(shallow.stripe_table().is_none());
         for view in [&m, &shallow] {
-            assert!(renderer.render_to_image(&device, &queue, view).unwrap() == render_cpu(view));
+            assert!(renderer.render_to_image(&device, &queue, view).unwrap() == view.image(1));
         }
 
         // Kept, drawing a shallow view, while something holds the orbit.
@@ -3398,7 +3466,7 @@ fn twins(@builtin(global_invocation_id) id: vec3u) {
         // Room for the palette and the encode table, 64 KiB each, which every
         // draw binds; a real device's floor is 128 MiB.
         const LIMIT: usize = 128 << 10;
-        let (device, queue) = crate::headless::tests::gpu_binding_at_most(LIMIT as u64);
+        let (device, queue) = gpu_binding_at_most(LIMIT as u64);
         let short = seahorse(1e-20, 32, 32, 40);
         let long = in_the_bulb(seahorse(1e-20, 32, 32, 10_000));
         assert!(short.active_orbit().unwrap().values.len() * 16 <= LIMIT);
@@ -3413,108 +3481,158 @@ fn twins(@builtin(global_invocation_id) id: vec3u) {
         assert!(renderer.render_to_image(&device, &queue, &shallow).is_some());
     }
 
-    /// The fractal's resources as the window has them, drawing in `m`'s
-    /// colours.
-    fn resources(device: &wgpu::Device, queue: &wgpu::Queue, m: &Mandelbrot) -> FractalResources {
-        FractalResources::new(MandelbrotRenderer::new(device, queue, m, FRACTAL_FORMAT))
-    }
-
-    /// What the paint callback leaves of a `width × height` surface of
-    /// `format`, cleared to white.
-    fn painted(
-        (device, queue): (&wgpu::Device, &wgpu::Queue),
-        resources: &egui_wgpu::CallbackResources,
-        (width, height): (u32, u32),
-        format: wgpu::TextureFormat,
-    ) -> Vec<u8> {
-        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC;
-        let target = texture(device, "surface", (width, height), format, usage);
-        let view = target.create_view(&Default::default());
-        let mut encoder = device.create_command_encoder(&Default::default());
-        {
-            let mut pass = encoder
-                .begin_render_pass(&wgpu::RenderPassDescriptor {
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &view,
-                        resolve_target: None,
-                        depth_slice: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    ..Default::default()
-                })
-                .forget_lifetime();
-            let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width as f32, height as f32));
-            let info = egui::PaintCallbackInfo {
-                viewport: rect,
-                clip_rect: rect,
-                pixels_per_point: 1.0,
-                screen_size_px: [width, height],
-            };
-            FractalCallback.paint(info, &mut pass, resources);
+    /// The frame `resources` was last given, drawn in pieces, and how many
+    /// times the GPU was waited for on the way.
+    fn pieced(resources: &mut FractalResources, (device, queue): (&wgpu::Device, &wgpu::Queue)) -> (Vec<u8>, usize) {
+        assert!(resources.needs_render, "a frame was put up");
+        let mut waits = 0;
+        loop {
+            let mut encoder = device.create_command_encoder(&Default::default());
+            resources.draw(device, queue, &mut encoder);
+            if !resources.needs_render {
+                return (read_back(device, queue, resources.shown().unwrap()), waits);
+            }
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            waits += 1;
         }
-        queue.submit(std::iter::once(encoder.finish()));
-        read_back(device, queue, &target)
     }
 
-    /// The paint callback: `prepare` draws or uploads the frame offscreen, and
-    /// `paint` blits it to the surface — encoding to sRGB in the shader for a
-    /// linear surface, and leaving it to the hardware for an sRGB one, to the
-    /// same bytes.
-    #[test]
-    fn the_callback_draws_offscreen_and_blits_to_either_surface() {
-        let (device, queue) = gpu();
-        let size @ (width, height) = (48u32, 32u32);
-        let mut m = Mandelbrot::default();
-        m.set_resolution(width as usize, height as usize);
-        let pixels = render_cpu(&m);
+    /// A clock by which every piece takes as long as it should: a thousand
+    /// pixels to start with, and no more from one to the next than that.
+    fn steady() -> f64 {
+        static TICKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        40.0 * TICKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) as f64
+    }
 
-        for surface in [wgpu::TextureFormat::Rgba8UnormSrgb, wgpu::TextureFormat::Rgba8Unorm] {
-            let mut renderer = egui_renderer(&device, &queue, &m, surface);
-            let prepare = |renderer: &mut egui_wgpu::Renderer| {
+    /// [`resources`] that draw in pieces, by that clock.
+    fn in_pieces(device: &wgpu::Device, queue: &wgpu::Queue, m: &Mandelbrot) -> FractalResources {
+        FractalResources::in_pieces(MandelbrotRenderer::new(device, queue, m, FRACTAL_FORMAT), steady)
+    }
+
+    fn whole(m: &Mandelbrot, index: usize) -> (Uniforms, ColourParams) {
+        let size = (m.width as u32, m.height as u32);
+        (
+            Uniforms::of(m, size, subframe_offset(index)),
+            ColourParams::of(m, size.0),
+        )
+    }
+
+    /// Drawn in pieces, a frame is the one drawn whole, to the bit: direct and
+    /// perturbed, shaded and striped, ranked by a histogram however its table is
+    /// kept; and so is it recoloured, and refined.
+    #[test]
+    fn a_frame_in_pieces_is_the_whole_one() {
+        let (device, queue) = gpu();
+        let gpu = (&device, &queue);
+        let shallow = seahorse(0.01, 96, 64, 500);
+        let deep = seahorse(1e-20, 96, 64, 3000);
+        let mut dressed = deep.clone();
+        (
+            dressed.shading.distance,
+            dressed.shading.relief,
+            dressed.stripes.enabled,
+        ) = (true, true, true);
+        let mut ranked = vec![];
+        for mode in [HistogramMode::Live, HistogramMode::Smoothed, HistogramMode::Frozen] {
+            let mut m = shallow.clone();
+            (m.mapping, m.histogram) = (Mapping::Histogram, mode);
+            ranked.push(m);
+        }
+        for m in [shallow, deep, dressed].iter().chain(&ranked) {
+            let size = (96, 64);
+            let mut pieced_up = in_pieces(&device, &queue, m);
+            assert!(pieced_up.renderer.sync(&device, &queue, m));
+            let (uniforms, colour) = whole(m, 0);
+            pieced_up.put(size, FrameContent::Gpu { uniforms, colour });
+            let (plain, waits) = pieced(&mut pieced_up, gpu);
+            assert!(plain == m.image(1), "{} {}", m.zoom.x, m.histogram);
+            assert!(waits >= 4, "{waits} pieces");
+
+            // Averaged with its subframes.
+            let mut refined = vec![];
+            for index in 1..4 {
+                let (uniforms, colour) = whole(m, index);
+                pieced_up.put(
+                    size,
+                    FrameContent::Subframe {
+                        uniforms,
+                        colour,
+                        index,
+                    },
+                );
+                refined = pieced(&mut pieced_up, gpu).0;
+            }
+            if m.mapping != Mapping::Histogram {
+                assert!(refined == m.image(4));
+            }
+
+            // Other colours, of the same escapes.
+            let mut other = m.clone();
+            other.selected_palette = 7;
+            (other.mapping, other.histogram) = (Mapping::Histogram, HistogramMode::Live);
+            assert!(pieced_up.renderer.sync(&device, &queue, &other));
+            pieced_up.put(size, FrameContent::Recolour(ColourParams::of(&other, 96)));
+            assert!(pieced(&mut pieced_up, gpu).0 == other.image(1));
+        }
+    }
+
+    /// A frame given up part way, at any of its steps, leaves nothing of itself
+    /// in the one drawn in its place, at its size or another; and the one on show
+    /// stays until then.
+    #[test]
+    fn a_frame_given_up_part_way_leaves_nothing_behind() {
+        let (device, queue) = gpu();
+        let mut given_up = seahorse(0.01, 96, 64, 500);
+        (given_up.mapping, given_up.histogram) = (Mapping::Histogram, HistogramMode::Live);
+        let mut kept = seahorse(0.003, 64, 48, 400);
+        (kept.mapping, kept.histogram) = (Mapping::Histogram, HistogramMode::Live);
+        let mut resources = in_pieces(&device, &queue, &given_up);
+        let mut finished = 0;
+        for steps in 1..12 {
+            let before = resources.shown().cloned();
+            let (uniforms, colour) = whole(&given_up, 0);
+            resources.put((96, 64), FrameContent::Gpu { uniforms, colour });
+            for _ in 0..steps {
                 let mut encoder = device.create_command_encoder(&Default::default());
-                let resources = &mut renderer.callback_resources;
-                let commands =
-                    FractalCallback.prepare(&device, &queue, &screen(width, height), &mut encoder, resources);
-                assert!(commands.is_empty());
-                queue.submit(std::iter::once(encoder.finish()));
-            };
-            let offscreen = |renderer: &mut egui_wgpu::Renderer| {
-                let offscreen = &FractalResources::of(renderer).renderer.offscreen;
-                offscreen.as_ref().map(|target| target.texture.clone())
-            };
-
-            // Nothing to draw yet: no offscreen target is made.
-            prepare(&mut renderer);
-            assert!(offscreen(&mut renderer).is_none());
-
-            // A CPU frame is uploaded as it is.
-            FractalResources::of(&mut renderer).put(size, FrameContent::Cpu(pixels.clone()));
-            prepare(&mut renderer);
-            let texture = offscreen(&mut renderer).unwrap();
-            assert_eq!(read_back(&device, &queue, &texture), pixels);
-
-            // Nothing changed, nothing redrawn, and a same-size target is kept.
-            prepare(&mut renderer);
-            FractalResources::of(&mut renderer).needs_render = true;
-            prepare(&mut renderer);
-            assert!(offscreen(&mut renderer).unwrap() == texture);
-
-            // The blit, one texel per pixel: either way, the surface holds the
-            // frame's own sRGB bytes.
-            let blitted = painted((&device, &queue), &renderer.callback_resources, size, surface);
-            assert_eq!(differing(&blitted, &pixels, 1), 0.0);
+                resources.draw(&device, &queue, &mut encoder);
+                device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            }
+            if resources.needs_render {
+                assert!(resources.shown().cloned() == before);
+            } else {
+                // Not given up after all: its own frame, by its own counts.
+                let drawn = read_back(&device, &queue, resources.shown().unwrap());
+                assert!(drawn == given_up.image(1), "drawn in {steps}");
+                finished += 1;
+            }
+            let (uniforms, colour) = whole(&kept, 0);
+            resources.put((64, 48), FrameContent::Gpu { uniforms, colour });
+            let drawn = pieced(&mut resources, (&device, &queue)).0;
+            assert!(drawn == kept.image(1), "given up after {steps}");
         }
+        assert!((1..11).contains(&finished), "{finished} of 11 were finished");
     }
 
-    /// With nothing drawn offscreen there is nothing to blit.
+    /// A CPU frame goes up in one step, between two drawn in pieces.
     #[test]
-    fn paint_before_any_frame_draws_nothing() {
+    fn a_cpu_frame_is_shown_at_once() {
         let (device, queue) = gpu();
-        let renderer = egui_renderer(&device, &queue, &Mandelbrot::default(), FRACTAL_FORMAT);
-        let surface = painted((&device, &queue), &renderer.callback_resources, (4, 4), FRACTAL_FORMAT);
-        assert!(surface.iter().all(|&b| b == 0xFF));
+        let m = seahorse(0.01, 64, 48, 300);
+        let mut resources = in_pieces(&device, &queue, &m);
+        resources.put((64, 48), FrameContent::Cpu(m.image(1)));
+        let (shown, waits) = pieced(&mut resources, (&device, &queue));
+        assert!(shown == m.image(1) && waits == 0);
+
+        // Or straight away, from a buffer the caller keeps, in place of a frame
+        // begun and not finished.
+        let (uniforms, colour) = whole(&m, 0);
+        resources.put((64, 48), FrameContent::Gpu { uniforms, colour });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        resources.draw(&device, &queue, &mut encoder);
+        assert!(resources.needs_render);
+        let mut other = m.clone();
+        other.set_resolution(40, 30);
+        resources.upload(&device, &queue, (40, 30), &other.image(1));
+        assert!(!resources.needs_render && resources.drawn(&device, &queue) == other.image(1));
     }
 }

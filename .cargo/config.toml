@@ -23,8 +23,11 @@ rustflags = [
 [unstable]
 build-std = ["panic_abort", "std"]
 
-# Tests run under cargo-nextest; coverage under cargo-llvm-cov, through it:
+# Tests run under cargo-nextest; coverage under cargo-llvm-cov, through it. Both
+# take in the web app, which is not a default member:
+#   cargo tests        every test
 #   cargo cov          a summary per file
 #   cargo cov --html   a browsable report in target/llvm-cov/html
 [alias]
-cov = "llvm-cov nextest"
+tests = "nextest run --workspace --exclude rsfractal-tools"
+cov = "llvm-cov nextest --workspace --exclude rsfractal-tools"

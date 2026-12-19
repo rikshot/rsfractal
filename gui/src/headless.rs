@@ -3,75 +3,14 @@
 //! given a dump to render.
 
 use anyhow::{Context, Result};
-use egui_wgpu::wgpu;
+use rsfractal_gpu::device::request_device;
+use rsfractal_gpu::{GpuTimer, MandelbrotRenderer, texture, wgpu};
 use rsfractal_mandelbrot::antialias::MAX_SAMPLES;
 use rsfractal_mandelbrot::mandelbrot::Mandelbrot;
+use rsfractal_viewer::paint::{self, egui_renderer};
 
-use crate::bench::{GpuTimer, summary};
-use crate::renderer::{FractalResources, MandelbrotRenderer, egui_renderer, texture};
-use crate::viewer::Viewer;
-
-/// Polls a future to completion on this thread. wgpu's native backends resolve
-/// their futures without an executor, so spinning is all this needs.
-pub(crate) fn wgpu_block_on<F: std::future::Future>(f: F) -> F::Output {
-    let mut f = std::pin::pin!(f);
-    let waker = std::task::Waker::noop();
-    let mut cx = std::task::Context::from_waker(waker);
-    loop {
-        if let std::task::Poll::Ready(v) = f.as_mut().poll(&mut cx) {
-            return v;
-        }
-        std::thread::yield_now();
-    }
-}
-
-/// The adapter both entry points render with, and a device on it. `surface`,
-/// when there is a window, is one the adapter has to be able to present to.
-pub(crate) fn request_device(
-    instance: &wgpu::Instance,
-    surface: Option<&wgpu::Surface>,
-) -> (wgpu::Adapter, wgpu::Device, wgpu::Queue) {
-    let adapter = wgpu_block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        compatible_surface: surface,
-        power_preference: wgpu::PowerPreference::HighPerformance,
-        ..Default::default()
-    }))
-    .expect("No GPU adapter found");
-    let (device, queue) = device_with_limits(&adapter, device_limits(&adapter.limits()));
-    (adapter, device, queue)
-}
-
-/// The defaults, but for texture and buffer sizes, which are the adapter's
-/// own: a window or a dump can be larger than the defaults' textures, and a
-/// reference orbit and its table are storage buffers as long as the iteration
-/// budget — the defaults' 128 MiB binding holds an orbit of only 8 million
-/// iterations, where an Apple GPU binds gigabytes. What does not fit even so
-/// is drawn on the CPU: see [`MandelbrotRenderer::sync`].
-fn device_limits(adapter: &wgpu::Limits) -> wgpu::Limits {
-    wgpu::Limits {
-        max_buffer_size: adapter.max_buffer_size,
-        max_storage_buffer_binding_size: adapter.max_storage_buffer_binding_size,
-        ..wgpu::Limits::default().using_resolution(adapter.clone())
-    }
-}
-
-/// A device on `adapter` with exactly `limits`, and timestamp queries where
-/// the adapter has them, for the headless modes to time the GPU with.
-pub(crate) fn device_with_limits(adapter: &wgpu::Adapter, limits: wgpu::Limits) -> (wgpu::Device, wgpu::Queue) {
-    wgpu_block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        required_limits: limits,
-        required_features: adapter.features() & wgpu::Features::TIMESTAMP_QUERY,
-        ..Default::default()
-    }))
-    .expect("Failed to create device")
-}
-
-/// A CPU render of `mandelbrot` at its own resolution, as RGBA bytes.
-pub(crate) fn render_cpu(mandelbrot: &Mandelbrot) -> Vec<u8> {
-    let mut pixels = vec![0u8; mandelbrot.width * mandelbrot.height * 4];
-    mandelbrot.render(&mut pixels);
-    pixels
-}
+use crate::bench::summary;
+use crate::shell::Shell;
 
 /// Saves `pixels`, a render of `mandelbrot` at its own resolution, as a PNG.
 pub(crate) fn save_png(path: &str, mandelbrot: &Mandelbrot, pixels: Vec<u8>) -> Result<()> {
@@ -171,8 +110,7 @@ pub(crate) fn rerender_dump(arg: &str, samples: usize, idle: Option<std::time::D
 
     let t = std::time::Instant::now();
     mandelbrot.update_perturbation_state();
-    let mut cpu = vec![0u8; mandelbrot.width * mandelbrot.height * 4];
-    mandelbrot.render_antialiased(&mut cpu, samples);
+    let cpu = mandelbrot.image(samples);
     eprintln!("  CPU: {:.1}ms", t.elapsed().as_secs_f64() * 1000.0);
     save_png(&format!("{dir}/cpu_render.png"), &mandelbrot, cpu)?;
 
@@ -261,21 +199,21 @@ pub(crate) fn fly(args: &[String]) -> Result<()> {
     let view = texture(&device, "window", (width, height), format, usage).create_view(&Default::default());
 
     let ctx = egui::Context::default();
-    let mut viewer = Viewer::default();
-    let mut renderer = egui_renderer(&device, &queue, &viewer.mandelbrot, format);
-    let resources = FractalResources::of(&mut renderer);
+    let mut shell = Shell::default();
+    let mut renderer = egui_renderer(&device, &queue, &shell.viewer.mandelbrot, format);
+    let resources = paint::resources(&mut renderer);
     resources.timer = GpuTimer::new(&device, &queue);
     eprintln!("GPU time from {}", GpuTimer::describe(resources.timer.as_ref()));
     let (input, screen) = (|| input(width, height), || screen(width, height));
     if skip > 0 {
         // One frame first, so the panel sizes the fractal's viewport.
-        viewer
+        shell
             .begin_frame(&ctx, input(), &device, &queue, &mut renderer, screen())
             .finish(&queue, &mut renderer, Some(&view));
     }
-    viewer.start_flight();
+    shell.viewer.start_flight();
     for _ in 0..skip {
-        if !viewer.fly_undrawn() {
+        if !shell.viewer.fly_undrawn() {
             break;
         }
     }
@@ -285,7 +223,7 @@ pub(crate) fn fly(args: &[String]) -> Result<()> {
     let (mut cpu, mut gpu) = (Vec::new(), Vec::new());
     for frame in 1..=frames {
         let begun = std::time::Instant::now();
-        let pending = viewer.begin_frame(&ctx, input(), &device, &queue, &mut renderer, screen());
+        let pending = shell.begin_frame(&ctx, input(), &device, &queue, &mut renderer, screen());
         pending.finish(&queue, &mut renderer, Some(&view));
         let submitted = std::time::Instant::now();
         device
@@ -295,26 +233,26 @@ pub(crate) fn fly(args: &[String]) -> Result<()> {
             })
             .context("waiting for the GPU")?;
         cpu.push(submitted - begun);
-        match &FractalResources::of(&mut renderer).timer {
+        match &paint::resources(&mut renderer).timer {
             Some(timer) => gpu.extend(timer.read(&device, &queue)),
             None => gpu.push(submitted.elapsed()),
         }
-        if frame % 100 == 0 || frame == frames || viewer.flight.is_none() {
+        if frame % 100 == 0 || frame == frames || shell.viewer.flight.is_none() {
             let now = std::time::Instant::now();
             eprintln!(
                 "frame {:6} {:8.1}s  {:6.1} frames/s  zoom {:9.2e}  iterations {:8}  cpu {:7.2} ms  gpu {:7.2} ms",
                 frame + skip,
                 now.duration_since(start).as_secs_f64(),
                 (frame - last_frame) as f64 / now.duration_since(last).as_secs_f64(),
-                viewer.mandelbrot.zoom.x,
-                viewer.mandelbrot.max_iterations,
+                shell.viewer.mandelbrot.zoom.x,
+                shell.viewer.mandelbrot.max_iterations,
                 summary(&cpu).0,
                 summary(&gpu).0,
             );
             (last, last_frame) = (now, frame);
             (cpu, gpu) = (Vec::new(), Vec::new());
         }
-        if viewer.flight.is_none() {
+        if shell.viewer.flight.is_none() {
             break;
         }
     }
@@ -324,27 +262,6 @@ pub(crate) fn fly(args: &[String]) -> Result<()> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-
-    /// A device for tests that render. These tests need a GPU: without one the
-    /// renderer cannot be exercised at all, so they fail rather than pass by
-    /// skipping.
-    pub(crate) fn gpu() -> (wgpu::Device, wgpu::Queue) {
-        let (_, device, queue) = request_device(&wgpu::Instance::default(), None);
-        (device, queue)
-    }
-
-    /// A device that binds storage buffers of at most `bytes`, for what does
-    /// not fit in one.
-    pub(crate) fn gpu_binding_at_most(bytes: u64) -> (wgpu::Device, wgpu::Queue) {
-        let (adapter, _, _) = request_device(&wgpu::Instance::default(), None);
-        device_with_limits(
-            &adapter,
-            wgpu::Limits {
-                max_storage_buffer_binding_size: bytes,
-                ..Default::default()
-            },
-        )
-    }
 
     /// The headless flight flies, and ends where the flight does; arguments
     /// that are not numbers are an error.
@@ -357,25 +274,6 @@ pub(crate) mod tests {
         // A window no GPU can make a target for is an error, not a panic.
         assert!(fly(&["3".into(), "0".into(), "48".into()]).is_err());
         assert!(fly(&["3".into(), "64".into(), "4000000".into()]).is_err());
-    }
-
-    /// The device asks for the adapter's texture and buffer sizes, which are
-    /// no smaller than the defaults it asks for otherwise.
-    #[test]
-    fn the_device_binds_what_the_adapter_can() {
-        let (adapter, device, _) = request_device(&wgpu::Instance::default(), None);
-        let (limits, defaults) = (device.limits(), wgpu::Limits::default());
-        assert_eq!(limits.max_buffer_size, adapter.limits().max_buffer_size);
-        assert_eq!(
-            limits.max_storage_buffer_binding_size,
-            adapter.limits().max_storage_buffer_binding_size
-        );
-        assert!(limits.max_storage_buffer_binding_size >= defaults.max_storage_buffer_binding_size);
-        assert_eq!(
-            limits.max_texture_dimension_2d,
-            adapter.limits().max_texture_dimension_2d
-        );
-        assert_eq!(limits.max_bind_groups, defaults.max_bind_groups);
     }
 
     /// A fresh directory of its own under the system's temporary one.
@@ -401,25 +299,16 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn render_cpu_fills_the_frame() {
-        let mut m = Mandelbrot::default();
-        m.set_resolution(32, 18);
-        let pixels = render_cpu(&m);
-        assert_eq!(pixels.len(), 32 * 18 * 4);
-        assert!(pixels.chunks(4).all(|p| p[3] == 0xFF));
-    }
-
-    #[test]
     fn save_png_writes_and_reports_failure() {
         let mut m = Mandelbrot::default();
         m.set_resolution(8, 4);
         let dir = scratch_dir("png");
         let path = dir.join("out.png");
-        save_png(path.to_str().unwrap(), &m, render_cpu(&m)).unwrap();
+        save_png(path.to_str().unwrap(), &m, m.image(1)).unwrap();
         assert_eq!(image::open(&path).unwrap().width(), 8);
 
         let missing = dir.join("no/such/dir/out.png");
-        assert!(save_png(missing.to_str().unwrap(), &m, render_cpu(&m)).is_err());
+        assert!(save_png(missing.to_str().unwrap(), &m, m.image(1)).is_err());
         // A buffer of the wrong size is an error, not a panic.
         assert!(save_png(path.to_str().unwrap(), &m, vec![0; 3]).is_err());
     }
@@ -459,19 +348,17 @@ pub(crate) mod tests {
 
         rerender(std::slice::from_ref(&path)).unwrap();
         let [cpu, gpu] = images();
-        assert!(cpu == render_cpu(&m) && gpu == cpu);
+        assert!(cpu == m.image(1) && gpu == cpu);
 
         rerender(&[path.clone(), "--samples".into(), "6".into()]).unwrap();
         let [cpu, gpu] = images();
-        let mut antialiased = vec![0; cpu.len()];
-        m.render_antialiased(&mut antialiased, 6);
-        assert!(cpu == antialiased && gpu == cpu);
-        assert!(cpu != render_cpu(&m));
+        assert!(cpu == m.image(6) && gpu == cpu);
+        assert!(cpu != m.image(1));
 
         // A frame a moment after the renderer started precompiling, the same.
         rerender(&[path.clone(), "--idle".into(), "1".into()]).unwrap();
         let [cpu, gpu] = images();
-        assert!(cpu == render_cpu(&m) && gpu == cpu);
+        assert!(cpu == m.image(1) && gpu == cpu);
 
         for bad in [
             &["--samples"][..],

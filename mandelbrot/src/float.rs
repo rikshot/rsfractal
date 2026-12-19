@@ -39,7 +39,7 @@
 //! - Subnormals are zero on the GPU: [`flush`] where the CPU could make one
 //!   that matters.
 //!
-//! `the_gpu_draws_what_the_cpu_draws` in the GUI's renderer tests holds the two
+//! `the_gpu_draws_what_the_cpu_draws` in the `gpu` crate's renderer tests holds the two
 //! to the bit, and `the_gpu_iterates_what_the_cpu_iterates` the escapes under
 //! the colours; `tools/src/bin/accuracy.rs` measures the loops against the
 //! truth.

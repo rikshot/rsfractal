@@ -12,7 +12,6 @@ rsfractal-mandelbrot = { path = "../mandelbrot" }
 dashu = { version = "*", default-features = false, features = ["std", "serde"] }
 serde_json = "*"
 image = { version = "*", default-features = false, features = ["png"] }
-# wgpu through egui-wgpu, as the GUI takes it, so the two are one version.
-egui-wgpu = "*"
+rsfractal-gpu = { path = "../gpu" }
 rayon = "*"
 clap = { version = "*", features = ["derive", "env"] }

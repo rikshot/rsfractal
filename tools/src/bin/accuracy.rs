@@ -8,7 +8,7 @@ use rsfractal_tools::{png, state};
 
 /// Measures a Smooth CPU render against the truth, pixel by pixel: its escape
 /// counts, its smoothed counts, and the colours they come to. It stands for the
-/// GPU's too, which the GUI's renderer tests hold to the CPU's, bit for bit.
+/// GPU's too, which the `gpu` crate's renderer tests hold to the CPU's, bit for bit.
 ///
 /// The truth is `ground_truth`'s (`rsfractal_tools::truth`), but settled: f64
 /// gets a chaotic pixel wrong now and then, so each one whose count the render

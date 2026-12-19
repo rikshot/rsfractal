@@ -86,6 +86,7 @@ pub const STEERING_SIZE: usize = 1920;
 ///
 /// Holds no clock, so it runs wherever the library does, the web app's
 /// threads included; a client that times the flight keeps its own.
+#[derive(Clone)]
 pub struct Flight {
     /// The view the flight steers by. Its own state, so its perturbation
     /// decisions are made for its frame and never for the window's.

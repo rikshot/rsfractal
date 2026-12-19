@@ -1,5 +1,5 @@
 // Trunk's loader hooks. The app starts its own worker pool once it is loaded
-// (see `App::start_pool` in src/main.rs), so nothing here has to wait for it.
+// (see `open` in src/page.rs), so nothing here has to wait for it.
 export default function initializer() {
   return {
     onStart: () => {
@@ -16,20 +16,14 @@ export default function initializer() {
     onSuccess: () => {},
     onFailure: (error) => {
       console.error("Loading rsfractal failed:", error);
-      // The page is empty until the app mounts, so say what went wrong there.
+      // There is no app to say what went wrong, so the page does.
       const show = () => {
         if (window.coiReloading) return;
-        const message = document.createElement("p");
-        message.style.cssText = "padding: 1rem; color: white; font-family: sans-serif";
-        // Shared WebAssembly memory, which the worker pool needs, exists only
-        // on a cross-origin isolated page.
-        message.textContent = self.crossOriginIsolated
-          ? `rsfractal failed to load: ${error}`
-          : "rsfractal renders on WebAssembly threads, which a browser allows only on a " +
-            "cross-origin isolated page, and it has not isolated this one. The page's " +
-            "service worker sets that up on https or localhost, but not in a private " +
-            "window or with service workers turned off: try a regular window.";
-        document.body.append(message);
+        const message = document.getElementById("message");
+        // On a page that is not isolated, that is why: there is no shared
+        // memory for the workers. The message says so already.
+        if (self.crossOriginIsolated) message.textContent = `rsfractal failed to load: ${error}`;
+        message.hidden = false;
       };
       // On a first visit coi-serviceworker.js installs itself and reloads the
       // page, isolated; the load can fail before it gets that far. So while a

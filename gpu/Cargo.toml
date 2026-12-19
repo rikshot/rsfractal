@@ -1,0 +1,27 @@
+[package]
+name = "rsfractal-gpu"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+publish.workspace = true
+homepage.workspace = true
+repository.workspace = true
+license.workspace = true
+description = "The Mandelbrot renderer on the GPU, for a window or a web page"
+
+[features]
+# Devices and views for tests: see src/testing.rs.
+testing = []
+
+[dependencies]
+rsfractal-mandelbrot = { path = "../mandelbrot" }
+bytemuck = { version = "*", features = ["derive"] }
+
+# The version egui-wgpu builds on, since a second wgpu would not share a Device
+# with egui's renderer: raise it when egui-wgpu's goes up.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+wgpu = "30"
+
+# The browser's own WebGPU, and no other backend.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["std", "wgsl", "webgpu"] }
