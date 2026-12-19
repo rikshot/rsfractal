@@ -1,13 +1,21 @@
 [build]
 target = "index.html"
-filehash = false
+# Relative, so the build works wherever it is put: under a subpath as well
+# as at a server's root.
+public_url = "./"
+# Hashed names, so a cached older script can never meet a newer page: a
+# host may let browsers cache files, and the page's integrity checks would
+# refuse the mix.
+filehash = true
 minify = "on_release"
 
 [tools]
-tailwindcss = "4.0.11"
+# 4.0.11's standalone binary carries a code signature macOS 27 rejects:
+# the kernel kills it on launch and the build fails.
+tailwindcss = "4.3.5"
 
 [watch]
-watch = ["../mandelbrot", "src", "index.html", "index.css"]
+watch = ["../mandelbrot", "src", "index.html", "index.css", "initializer.js", "coi-serviceworker.js"]
 
 [serve.headers]
 "Cross-Origin-Opener-Policy" = "same-origin"

@@ -11,23 +11,52 @@ license.workspace = true
 
 [dependencies]
 rsfractal-mandelbrot = { path = "../mandelbrot" }
-rayon = "*"
-wasm-bindgen-rayon = { version = "*", features = ["no-bundler"] }
+# The page's thread hands renders to the pool, which takes rayon's locks, and a
+# browser traps a wait on the page's thread: with this they spin there instead.
+rayon = { version = "*", features = ["web_spin_lock"] }
 wasm-bindgen = { version = "*", features = ["enable-interning"] }
+wasm-bindgen-futures = "*"
 js-sys = "*"
 leptos = { version = "*", features = ["csr"] }
 console_error_panic_hook = "*"
 futures = { version = "*", default-features = false }
 strum = { version = "*", features = ["derive"] }
-serde = { version = "*", features = ["derive"] }
-serde-wasm-bindgen = "*"
+# The exact centres of two deep views are subtracted to tell them apart, and
+# written to links in hexadecimal.
+dashu = { version = "*", default-features = false, features = ["std"] }
+# Views saved and loaded as the native viewer's debug dumps.
+serde_json = "*"
 
 [dependencies.web-sys]
 version = "*"
 features = [
+    "Blob",
+    "BlobPropertyBag",
     "CanvasRenderingContext2d",
-    "ImageData",
+    "ContextAttributes2d",
+    "Document",
     "DomRect",
     "Element",
+    "File",
+    "FileList",
+    "History",
+    "HtmlAnchorElement",
+    "HtmlCanvasElement",
+    "HtmlInputElement",
+    "ImageData",
+    "KeyboardEvent",
+    "Location",
+    "MediaQueryList",
     "MouseEvent",
+    "Navigator",
+    "PointerEvent",
+    "Url",
+    "WheelEvent",
+    "Window",
 ]
+
+# The native tests render the panel to HTML, which takes tachys's server-side
+# rendering: leptos's `ssr` would bring a server along with it. The page itself
+# only ever renders in the browser.
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+tachys = { version = "*", features = ["ssr"] }

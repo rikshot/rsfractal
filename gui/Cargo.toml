@@ -18,7 +18,6 @@ egui = { version = "*", features = ["default_fonts"] }
 # versions: a second wgpu would not share a Device with egui's renderer.
 egui-wgpu = "*"
 egui-winit = "*"
-num-complex = "*"
 anyhow = "*"
 bytemuck = { version = "*", features = ["derive"] }
 image = { version = "*", default-features = false, features = ["png"] }

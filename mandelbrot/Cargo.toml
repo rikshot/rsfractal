@@ -14,19 +14,16 @@ num-complex = "*"
 rayon = "*"
 colorgrad = "*"
 serde = { version = "*", features = ["derive"] }
-image = { version = "*", default-features = false, features = [
-    "png",
-], optional = true }
 strum = { version = "*", features = ["derive"] }
 dashu = { version = "*", default-features = false, features = ["std", "serde"] }
-serde_json = "*"
+# Without it a parsed float can be an ulp off what was written: three in ten
+# don't survive a dump and reload, so a re-rendered dump was a different view.
+serde_json = { version = "*", features = ["float_roundtrip"] }
+# Fast draws through the frame as one word a pixel; this checks the alignment.
+bytemuck = "*"
 
 [dev-dependencies]
 divan = "*"
-
-[[example]]
-name = "image"
-required-features = ["image"]
 
 [[bench]]
 name = "parameters"

@@ -1,6 +1,6 @@
 [workspace]
-members = ["mandelbrot", "wasm", "gui"]
-default-members = ["mandelbrot", "gui"]
+members = ["mandelbrot", "wasm", "gui", "tools"]
+default-members = ["mandelbrot", "gui", "wasm"]
 resolver = "3"
 
 [workspace.package]
@@ -21,3 +21,8 @@ opt-level = 3
 [profile.bench]
 inherits = "release"
 debug = true
+
+# The tests iterate millions of points, so the crate that does it is optimised,
+# with a dev build's checks left on.
+[profile.dev.package.rsfractal-mandelbrot]
+opt-level = 2

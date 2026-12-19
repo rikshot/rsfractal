@@ -663,15 +663,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "crossbeam-channel"
-version = "0.5.17"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "98b0cc327b5bc766e7fda9c9260cc0fa81b43a8e240440422dff70788e3f9ef1"
-dependencies = [
- "crossbeam-utils",
-]
-
-[[package]]
 name = "crossbeam-deque"
 version = "0.8.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3173,7 +3164,6 @@ dependencies = [
  "egui-winit",
  "egui_kittest",
  "image",
- "num-complex",
  "rsfractal-mandelbrot",
  "serde_json",
  "winit",
@@ -3183,10 +3173,10 @@ dependencies = [
 name = "rsfractal-mandelbrot"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "colorgrad",
  "dashu",
  "divan",
- "image",
  "num-complex",
  "rayon",
  "serde",
@@ -3195,20 +3185,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "rsfractal-tools"
+version = "0.1.0"
+dependencies = [
+ "dashu",
+ "egui-wgpu",
+ "image",
+ "rayon",
+ "rsfractal-mandelbrot",
+ "serde_json",
+]
+
+[[package]]
 name = "rsfractal-wasm"
 version = "0.1.0"
 dependencies = [
  "console_error_panic_hook",
+ "dashu",
  "futures",
  "js-sys",
  "leptos",
  "rayon",
  "rsfractal-mandelbrot",
- "serde",
- "serde-wasm-bindgen",
+ "serde_json",
  "strum",
+ "tachys",
  "wasm-bindgen",
- "wasm-bindgen-rayon",
+ "wasm-bindgen-futures",
  "web-sys",
 ]
 
@@ -3342,17 +3345,6 @@ checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
 dependencies = [
  "serde_core",
  "serde_derive",
-]
-
-[[package]]
-name = "serde-wasm-bindgen"
-version = "0.6.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8302e169f0eddcc139c70f139d19d6467353af16f9fce27e8c30158036a1e16b"
-dependencies = [
- "js-sys",
- "serde",
- "wasm-bindgen",
 ]
 
 [[package]]
@@ -4148,18 +4140,6 @@ dependencies = [
  "quote",
  "syn 3.0.10",
  "wasm-bindgen-shared",
-]
-
-[[package]]
-name = "wasm-bindgen-rayon"
-version = "1.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9a16c60a56c81e4dc3b9c43d76ba5633e1c0278211d59a9cb07d61b6cd1c6583"
-dependencies = [
- "crossbeam-channel",
- "js-sys",
- "rayon",
- "wasm-bindgen",
 ]
 
 [[package]]

@@ -4,9 +4,13 @@ rustc-wrapper = "sccache"
 [target.'cfg(not(target_arch = "wasm32"))']
 rustflags = "-C target-cpu=native"
 
+# No relaxed-simd: Safari has it only behind a flag and Firefox only from 145,
+# and LLVM emits relaxed instructions unasked (a max of two f64s became
+# f64x2.relaxed_max), so a single one left the whole module failing to compile
+# in those browsers.
 [target.wasm32-unknown-unknown]
 rustflags = [
-    "-C", "target-feature=+atomics,+bulk-memory,+extended-const,+multivalue,+mutable-globals,+nontrapping-fptoint,+reference-types,+relaxed-simd,+sign-ext,+simd128,+tail-call",
+    "-C", "target-feature=+atomics,+bulk-memory,+extended-const,+multivalue,+mutable-globals,+nontrapping-fptoint,+reference-types,+sign-ext,+simd128,+tail-call",
     "-C", "link-arg=--shared-memory",
     "-C", "link-arg=--import-memory",
     "-C", "link-arg=--max-memory=1073741824",

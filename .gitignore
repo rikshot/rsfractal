@@ -5,9 +5,10 @@
 **/*.rs.bk
 
 perf.data*
-fractal.png
 debug_dump_*/
 *.gputrace
 __pycache__/
+
+/research
 
 dist

@@ -1,0 +1,22 @@
+{
+  "width": 640,
+  "height": 360,
+  "position": {
+    "x": -0.7436439,
+    "y": 0.1318259
+  },
+  "zoom": {
+    "x": 0.001,
+    "y": 0.0005625
+  },
+  "rotation": 0.5235987755982988,
+  "rendering": "Smooth",
+  "bailout": 65536.0,
+  "max_iterations": 2000,
+  "chunk_size": 256,
+  "period_length": 20,
+  "coloring": "LCH",
+  "exponent": 1.0,
+  "selected_palette": 0,
+  "high_precision_position": null
+}

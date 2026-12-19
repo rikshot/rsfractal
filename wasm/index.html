@@ -5,6 +5,29 @@
     <meta charset="utf-8" />
     <title>rsfractal</title>
     <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <!--
+        The renders run on WebAssembly threads, which need a cross-origin
+        isolated page. A host that cannot send the headers for it, such as a
+        plain static file server, gets them from coi-serviceworker.js: it installs itself
+        and reloads the page once. It has to be a classic script, ahead of
+        everything else; on a page that is isolated already it does nothing.
+    -->
+    <script>
+        window.coi = {
+            // Every resource is the page's own, so require-corp costs nothing,
+            // and it is the only policy Safari has: offered credentialless
+            // first, Safari would be reloaded a second time to fall back.
+            coepCredentialless: () => false,
+            // Lets the loader's failure handler know the page is about to come
+            // back isolated, so a load that failed before then is no error.
+            doReload: () => {
+                window.coiReloading = true;
+                window.location.reload();
+            },
+        };
+    </script>
+    <script src="coi-serviceworker.js"></script>
+    <link data-trunk rel="copy-file" href="coi-serviceworker.js" />
     <link data-trunk rel="tailwind-css" href="index.css" />
     <link data-trunk
         rel="rust"

@@ -1,7 +1,8 @@
-# The native crates (mandelbrot, gui) build on stable — they are the workspace's
-# default-members. The wasm crate is not: wasm32 needs +atomics and -Z build-std
-# for shared-memory threading, both nightly-only, so build it explicitly with
-#   cargo +nightly build -p rsfractal-wasm --target wasm32-unknown-unknown
+# Native builds are stable: mandelbrot, gui, tools, and the wasm crate's
+# plain-Rust modules, which are tested natively. The web app is not: wasm32
+# needs +atomics and -Z build-std for shared-memory threading, both
+# nightly-only, so wasm/rust-toolchain picks nightly inside wasm/, where trunk
+# builds it (see the README).
 [toolchain]
 channel = "stable"
 # llvm-tools is what cargo-llvm-cov measures coverage with.
