@@ -1,8 +1,17 @@
-//! `bla_levels <state>...`: prints how many BLA levels each saved state's reference table has.
+use clap::Parser;
 use rsfractal_tools::state;
 
+/// Prints how many BLA levels each saved state's reference table has.
+#[derive(Parser)]
+#[command(verbatim_doc_comment)]
+struct Args {
+    /// Saved views: a `state.json`, or the directory holding one.
+    #[arg(required = true, value_name = "STATE")]
+    states: Vec<String>,
+}
+
 fn main() {
-    for state in std::env::args().skip(1) {
+    for state in Args::parse().states {
         let m = state::ready(&state, None);
         let levels = m
             .active_orbit()

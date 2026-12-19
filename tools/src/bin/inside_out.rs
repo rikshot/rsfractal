@@ -1,21 +1,35 @@
-//! `inside_out [--size WxH] [--show N] [--trace INDEX]... <state>...`
-//!
-//! Which pixels the perturbation loop calls inside that escape, or escaped
-//! that are inside, and which pass of the loop made them so.
-//!
-//! Per state: the truth as `ground_truth` takes it (each exact pixel centre,
-//! and the floor, each centre as the renderer's f32 `δc` has it), then the
-//! production loop with its table and the same loop with an empty one, each
-//! counted against both, split by direction. `--show N` lists the first
-//! N pixels the production loop gets wrong against the floor. `--trace INDEX`
-//! replays that pixel's production loop pass by pass against its floor orbit
-//! and prints the passes past which the correction's relative error grew the
-//! most.
+use clap::Parser;
 use rayon::prelude::*;
 use rsfractal_mandelbrot::mandelbrot::pixel_centre;
 use rsfractal_mandelbrot::perturbation::{Pass, ReferenceOrbit, Tally, iterate_tallied, unsplit};
 use rsfractal_tools::state;
 use rsfractal_tools::truth::{Truth, ldexp, perturbed};
+
+/// Which pixels the perturbation loop calls inside that escape, or escaped
+/// that are inside, and which pass of the loop made them so.
+///
+/// Per state: the truth as `ground_truth` takes it (each exact pixel centre,
+/// and the floor, each centre as the renderer's f32 `δc` has it), then the
+/// production loop with its table and the same loop with an empty one, each
+/// counted against both, split by direction.
+#[derive(Parser)]
+#[command(verbatim_doc_comment)]
+struct Args {
+    /// Draw at this size instead of the state's, keeping the zoom's width.
+    #[arg(long, value_name = "WxH", value_parser = state::parse_size)]
+    size: Option<(usize, usize)>,
+    /// List the first N pixels the production loop gets wrong against the floor.
+    #[arg(long, value_name = "N", default_value_t = 0)]
+    show: usize,
+    /// Replay this pixel's production loop pass by pass against its floor orbit
+    /// and print the passes past which the correction's relative error grew the
+    /// most. May be given more than once.
+    #[arg(long = "trace", value_name = "INDEX")]
+    traces: Vec<usize>,
+    /// Saved views: a `state.json`, or the directory holding one.
+    #[arg(required = true, value_name = "STATE")]
+    states: Vec<String>,
+}
 
 #[derive(Default)]
 struct Passes(Vec<Pass>);
@@ -38,19 +52,12 @@ fn wrong(a: &[usize], b: &[usize], max_iterations: usize) -> (usize, usize) {
 }
 
 fn main() {
-    let mut size = None;
-    let mut show = 0;
-    let mut traces = Vec::new();
-    let mut states = Vec::new();
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--size" => size = Some(state::parse_size(args.next())),
-            "--show" => show = args.next().expect("--show N").parse().unwrap(),
-            "--trace" => traces.push(args.next().expect("--trace INDEX").parse::<usize>().unwrap()),
-            _ => states.push(arg),
-        }
-    }
+    let Args {
+        size,
+        show,
+        traces,
+        states,
+    } = Args::parse();
     for state in states {
         let m = state::ready(&state, size);
         let Some(orbit) = m.active_orbit().cloned() else {

@@ -1,25 +1,35 @@
-//! `gamut [<before.png> <after.png>]`: the palette table against sRGB.
-//!
-//! For each colouring's ramp (`Mandelbrot::ramp_color`), how many of the
-//! table's entries lie outside sRGB, and for those, how far each way of
-//! bringing them in moves them from the colour asked for: clipping each
-//! channel, as the table used to, and the CSS Color 4 gamut mapping it uses
-//! now (`Mandelbrot::palette_color`). Measured in Oklch, as hue turned (in
-//! degrees, among entries that keep a visible chroma) and lightness moved
-//! (in just-noticeable differences, 0.02), and as ΔEOK between the two.
-//!
-//! Then the table's resolution: the largest error, in sRGB code values, of
-//! interpolating the table rather than evaluating the ramp, over a million
-//! positions. A cyclic mapping runs the same table there and back, so this
-//! covers it too.
-//!
-//! Given two renders of one view, also how many pixels moved between them
-//! and by how much, in ΔEOK.
+use clap::Parser;
 use rsfractal_mandelbrot::gamut::{self, JND};
 use rsfractal_mandelbrot::mandelbrot::{COLORING_LUT_SIZE, Coloring, Mandelbrot, linear_to_srgb};
 use rsfractal_tools::png;
 use rsfractal_tools::rng::Rng;
 use rsfractal_tools::timing::{median_of, time};
+
+/// The palette table against sRGB.
+///
+/// For each colouring's ramp (`Mandelbrot::ramp_color`), how many of the
+/// table's entries lie outside sRGB, and for those, how far each way of
+/// bringing them in moves them from the colour asked for: clipping each
+/// channel, as the table used to, and the CSS Color 4 gamut mapping it uses
+/// now (`Mandelbrot::palette_color`). Measured in Oklch, as hue turned (in
+/// degrees, among entries that keep a visible chroma) and lightness moved
+/// (in just-noticeable differences, 0.02), and as ΔEOK between the two.
+///
+/// Then the table's resolution: the largest error, in sRGB code values, of
+/// interpolating the table rather than evaluating the ramp, over a million
+/// positions. A cyclic mapping runs the same table there and back, so this
+/// covers it too.
+///
+/// Given two renders of one view, also how many pixels moved between them
+/// and by how much, in ΔEOK.
+#[derive(Parser)]
+#[command(verbatim_doc_comment)]
+struct Args {
+    /// Two renders of one view, as PNGs, to compare.
+    #[arg(requires = "after")]
+    before: Option<String>,
+    after: Option<String>,
+}
 
 fn decode(v: f32) -> f64 {
     let v = v as f64;
@@ -74,6 +84,7 @@ impl Error {
 }
 
 fn main() {
+    let args = Args::parse();
     let mut m = Mandelbrot::default();
     let last = (COLORING_LUT_SIZE - 1) as f32;
     let mut ramps = vec![(Coloring::LCH, 0, "LCH".to_string())];
@@ -155,8 +166,7 @@ fn main() {
         );
     }
 
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if let [before, after] = &args[..] {
+    if let (Some(before), Some(after)) = (&args.before, &args.after) {
         let (a, b) = png::open_pair(before, after);
         let px = |p: &image::Rgba<u8>| linear([p[0], p[1], p[2]].map(|v| v as f32 / 255.0));
         let (mut changed, mut noticeable, mut sum, mut worst) = (0, 0, 0.0, 0.0f64);

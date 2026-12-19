@@ -1,63 +1,51 @@
-//! `ground_truth <state>... [--size WxH] [--verify N] [--out DIR]`
-//!
-//! Renders a saved state far more precisely than either renderer can, and
-//! measures how far the CPU render strays from it.
-//!
-//! Every pixel is iterated in f64 around a reference 96 bits more precise than
-//! the zoom asks for, with no approximation (`rsfractal_tools::truth`).
-//! `--verify N` checks that on N pixels spread over the frame, iterating each
-//! one's own `c` from scratch in high precision, and reports any whose escape
-//! count differs.
-//!
-//! The comparison is between the escape data, not the colours: per pixel the
-//! iteration count, and the smoothed count the colour is read from. It is set
-//! against a floor — the same ground truth taken at the pixel positions as the
-//! renderer actually sees them, its f32 `δc` rather than the exact one. A pixel
-//! that changes between those two is beyond f32 to settle, so a renderer that
-//! gets no more pixels wrong than the floor does is as right as f32 can be.
-//!
-//! Writes `gt_render.png` (the ground truth in the state's colours) and
-//! `gt_diff.png` (white where the CPU's smoothed count is off by more than a
-//! tenth, red where it calls the inside out or the outside in) into the
-//! state's directory, or `--out`/<state>. `--size` re-renders at another resolution,
-//! keeping the zoom's width. Compare a GPU render with `compare gt_render.png
-//! gpu_render.png` at the state's own size.
 use std::path::Path;
 
+use clap::Parser;
 use rayon::prelude::*;
 use rsfractal_mandelbrot::mandelbrot::Mandelbrot;
 use rsfractal_tools::timing::time;
 use rsfractal_tools::truth::{Errors, Escape, Truth, rendered, smooth};
 use rsfractal_tools::{png, state};
 
-struct Options {
-    states: Vec<String>,
+/// Renders a saved state far more precisely than either renderer can, and
+/// measures how far the CPU render strays from it.
+///
+/// Every pixel is iterated in f64 around a reference 96 bits more precise than
+/// the zoom asks for, with no approximation (`rsfractal_tools::truth`).
+///
+/// The comparison is between the escape data, not the colours: per pixel the
+/// iteration count, and the smoothed count the colour is read from. It is set
+/// against a floor — the same ground truth taken at the pixel positions as the
+/// renderer actually sees them, its f32 `δc` rather than the exact one. A pixel
+/// that changes between those two is beyond f32 to settle, so a renderer that
+/// gets no more pixels wrong than the floor does is as right as f32 can be.
+///
+/// Writes `gt_render.png` (the ground truth in the state's colours) and
+/// `gt_diff.png` (white where the CPU's smoothed count is off by more than a
+/// tenth, red where it calls the inside out or the outside in) into the
+/// state's directory. Compare a GPU render with `compare gt_render.png
+/// gpu_render.png` at the state's own size.
+#[derive(Parser)]
+#[command(verbatim_doc_comment)]
+struct Args {
+    /// Draw at this size instead of the state's, keeping the zoom's width.
+    #[arg(long, value_name = "WxH", value_parser = state::parse_size)]
     size: Option<(usize, usize)>,
+    /// Check the truth on N pixels spread over the frame, iterating each one's
+    /// own `c` from scratch in high precision, and report any whose escape
+    /// count differs.
+    #[arg(long, value_name = "N", default_value_t = 0)]
     verify: usize,
+    /// Write the images to `DIR/<state>` rather than beside the state.
+    #[arg(long, value_name = "DIR")]
     out: Option<String>,
-}
-
-fn options() -> Options {
-    let mut options = Options {
-        states: Vec::new(),
-        size: None,
-        verify: 0,
-        out: None,
-    };
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--size" => options.size = Some(state::parse_size(args.next())),
-            "--verify" => options.verify = args.next().expect("--verify N").parse().unwrap(),
-            "--out" => options.out = Some(args.next().expect("--out DIR")),
-            _ => options.states.push(arg),
-        }
-    }
-    options
+    /// Saved views: a `state.json`, or the directory holding one.
+    #[arg(required = true, value_name = "STATE")]
+    states: Vec<String>,
 }
 
 fn main() {
-    let options = options();
+    let options = Args::parse();
     for state in &options.states {
         let name = state::name(state);
         let dir = match &options.out {

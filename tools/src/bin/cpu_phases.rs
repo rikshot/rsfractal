@@ -1,42 +1,58 @@
-//! `cpu_phases [--runs N] [--only PHASES] <state>...`: the median time of
-//! each CPU phase of a frame, per state.
-//!
-//! - `search`: `update_perturbation_state` on a freshly loaded state — the
-//!   reference search, the orbit and its BLA table.
-//! - `orbit`: `compute_reference_orbit` alone, at the reference the search
-//!   picked (the BLA table included).
-//! - `render`: `Mandelbrot::render` with that reference.
-//! - `probe`: the benchmark flight's probe, about the centre.
-//!
-//! `--only search,render` limits the phases run. Prints one line per state;
-//! for an A/B comparison run two builds of this binary alternately.
-//!
-//! `cpu_phases --flight FRAMES` instead replays the benchmark flight (as
-//! `flight_route` does, with a 1280x720 window) and prints the time it spent
-//! in each phase of `Flight::advance` and in the window's own update, summed
-//! over the frames. With `FLIGHT_DUMP=<dir>` it also writes the window's view,
-//! at 640x360, to `<dir>/frame<N>/state.json` every 500 frames: realistic deep
-//! states for the other mode.
+use clap::Parser;
 use rsfractal_mandelbrot::flight::{self, Flight};
 use rsfractal_mandelbrot::mandelbrot::Mandelbrot;
 use rsfractal_mandelbrot::perturbation::compute_reference_orbit;
 use rsfractal_tools::state;
 use rsfractal_tools::timing::{median_of, time};
 
+/// The median time of each CPU phase of a frame, per state.
+///
+/// - `search`: `update_perturbation_state` on a freshly loaded state — the
+///   reference search, the orbit and its BLA table.
+/// - `orbit`: `compute_reference_orbit` alone, at the reference the search picked
+///   (the BLA table included).
+/// - `render`: `Mandelbrot::render` with that reference.
+/// - `probe`: the benchmark flight's probe, about the centre.
+///
+/// Prints one line per state; for an A/B comparison run two builds of this binary
+/// alternately.
+///
+/// `--flight` instead replays the benchmark flight (as `flight_route` does, with
+/// a 1280x720 window) and prints the time it spent in each phase of
+/// `Flight::advance` and in the window's own update, summed over the frames.
+#[derive(Parser)]
+#[command(verbatim_doc_comment)]
+struct Args {
+    /// Time each phase this many times.
+    #[arg(long, value_name = "N", default_value_t = 11)]
+    runs: usize,
+    /// Run these phases alone.
+    #[arg(long, value_name = "PHASE,...", value_delimiter = ',', value_parser = ["search", "orbit", "render", "probe"])]
+    only: Vec<String>,
+    /// Replay this many frames of the benchmark flight instead.
+    #[arg(long, value_name = "FRAMES", conflicts_with_all = ["states", "only", "runs"])]
+    flight: Option<usize>,
+    /// Write the flight's window, at 640x360, to `DIR/frame<N>/state.json` every
+    /// 500 frames: realistic deep states for the other mode.
+    #[arg(long, env = "FLIGHT_DUMP", value_name = "DIR")]
+    dump: Option<String>,
+    /// Saved views: a `state.json`, or the directory holding one.
+    #[arg(required_unless_present = "flight", value_name = "STATE")]
+    states: Vec<String>,
+}
+
 fn main() {
-    let mut args = std::env::args().skip(1).peekable();
-    let mut runs = 11;
-    let mut only: Option<String> = None;
-    let mut states = Vec::new();
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--runs" => runs = args.next().expect("--runs N").parse().unwrap(),
-            "--only" => only = args.next(),
-            "--flight" => return flight(args.next().expect("--flight FRAMES").parse().unwrap()),
-            _ => states.push(arg),
-        }
+    let Args {
+        runs,
+        only,
+        flight: frames,
+        dump,
+        states,
+    } = Args::parse();
+    if let Some(frames) = frames {
+        return flight(frames, dump.as_deref());
     }
-    let wanted = |phase: &str| only.as_ref().is_none_or(|o| o.split(',').any(|p| p == phase));
+    let wanted = |phase: &str| only.is_empty() || only.iter().any(|p| p == phase);
 
     for state in states {
         let loaded = state::load(&state, None);
@@ -80,7 +96,7 @@ fn main() {
 
 /// `Flight::advance` and the window's own update, as `flight_route` replays
 /// them, timed phase by phase.
-fn flight(frames: usize) {
+fn flight(frames: usize, dump: Option<&str>) {
     let mut flight = Flight::new();
     let mut window = Mandelbrot::default();
     window.set_resolution(1280, 720);
@@ -96,7 +112,7 @@ fn flight(frames: usize) {
         flight.lead(&mut window);
         spent[3] += time(|| window.update_perturbation_state()).0;
         if (frame + 1) % 500 == 0
-            && let Ok(dump) = std::env::var("FLIGHT_DUMP")
+            && let Some(dump) = dump
         {
             let mut view = window.clone();
             view.set_resolution(640, 360);

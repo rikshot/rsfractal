@@ -1,25 +1,44 @@
-//! `recolour [frames] [--every N] [--images DIR]`: how much of the benchmark
-//! flight's frame each colour mapping repaints when the iteration budget moves.
-//!
-//! Flies the benchmark route as `flight_route` does, with a window of FLIGHT_W
-//! x FLIGHT_H (default 320 x 180) following it. At every frame where the budget
-//! changed, the window's view is coloured under the previous budget and under
-//! the new one, by each mapping, on the CPU. A pixel that escaped under both is
-//! the same pixel of the same view: if its colour moved, the budget alone moved
-//! it. That is the recolouring counted, apart from the pixels the new budget
-//! lets escape, which are new detail. `--every N` also samples every Nth frame
-//! for the frame-to-frame change of the whole picture, by mapping, so a budget
-//! step shows against the zoom's own motion. `--images DIR` writes the frame
-//! with the largest change, before and after, under each mapping.
-//!
-//! Prints a line per budget change and a summary per mapping: the changes, the
-//! share of surviving pixels recoloured at all and by more than 16/255, and the
-//! mean hue turn among them in degrees (Oklch).
+use clap::Parser;
 use rsfractal_mandelbrot::antialias::srgb_decode_table;
 use rsfractal_mandelbrot::flight::Flight;
 use rsfractal_mandelbrot::gamut;
 use rsfractal_mandelbrot::mandelbrot::{EscapeFrame, Mandelbrot, Mapping};
 use rsfractal_tools::png;
+
+/// How much of the benchmark flight's frame each colour mapping repaints when the
+/// iteration budget moves.
+///
+/// Flies the benchmark route as `flight_route` does, with a small window
+/// following it. At every frame where the budget changed, the window's view is
+/// coloured under the previous budget and under the new one, by each mapping, on
+/// the CPU. A pixel that escaped under both is the same pixel of the same view:
+/// if its colour moved, the budget alone moved it. That is the recolouring
+/// counted, apart from the pixels the new budget lets escape, which are new
+/// detail.
+///
+/// Prints a line per budget change and a summary per mapping: the changes, the
+/// share of surviving pixels recoloured at all and by more than 16/255, and the
+/// mean hue turn among them in degrees (Oklch).
+#[derive(Parser)]
+#[command(verbatim_doc_comment)]
+struct Args {
+    #[arg(default_value_t = 1500)]
+    frames: usize,
+    /// Sample every Nth frame too, for the frame-to-frame change of the whole
+    /// picture, by mapping, so a budget step shows against the zoom's own motion.
+    #[arg(long, value_name = "N")]
+    every: Option<usize>,
+    /// Write the frame with the largest change here, before and after, under
+    /// each mapping.
+    #[arg(long, value_name = "DIR")]
+    images: Option<String>,
+    /// The window's width.
+    #[arg(long, env = "FLIGHT_W", value_name = "W", default_value_t = 320)]
+    width: usize,
+    /// The window's height.
+    #[arg(long, env = "FLIGHT_H", value_name = "H", default_value_t = 180)]
+    height: usize,
+}
 
 const MAPPINGS: [Mapping; 3] = [Mapping::Budget, Mapping::Cyclic, Mapping::Linear];
 
@@ -54,21 +73,13 @@ struct Tally {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let flag = |name: &str| {
-        args.iter()
-            .position(|a| a == name)
-            .and_then(|i| args.get(i + 1))
-            .cloned()
-    };
-    let frames: usize = args
-        .first()
-        .filter(|a| !a.starts_with("--"))
-        .map_or(1500, |s| s.parse().expect("frames"));
-    let every: Option<usize> = flag("--every").map(|s| s.parse().expect("--every N"));
-    let images = flag("--images");
-    let size = |name: &str, default: usize| std::env::var(name).map_or(default, |v| v.parse().unwrap());
-    let (w, h) = (size("FLIGHT_W", 320), size("FLIGHT_H", 180));
+    let Args {
+        frames,
+        every,
+        images,
+        width: w,
+        height: h,
+    } = Args::parse();
 
     let mut flight = Flight::new();
     let mut window = Mandelbrot::default();

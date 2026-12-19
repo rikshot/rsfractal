@@ -1,14 +1,22 @@
-//! `pass_map <state>...`: where a perturbation frame's GPU time
-//! goes, from the CPU loop the GPU's runs operation for operation. Per state:
-//! the escape counts' quantiles and the share of pixels at the cap or past
-//! half of it, the loop's passes per pixel (the cost of one) and their
-//! quantiles, and the SIMD efficiency a GPU draws them with: the mean passes
-//! of a tile of 32 pixels over its slowest pixel's, for tiles of 8x4 and 4x8,
-//! since a SIMD group runs until its last lane is done.
+use clap::Parser;
 use rayon::prelude::*;
 use rsfractal_mandelbrot::mandelbrot::pixel_centre;
 use rsfractal_mandelbrot::perturbation::tally_perturbation;
 use rsfractal_tools::{state, timing};
+
+/// Where a perturbation frame's GPU time goes, from the CPU loop the GPU's runs
+/// operation for operation. Per state: the escape counts' quantiles and the share
+/// of pixels at the cap or past half of it, the loop's passes per pixel (the cost
+/// of one) and their quantiles, and the SIMD efficiency a GPU draws them with:
+/// the mean passes of a tile of 32 pixels over its slowest pixel's, for tiles of
+/// 8x4 and 4x8, since a SIMD group runs until its last lane is done.
+#[derive(Parser)]
+#[command(verbatim_doc_comment)]
+struct Args {
+    /// Saved views: a `state.json`, or the directory holding one.
+    #[arg(required = true, value_name = "STATE")]
+    states: Vec<String>,
+}
 
 fn quantiles(values: &[u64]) -> String {
     let mut sorted = values.to_vec();
@@ -43,7 +51,7 @@ fn efficiency(passes: &[u64], width: usize, height: usize, tw: usize, th: usize)
 }
 
 fn main() {
-    for state in std::env::args().skip(1) {
+    for state in Args::parse().states {
         let m = state::ready(&state, None);
         let name = state::name(&state);
         let Some(orbit) = m.active_orbit() else {

@@ -1,11 +1,19 @@
-//! `orbit_period <state>...`: what the frame's interior costs, and whether
-//! its reference could stand in for it. For each state: the reference's length
-//! and escape, the first index from which its stored values repeat exactly
-//! with some period (and that period), the BLA table's depth, and the share of
-//! the CPU render left at the iteration cap — the pixels that iterate to the
-//! end of the budget.
+use clap::Parser;
 use rsfractal_mandelbrot::perturbation::OrbitValue;
 use rsfractal_tools::state;
+
+/// What the frame's interior costs, and whether its reference could stand in for
+/// it. For each state: the reference's length and escape, the first index from
+/// which its stored values repeat exactly with some period (and that period), the
+/// BLA table's depth, and the share of the CPU render left at the iteration cap —
+/// the pixels that iterate to the end of the budget.
+#[derive(Parser)]
+#[command(verbatim_doc_comment)]
+struct Args {
+    /// Saved views: a `state.json`, or the directory holding one.
+    #[arg(required = true, value_name = "STATE")]
+    states: Vec<String>,
+}
 
 /// The smallest period `p` with which `values` ends in an exact repeat, and
 /// the first index `i` with `values[i..] == values[i + p..]` shifted, if the
@@ -24,7 +32,7 @@ fn periodic_tail(values: &[OrbitValue]) -> Option<(usize, usize)> {
 }
 
 fn main() {
-    for state in std::env::args().skip(1) {
+    for state in Args::parse().states {
         let m = state::ready(&state, None);
         let mut pixels = vec![0u8; m.width * m.height * 4];
         m.render(&mut pixels);

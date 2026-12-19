@@ -48,11 +48,10 @@ pub fn save(dir: &str, m: &Mandelbrot) {
     std::fs::write(Path::new(dir).join("state.json"), json).unwrap_or_else(|e| panic!("{dir}: {e}"));
 }
 
-/// The value of a `--size` option.
-pub fn parse_size(value: Option<String>) -> (usize, usize) {
+/// The value of a `--size` option, `WxH`.
+pub fn parse_size(value: &str) -> Result<(usize, usize), String> {
     value
-        .as_deref()
-        .and_then(|v| v.split_once('x'))
-        .and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))
-        .expect("--size WxH")
+        .split_once('x')
+        .and_then(|(width, height)| Some((width.parse().ok()?, height.parse().ok()?)))
+        .ok_or_else(|| "a size is WIDTHxHEIGHT, as 640x360".into())
 }

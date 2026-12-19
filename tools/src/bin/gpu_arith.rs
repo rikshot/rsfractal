@@ -1,22 +1,27 @@
-//! `gpu_arith`: how this machine's GPU does the f32 arithmetic the shaders rely
-//! on, measured against what the CPU does — the questions behind every CPU/GPU
-//! pixel difference.
-//!
-//! - Contraction: whether `a*b + c` written plainly comes back fused, and
-//!   whether an explicit `fma` does.
-//! - Transcendentals: `log`, `log2`, `exp2` and `pow` in ulps from the correctly
-//!   rounded answer.
-//! - `round` of a half, and whether subnormal results are flushed to zero.
-//! - The palette texture: how finely the sampler's linear filter weights are
-//!   quantised, and how the sRGB render target rounds on the way out against
-//!   the CPU's encode table.
-//!
-//! wgpu compiles every shader with the Metal compiler's defaults, which is fast
-//! math: so this is the arithmetic the GUI's shaders actually get.
+use clap::Parser;
 use egui_wgpu::wgpu;
 use rsfractal_mandelbrot::mandelbrot::linear_to_srgb;
 use rsfractal_tools::rng::Rng;
 use rsfractal_tools::timing::quantile;
+
+/// How this machine's GPU does the f32 arithmetic the shaders rely on, measured
+/// against what the CPU does — the questions behind every CPU/GPU pixel
+/// difference.
+///
+/// - Contraction: whether `a*b + c` written plainly comes back fused, and whether
+///   an explicit `fma` does.
+/// - Transcendentals: `log`, `log2`, `exp2` and `pow` in ulps from the correctly
+///   rounded answer.
+/// - `round` of a half, and whether subnormal results are flushed to zero.
+/// - The palette texture: how finely the sampler's linear filter weights are
+///   quantised, and how the sRGB render target rounds on the way out against the
+///   CPU's encode table.
+///
+/// wgpu compiles every shader with the Metal compiler's defaults, which is fast
+/// math: so this is the arithmetic the GUI's shaders actually get.
+#[derive(Parser)]
+#[command(verbatim_doc_comment)]
+struct Args;
 
 fn block_on<F: std::future::Future>(f: F) -> F::Output {
     let mut f = std::pin::pin!(f);
@@ -355,6 +360,7 @@ fn share(matches: usize, of: usize) -> String {
 }
 
 fn main() {
+    Args::parse();
     let gpu = Gpu::new();
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     const N: usize = 1 << 16;

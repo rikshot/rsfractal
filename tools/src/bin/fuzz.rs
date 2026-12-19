@@ -1,43 +1,9 @@
-//! `fuzz [cases] [seed] [--seconds N]`: throws hostile states and API sequences
-//! at the library and checks that nothing panics, hangs or draws garbage.
-//!
-//! Each case starts from a random dump — fields missing, out of range, of the
-//! wrong type, or absurd, as a stale or hand-edited `state.json` can be — or
-//! from the default view, then runs a random sequence of the calls the GUI,
-//! the flight and the web app make: zooms and pans by extreme amounts, resizes
-//! to nothing and to slivers, rotations, resets, probes, budget changes,
-//! colouring edits — the histogram mapping, stripes and shading among them —,
-//! small CPU renders, plain, anti-aliased and given up part way, the reference
-//! work done as a job off the view and handed back — the GUI's deferred job,
-//! and the web app's render on a copy of a view moved or resized meanwhile —
-//! and references placed at a nucleus.
-//! After every step it checks what the view promises:
-//!
-//! - the zoom lies within `MIN_ZOOM..=MAX_ZOOM` and the half-height follows it,
-//! - the centre is finite, within `MAX_ZOOM` of the origin, and the f32 centre
-//!   is the high-precision one's,
-//! - a loaded state's settings are in the ranges `Mandelbrot::sanitize` gives,
-//!   sanitising it again changes nothing, and its dump loads back as itself,
-//! - the perturbation basis is finite once the reference is up to date, and
-//!   a probe's answer finite,
-//! - a reference job's answer is what the update on the view itself gives,
-//!   and serves the view it was made for,
-//! - a cancellable render left alone draws the plain render's frame, and the
-//!   escape frame coloured, as the GPU's colour pass colours it, is the
-//!   Smooth render,
-//! - and every rendered pixel is opaque.
-//!
-//! Case `i` is seeded `seed + i`, so `fuzz 1 <seed>` replays one case alone,
-//! and `FUZZ_LOG=1` prints its steps as they run. Panics and violations are
-//! reported and the run goes on; a case past its time limit (30 s by default)
-//! ends the run, since its thread cannot be stopped. A timeout counts only if
-//! it repeats under `tools/perf_lock.py exclusive`: the limit is wall time.
-//! Build it with `--release`.
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use clap::Parser;
 use rsfractal_mandelbrot::antialias::MAX_SAMPLES;
 use rsfractal_mandelbrot::cancel::Cancel;
 use rsfractal_mandelbrot::histogram::HistogramMode;
@@ -48,6 +14,54 @@ use rsfractal_mandelbrot::mandelbrot::{
 use rsfractal_mandelbrot::perturbation::{complex_from_f64, to_f64_parts};
 use rsfractal_mandelbrot::shading::{LIGHT_HEIGHT_RANGE, SPECULAR_RANGE};
 use rsfractal_mandelbrot::stripes::{STRIPE_DENSITY_RANGE, STRIPE_MEMORY_RANGE};
+
+/// Throws hostile states and API sequences at the library and checks that nothing
+/// panics, hangs or draws garbage.
+///
+/// Each case starts from a random dump — fields missing, out of range, of the
+/// wrong type, or absurd, as a stale or hand-edited `state.json` can be — or from
+/// the default view, then runs a random sequence of the calls the GUI, the flight
+/// and the web app make: zooms and pans by extreme amounts, resizes to nothing
+/// and to slivers, rotations, resets, probes, budget changes, colouring edits —
+/// the histogram mapping, stripes and shading among them —, small CPU renders,
+/// plain, anti-aliased and given up part way, the reference work done as a job
+/// off the view and handed back — the GUI's deferred job, and the web app's
+/// render on a copy of a view moved or resized meanwhile — and references placed
+/// at a nucleus. After every step it checks what the view promises:
+///
+/// - the zoom lies within `MIN_ZOOM..=MAX_ZOOM` and the half-height follows it,
+/// - the centre is finite, within `MAX_ZOOM` of the origin, and the f32 centre is
+///   the high-precision one's,
+/// - a loaded state's settings are in the ranges `Mandelbrot::sanitize` gives,
+///   sanitising it again changes nothing, and its dump loads back as itself,
+/// - the perturbation basis is finite once the reference is up to date, and a
+///   probe's answer finite,
+/// - a reference job's answer is what the update on the view itself gives, and
+///   serves the view it was made for,
+/// - a cancellable render left alone draws the plain render's frame, and the
+///   escape frame coloured, as the GPU's colour pass colours it, is the Smooth
+///   render,
+/// - and every rendered pixel is opaque.
+///
+/// Case `i` is seeded `seed + i`, so `fuzz --log 1 <seed>` replays one case alone
+/// and prints its steps as they run. Panics and violations are reported and the
+/// run goes on; a case past its time limit ends the run, since its thread cannot
+/// be stopped. A timeout counts only if it repeats under `tools/perf_lock.py
+/// exclusive`: the limit is wall time. Build it with `--release`.
+#[derive(Parser)]
+#[command(verbatim_doc_comment)]
+struct Args {
+    #[arg(default_value_t = 500)]
+    cases: u64,
+    #[arg(default_value_t = 1)]
+    seed: u64,
+    /// Seconds a case may take before it ends the run.
+    #[arg(long, value_name = "N", default_value_t = 30)]
+    seconds: u64,
+    /// Print each case's steps as they run.
+    #[arg(long, env = "FUZZ_LOG", value_parser = clap::builder::FalseyValueParser::new())]
+    log: bool,
+}
 
 /// Pixels a render in a case may cover, and the budget it may iterate to:
 /// enough to reach every path, few enough that a case takes a second.
@@ -806,9 +820,8 @@ fn step(rng: &mut Rng, m: &mut Mandelbrot, other: &mut Mandelbrot) -> Result<Str
 
 /// One case: a dump or the default view, then a run of steps. `Err` describes
 /// the first broken promise, with the steps that led to it.
-fn case(seed: u64) -> Result<(), String> {
+fn case(seed: u64, log: bool) -> Result<(), String> {
     let rng = &mut Rng(seed);
-    let log = std::env::var_os("FUZZ_LOG").is_some();
     let mut steps: Vec<String> = Vec::new();
     let mut m = if rng.chance(0.5) {
         let dump = random_dump(rng);
@@ -858,16 +871,12 @@ fn case(seed: u64) -> Result<(), String> {
 }
 
 fn main() {
-    let (mut seconds, mut numbers) = (30, Vec::new());
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--seconds" => seconds = args.next().expect("--seconds N").parse().unwrap(),
-            _ => numbers.push(arg.parse::<u64>().expect("fuzz [cases] [seed] [--seconds N]")),
-        }
-    }
-    let cases = numbers.first().copied().unwrap_or(500);
-    let seed = numbers.get(1).copied().unwrap_or(1);
+    let Args {
+        cases,
+        seed,
+        seconds,
+        log,
+    } = Args::parse();
 
     // Panics are caught and reported per case; the default hook would print
     // each one's message a second time.
@@ -878,14 +887,14 @@ fn main() {
         let (sender, receiver) = mpsc::channel();
         let started = Instant::now();
         std::thread::spawn(move || {
-            let outcome = panic::catch_unwind(AssertUnwindSafe(|| case(case_seed))).unwrap_or_else(|payload| {
+            let outcome = panic::catch_unwind(AssertUnwindSafe(|| case(case_seed, log))).unwrap_or_else(|payload| {
                 let message = payload
                     .downcast_ref::<String>()
                     .cloned()
                     .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
                     .unwrap_or_default();
                 // Replay the case to recover its steps: the panic lost them.
-                Err(format!("panic: {message} (replay with FUZZ_LOG=1 fuzz 1 {case_seed})"))
+                Err(format!("panic: {message} (replay with fuzz --log 1 {case_seed})"))
             });
             let _ = sender.send(outcome);
         });
@@ -896,9 +905,7 @@ fn main() {
                 println!("case {case_seed}: {e}");
             }
             Err(_) => {
-                println!(
-                    "case {case_seed}: still running after {seconds} s (replay with FUZZ_LOG=1 fuzz 1 {case_seed})"
-                );
+                println!("case {case_seed}: still running after {seconds} s (replay with fuzz --log 1 {case_seed})");
                 std::process::exit(2);
             }
         }

@@ -1,32 +1,76 @@
-//! Heap use, measured by a counting global allocator: what is live, and the
-//! peak, over the operations that allocate in proportion to the iteration
-//! budget or the frame. Run it under `/usr/bin/time -l` for the process's RSS
-//! and footprint alongside.
-//!
-//! - `memory orbit <max_iterations> [zoom] [re im]`: one deep view whose
-//!   reference never escapes (by default inside the main cardioid, off its
-//!   centre, where every level of the table survives), so its orbit and its
-//!   table are as long as the budget lets them be. Reports the search's peak, what
-//!   the orbit, its table and its detail profile hold, and a CPU render's peak.
-//! - `memory flight <frames> [every]`: the benchmark flight as the GUI flies
-//!   it, a 1280x720 window following the steering view, with the live heap,
-//!   the peak since the last line and the references alive, every `every`
-//!   frames (default 100).
-//! - `memory render <state>...`: a CPU render of each saved state, with
-//!   its perturbation update, and what each holds at its peak.
-//! - `memory fast <max_iterations>`: a Fast render of the default view at the
-//!   given budget.
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Instant;
 
+use clap::{Parser, Subcommand};
 use rsfractal_mandelbrot::flight::Flight;
 use rsfractal_mandelbrot::mandelbrot::{Mandelbrot, Rendering};
 use rsfractal_mandelbrot::perturbation::{OrbitValue, complex_from_f64, required_precision_bits};
 use rsfractal_mandelbrot::vector::Vector;
 use rsfractal_tools::state;
 use rsfractal_tools::timing::{median, time};
+
+/// Heap use, measured by a counting global allocator: what is live, and the
+/// peak, over the operations that allocate in proportion to the iteration
+/// budget or the frame. Run it under `/usr/bin/time -l` for the process's RSS
+/// and footprint alongside.
+#[derive(Parser)]
+#[command(verbatim_doc_comment)]
+struct Args {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// One deep view whose reference never escapes, so its orbit and its table
+    /// are as long as the budget lets them be: the search's peak, what the orbit,
+    /// its table and its detail profile hold, and a CPU render's peak.
+    #[command(allow_negative_numbers = true)]
+    Orbit {
+        #[arg(value_parser = count, default_value = "1e5")]
+        max_iterations: usize,
+        #[arg(default_value_t = 1e-30)]
+        zoom: f64,
+        /// The centre: by default inside the main cardioid, off its own centre,
+        /// where every level of the table survives.
+        #[arg(default_value_t = -0.1)]
+        re: f64,
+        #[arg(default_value_t = 0.1)]
+        im: f64,
+    },
+    /// The benchmark flight as the GUI flies it, a 1280x720 window following the
+    /// steering view: the live heap, the peak since the last line and the
+    /// references alive.
+    Flight {
+        #[arg(value_parser = count, default_value = "1000")]
+        frames: usize,
+        /// The frames from one line to the next.
+        #[arg(value_parser = count, default_value = "100")]
+        every: usize,
+    },
+    /// A CPU render of each saved state, with its perturbation update, and what
+    /// each holds at its peak.
+    Render {
+        /// Saved views: a `state.json`, or the directory holding one.
+        #[arg(required = true, value_name = "STATE")]
+        states: Vec<String>,
+    },
+    /// A Fast render of the default view.
+    Fast {
+        #[arg(value_parser = count, default_value = "1e6")]
+        max_iterations: usize,
+    },
+}
+
+/// A count, which may be written as 1e6.
+fn count(value: &str) -> Result<usize, String> {
+    match value.parse::<f64>() {
+        Ok(n) if n >= 0.0 && n.fract() == 0.0 => Ok(n as usize),
+        _ => Err("not a whole number".into()),
+    }
+}
 
 struct Counting;
 
@@ -215,19 +259,15 @@ fn fast(max_iterations: usize) {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let number = |i: usize, default: f64| args.get(i).map_or(default, |s| s.parse::<f64>().unwrap());
-    match args.first().map(String::as_str) {
-        Some("orbit") => orbit(
-            number(1, 1e5) as usize,
-            number(2, 1e-30),
-            (number(3, -0.1), number(4, 0.1)),
-        ),
-        Some("flight") => flight(number(1, 1000.0) as usize, number(2, 100.0) as usize),
-        Some("render") => args[1..].iter().for_each(|state| render(state)),
-        Some("fast") => fast(number(1, 1e6) as usize),
-        _ => eprintln!(
-            "usage: memory orbit <max_iterations> [zoom] [re im] | flight <frames> [every] | render <state>... | fast <max_iterations>"
-        ),
+    match Args::parse().command {
+        Command::Orbit {
+            max_iterations,
+            zoom,
+            re,
+            im,
+        } => orbit(max_iterations, zoom, (re, im)),
+        Command::Flight { frames, every } => flight(frames, every),
+        Command::Render { states } => states.iter().for_each(|state| render(state)),
+        Command::Fast { max_iterations } => fast(max_iterations),
     }
 }

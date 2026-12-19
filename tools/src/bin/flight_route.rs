@@ -1,28 +1,50 @@
-//! The benchmark flight (`rsfractal_mandelbrot::flight`), with a window of
-//! FLIGHT_W x FLIGHT_H following it, as the GUI flies it. Prints the route
-//! (from the steering view) and, per frame, whether the window drew with the
-//! steering's reference. With FLIGHT_DUMP=<dir>, also writes the window's
-//! state every FLIGHT_DUMP_EVERY frames (default 100) to
-//! <dir>/frame_NNNN/state.json, for the headless renderer and ground_truth.
 use std::sync::Arc;
 
+use clap::Parser;
 use rsfractal_mandelbrot::flight::Flight;
 use rsfractal_mandelbrot::mandelbrot::Mandelbrot;
 use rsfractal_mandelbrot::perturbation::OrbitValue;
 use rsfractal_tools::state;
 
+/// Replays the benchmark flight (`rsfractal_mandelbrot::flight`) with a window
+/// following it, as the GUI flies it, and prints the route.
+///
+/// A line a frame, from the steering view; and at the end, how many of the
+/// window's frames were drawn with the steering's reference.
+#[derive(Parser)]
+#[command(verbatim_doc_comment)]
+struct Args {
+    #[arg(default_value_t = 1500)]
+    frames: usize,
+    /// The window's width.
+    #[arg(long, env = "FLIGHT_W", value_name = "W", default_value_t = 1280)]
+    width: usize,
+    /// The window's height.
+    #[arg(long, env = "FLIGHT_H", value_name = "H", default_value_t = 720)]
+    height: usize,
+    /// Write the window's state to `DIR/frame_NNNN/state.json` as it goes, for
+    /// the headless renderer and `ground_truth`.
+    #[arg(long, env = "FLIGHT_DUMP", value_name = "DIR")]
+    dump: Option<String>,
+    /// The frames from one such state to the next.
+    #[arg(long, env = "FLIGHT_DUMP_EVERY", value_name = "N", default_value_t = 100)]
+    dump_every: usize,
+}
+
 fn main() {
-    let frames: usize = std::env::args().nth(1).map_or(1500, |s| s.parse().unwrap());
-    let size = |name: &str, default: usize| std::env::var(name).map_or(default, |v| v.parse().unwrap());
-    let (w, h) = (size("FLIGHT_W", 1280), size("FLIGHT_H", 720));
+    let Args {
+        frames,
+        width: w,
+        height: h,
+        dump,
+        dump_every,
+    } = Args::parse();
 
     let mut flight = Flight::new();
     let mut window = Mandelbrot::default();
     window.set_resolution(w, h);
     let (mut shared, mut own, mut searches) = (0, 0, 0);
     let mut last_window_ref: Option<*const Vec<OrbitValue>> = None;
-    let dump = std::env::var("FLIGHT_DUMP").ok();
-    let dump_every = size("FLIGHT_DUMP_EVERY", 100);
 
     for frame in 0..frames {
         let alive = flight.advance(&mut window);

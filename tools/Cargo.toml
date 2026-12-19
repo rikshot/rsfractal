@@ -15,3 +15,4 @@ image = { version = "*", default-features = false, features = ["png"] }
 # wgpu through egui-wgpu, as the GUI takes it, so the two are one version.
 egui-wgpu = "*"
 rayon = "*"
+clap = { version = "*", features = ["derive", "env"] }

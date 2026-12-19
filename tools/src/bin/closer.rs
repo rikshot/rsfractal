@@ -1,18 +1,23 @@
-//! `closer <reference.png> <a.png> <b.png>`: which of two renders is nearer a
-//! reference — for instance two GPU builds against the CPU render of the same
-//! state, when a change moves pixels that already disagreed with it. For each
-//! of `a` and `b`: the pixels that match the reference exactly, those off by
-//! more than 16/255 in some channel, and the mean absolute channel error.
+use clap::Parser;
 use rsfractal_tools::png;
 
+/// Which of two renders is nearer a reference PNG — for instance two GPU builds
+/// against the CPU render of the same state, when a change moves pixels that
+/// already disagreed with it. For each of `a` and `b`: the pixels that match the
+/// reference exactly, those off by more than 16/255 in some channel, and the mean
+/// absolute channel error.
+#[derive(Parser)]
+#[command(verbatim_doc_comment)]
+struct Args {
+    reference: String,
+    a: String,
+    b: String,
+}
+
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    if args.len() != 4 {
-        eprintln!("usage: closer <reference.png> <a.png> <b.png>");
-        std::process::exit(2);
-    }
-    for path in &args[2..] {
-        let (reference, image) = png::open_pair(&args[1], path);
+    let args = Args::parse();
+    for path in [&args.a, &args.b] {
+        let (reference, image) = png::open_pair(&args.reference, path);
         let (mut exact, mut big, mut error) = (0usize, 0usize, 0u64);
         for (p, q) in reference.pixels().zip(image.pixels()) {
             let worst = png::worst_channel(&p.0, &q.0);

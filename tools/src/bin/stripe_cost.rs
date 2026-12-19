@@ -1,19 +1,28 @@
-//! `stripe_cost <state>...`: what the stripe colouring costs on the CPU,
-//! and what carrying its sum through the BLA table saves.
-//!
-//! Per state, the median Smooth render time over 11 renders each, alternating:
-//! without stripes; with the state's stripes (the defaults, if it has none),
-//! carried through the table's runs; and with the same stripes and the table
-//! taken away, every iteration stepped — the simplest exact way to stripe a
-//! deep view, and what the table is measured against.
 use std::sync::Arc;
 
+use clap::Parser;
 use rsfractal_mandelbrot::mandelbrot::Rendering;
 use rsfractal_tools::state;
 use rsfractal_tools::timing::{median, time};
 
+/// What the stripe colouring costs on the CPU,
+/// and what carrying its sum through the BLA table saves.
+///
+/// Per state, the median Smooth render time over 11 renders each, alternating:
+/// without stripes; with the state's stripes (the defaults, if it has none),
+/// carried through the table's runs; and with the same stripes and the table
+/// taken away, every iteration stepped — the simplest exact way to stripe a
+/// deep view, and what the table is measured against.
+#[derive(Parser)]
+#[command(verbatim_doc_comment)]
+struct Args {
+    /// Saved views: a `state.json`, or the directory holding one.
+    #[arg(required = true, value_name = "STATE")]
+    states: Vec<String>,
+}
+
 fn main() {
-    for state in std::env::args().skip(1) {
+    for state in Args::parse().states {
         let mut striped = state::load(&state, None);
         striped.rendering = Rendering::Smooth;
         striped.stripes.enabled = true;

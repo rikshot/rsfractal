@@ -1,32 +1,48 @@
-//! `cancel_latency [--budget N] [--after MS,MS,...] [--lead MS] <state>...`:
-//! how soon reference work and a render stop once cancelled, and what
-//! reference work left running costs the frames rendered beside it.
-//!
-//! For each state:
-//!
-//! - `job`: the reference job a GUI frame starts for the freshly loaded view,
-//!   at the state's budget or `--budget`, run to the end, then again
-//!   cancelled after each delay of `--after` (default 10, 100 and 1000 ms)
-//!   shorter than that: how long it ran on past the cancel, and that it
-//!   returned nothing.
-//! - `beside`: the frame the flight starts from, the default view at the
-//!   state's size, rendered 11 times from `--lead` (default 50) ms into
-//!   that job left running, as starting the flight used to leave it, and 11
-//!   times once it is cancelled: medians, against the frame alone.
-//! - `render`: the state at its own budget, its reference in place, the
-//!   medians of 11 renders through `render` and 11 through
-//!   `render_cancellable` with a token nothing sets, interleaved: what being
-//!   cancellable costs. Then cancelled after each delay shorter.
-//!
-//! Every time is wall time on a shared thread pool: run it under
-//! `tools/perf_lock.py exclusive`.
 use std::thread;
 use std::time::{Duration, Instant};
 
+use clap::Parser;
 use rsfractal_mandelbrot::cancel::Cancel;
 use rsfractal_mandelbrot::mandelbrot::{Mandelbrot, PIXEL_CENTRE, ReferenceJob};
 use rsfractal_tools::state;
 use rsfractal_tools::timing::{median, median_of, time};
+
+/// How soon reference work and a render stop once cancelled, and what reference
+/// work left running costs the frames rendered beside it.
+///
+/// For each state:
+///
+/// - `job`: the reference job a GUI frame starts for the freshly loaded view, at
+///   the state's budget or `--budget`, run to the end, then again cancelled after
+///   each delay of `--after` shorter than that: how long it ran on past the
+///   cancel, and that it returned nothing.
+/// - `beside`: the frame the flight starts from, the default view at the state's
+///   size, rendered 11 times from `--lead` ms into that job left running, as
+///   starting the flight used to leave it, and 11 times once it is cancelled:
+///   medians, against the frame alone.
+/// - `render`: the state at its own budget, its reference in place, the medians
+///   of 11 renders through `render` and 11 through `render_cancellable` with a
+///   token nothing sets, interleaved: what being cancellable costs. Then
+///   cancelled after each delay shorter.
+///
+/// Every time is wall time on a shared thread pool: run it under
+/// `tools/perf_lock.py exclusive`.
+#[derive(Parser)]
+#[command(verbatim_doc_comment)]
+struct Args {
+    /// Do the reference work at this budget instead of the state's.
+    #[arg(long, value_name = "N")]
+    budget: Option<usize>,
+    /// How far into the work to cancel it.
+    #[arg(long, value_name = "MS,...", value_delimiter = ',', default_value = "10,100,1000")]
+    after: Vec<f64>,
+    /// How far into the job the frames beside it start.
+    #[arg(long, value_name = "MS", default_value_t = 50.0)]
+    lead: f64,
+    /// Saved views: a `state.json`, or the directory holding one.
+    #[arg(required = true, value_name = "STATE")]
+    states: Vec<String>,
+}
 
 fn sleep(ms: f64) {
     thread::sleep(Duration::from_secs_f64(ms / 1000.0));
@@ -78,26 +94,12 @@ fn render_medians(m: &Mandelbrot) -> (f64, f64) {
 }
 
 fn main() {
-    let mut args = std::env::args().skip(1);
-    let mut budget = None;
-    let mut afters = vec![10.0, 100.0, 1000.0];
-    let mut lead = 50.0;
-    let mut states = Vec::new();
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--budget" => budget = Some(args.next().expect("--budget N").parse::<usize>().unwrap()),
-            "--lead" => lead = args.next().expect("--lead MS").parse().unwrap(),
-            "--after" => {
-                afters = args
-                    .next()
-                    .expect("--after MS,MS")
-                    .split(',')
-                    .map(|a| a.parse().unwrap())
-                    .collect()
-            }
-            _ => states.push(arg),
-        }
-    }
+    let Args {
+        budget,
+        after: afters,
+        lead,
+        states,
+    } = Args::parse();
 
     for state in &states {
         let mut cold = state::load(state, None);

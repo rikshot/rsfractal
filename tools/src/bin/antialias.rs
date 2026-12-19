@@ -1,58 +1,38 @@
-//! `antialias <state>... [--samples 1,4,16,32] [--truth K] [--size WxH] [--out DIR]`
-//!
-//! How close anti-aliasing brings a frame to the image it approximates: each
-//! pixel's mean colour over its whole area, a box filter. The truth is a K×K
-//! grid of samples a pixel (default 16: 256 samples), one at the centre of each
-//! cell, averaged in linear light as the renderers average their subframes; a
-//! grid, so it shares no sample with the jitter sequence it judges. Against it,
-//! `Mandelbrot::render_antialiased` at each count — one sample is the plain
-//! frame — by the mean and RMS error in sRGB code values, the share of pixels
-//! off by more than 16/255 in some channel (the speckle) and by more than
-//! 64/255, and the CPU time a subframe took. The truth is drawn by the
-//! renderers' own arithmetic: what is measured is the sampling, not the
-//! arithmetic, whose own error `ground_truth` measures and which is a small
-//! fraction of this.
-//!
-//! `--size` re-renders at another resolution, keeping the zoom's width. With
-//! `--out DIR`, writes DIR/<state>/truth.png and samples_N.png.
+use clap::Parser;
 use rsfractal_mandelbrot::antialias::Accumulator;
 use rsfractal_tools::timing::time;
 use rsfractal_tools::{png, state};
 
-struct Options {
-    states: Vec<String>,
+/// How close anti-aliasing brings a frame to the image it approximates: each
+/// pixel's mean colour over its whole area, a box filter. The truth is a K×K
+/// grid of samples a pixel (default 16: 256 samples), one at the centre of each
+/// cell, averaged in linear light as the renderers average their subframes; a
+/// grid, so it shares no sample with the jitter sequence it judges. Against it,
+/// `Mandelbrot::render_antialiased` at each count — one sample is the plain
+/// frame — by the mean and RMS error in sRGB code values, the share of pixels
+/// off by more than 16/255 in some channel (the speckle) and by more than
+/// 64/255, and the CPU time a subframe took. The truth is drawn by the
+/// renderers' own arithmetic: what is measured is the sampling, not the
+/// arithmetic, whose own error `ground_truth` measures and which is a small
+/// fraction of this.
+#[derive(Parser)]
+#[command(verbatim_doc_comment)]
+struct Args {
+    /// The counts to render at.
+    #[arg(long, value_name = "N,...", value_delimiter = ',', default_value = "1,4,16,32")]
     samples: Vec<usize>,
+    /// The side of the truth's grid of samples in each pixel.
+    #[arg(long, value_name = "K", default_value_t = 16)]
     truth: usize,
+    /// Draw at this size instead of the state's, keeping the zoom's width.
+    #[arg(long, value_name = "WxH", value_parser = state::parse_size)]
     size: Option<(usize, usize)>,
+    /// Write `DIR/<state>/truth.png` and `samples_N.png`.
+    #[arg(long, value_name = "DIR")]
     out: Option<String>,
-}
-
-fn options() -> Options {
-    let mut options = Options {
-        states: Vec::new(),
-        samples: vec![1, 4, 16, 32],
-        truth: 16,
-        size: None,
-        out: None,
-    };
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--samples" => {
-                options.samples = args
-                    .next()
-                    .expect("--samples N,N,...")
-                    .split(',')
-                    .map(|n| n.parse().expect("--samples N,N,..."))
-                    .collect()
-            }
-            "--truth" => options.truth = args.next().expect("--truth K").parse().expect("--truth K"),
-            "--size" => options.size = Some(state::parse_size(args.next())),
-            "--out" => options.out = Some(args.next().expect("--out DIR")),
-            _ => options.states.push(arg),
-        }
-    }
-    options
+    /// Saved views: a `state.json`, or the directory holding one.
+    #[arg(required = true, value_name = "STATE")]
+    states: Vec<String>,
 }
 
 /// `a` against `b`: mean and RMS error per channel in code values, and the
@@ -79,7 +59,7 @@ fn error(a: &[u8], b: &[u8]) -> (f64, f64, f64, f64) {
 }
 
 fn main() {
-    let options = options();
+    let options = Args::parse();
     for state in &options.states {
         let name = state::name(state);
         let m = state::ready(state, options.size);

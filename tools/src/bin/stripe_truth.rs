@@ -1,27 +1,39 @@
-//! `stripe_truth <state>... [--size WxH] [--out DIR]`
-//!
-//! Measures how far the renderers' stripe average strays from the true one.
-//!
-//! Every pixel is iterated in f64 with no approximation
-//! (`rsfractal_tools::truth`), so every iteration's term is taken from that
-//! iteration's own `z`: `½ + ½·sin(s·arg z)` through f64's `atan2` and `sin`.
-//! The terms are averaged with the renderers' weights and interpolated by the
-//! escape's smooth fraction, all in f64, at the pixel positions the renderer
-//! itself sees, its f32 `δc`. That is set against the CPU's palette positions
-//! (`Mandelbrot::colour_data`), which the GPU's are to the bit.
-//!
-//! Prints, over the pixels both call escaped with the same count, the median
-//! and 99th percentile of the difference and the share past one palette entry
-//! (1/4096) and past a twentieth of the palette. A state is measured with its
-//! stripes, or the default ones if it has none on, at a blend of one, along a
-//! ramp that does not wrap. With `--out`, writes both averages as grey levels,
-//! `DIR/<state>_truth.png` and `DIR/<state>_cpu.png`, to see whether a noisy
-//! stripe is the truth's own.
+use clap::Parser;
 use rayon::prelude::*;
 use rsfractal_mandelbrot::mandelbrot::{COLORING_LUT_SIZE, Coloring, Mapping};
 use rsfractal_tools::state;
 use rsfractal_tools::timing::{quantile, time};
 use rsfractal_tools::truth::Truth;
+
+/// Measures how far the renderers' stripe average strays from the true one.
+///
+/// Every pixel is iterated in f64 with no approximation
+/// (`rsfractal_tools::truth`), so every iteration's term is taken from that
+/// iteration's own `z`: `½ + ½·sin(s·arg z)` through f64's `atan2` and `sin`.
+/// The terms are averaged with the renderers' weights and interpolated by the
+/// escape's smooth fraction, all in f64, at the pixel positions the renderer
+/// itself sees, its f32 `δc`. That is set against the CPU's palette positions
+/// (`Mandelbrot::colour_data`), which the GPU's are to the bit.
+///
+/// Prints, over the pixels both call escaped with the same count, the median
+/// and 99th percentile of the difference and the share past one palette entry
+/// (1/4096) and past a twentieth of the palette. A state is measured with its
+/// stripes, or the default ones if it has none on, at a blend of one, along a
+/// ramp that does not wrap.
+#[derive(Parser)]
+#[command(verbatim_doc_comment)]
+struct Args {
+    /// Draw at this size instead of the state's, keeping the zoom's width.
+    #[arg(long, value_name = "WxH", value_parser = state::parse_size)]
+    size: Option<(usize, usize)>,
+    /// Write both averages as grey levels, `DIR/<state>_truth.png` and
+    /// `DIR/<state>_cpu.png`, to see whether a noisy stripe is the truth's own.
+    #[arg(long, value_name = "DIR")]
+    out: Option<String>,
+    /// Saved views: a `state.json`, or the directory holding one.
+    #[arg(required = true, value_name = "STATE")]
+    states: Vec<String>,
+}
 
 /// The stripe colouring's constants, in f64.
 struct Stripes {
@@ -60,18 +72,7 @@ fn stripe_average(truth: &Truth, dc: [f64; 2], max_iterations: usize, stripes: &
 }
 
 fn main() {
-    let mut states = Vec::new();
-    let (mut size, mut out) = (None, None);
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
-        if arg == "--size" {
-            size = Some(state::parse_size(args.next()));
-        } else if arg == "--out" {
-            out = Some(args.next().expect("--out DIR"));
-        } else {
-            states.push(arg);
-        }
-    }
+    let Args { size, out, states } = Args::parse();
     for state in &states {
         let mut m = state::load(state, size);
         m.stripes.enabled = true;

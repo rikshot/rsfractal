@@ -1,11 +1,17 @@
-//! `gen_states <out>`: writes a fixed set of render states to
-//! `<out>/<name>/state.json` for the GUI's headless re-render mode. Twelve of
-//! the states in tools/states were written by it: from before the dump had the
-//! colourings' later fields, which those lack and a load fills in with what is
-//! written here.
+use clap::Parser;
 use rsfractal_mandelbrot::mandelbrot::{Coloring, Mandelbrot, Mapping, Rendering};
 use rsfractal_mandelbrot::perturbation::{complex_from_f64, required_precision_bits};
 use rsfractal_tools::state;
+
+/// Writes a fixed set of render states to `<OUT>/<name>/state.json`, for the
+/// GUI's headless re-render mode. Twelve of the states in tools/states were
+/// written by it: from before the dump had the colourings' later fields, which
+/// those lack and a load fills in with what is written here.
+#[derive(Parser)]
+#[command(verbatim_doc_comment)]
+struct Args {
+    out: String,
+}
 
 struct State {
     name: &'static str,
@@ -47,7 +53,7 @@ const SHALLOW: State = State {
 };
 
 fn main() {
-    let out = std::env::args().nth(1).expect("output dir");
+    let Args { out } = Args::parse();
     let states = [
         State {
             name: "shallow_fast_lch",

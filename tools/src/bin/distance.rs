@@ -1,23 +1,4 @@
-//! `distance <state>... [--size WxH] [--verify N]`
-//!
-//! Measures the exterior distance estimate both renderers shade with —
-//! `Mandelbrot::distance_data`, `2·|z|·ln|z| / |∂z/∂c|` in pixels, from the f32
-//! loops with their BLA runs, rebases and changes of scale — against the same
-//! estimate worked out far more precisely.
-//!
-//! The truth is `rsfractal_tools::truth`'s, taken at the pixel's `δc` as the
-//! renderer sees it (its f32 basis), so what is measured is the loops'
-//! arithmetic and not where the pixel is. `∂z/∂c` rides along as f64 with an
-//! exponent of its own, multiplied by `z` taken as `(Z/S + w)·S`, so neither
-//! the derivative past 1e308 nor a `z` that passes below f64's range near a
-//! deep minibrot is lost. `--verify N` checks that truth on N pixels spread
-//! over the frame, iterating each one's own `c` from scratch in high precision
-//! with the derivative beside it.
-//!
-//! Reported over the pixels that escape at the same count in both: the error
-//! of the estimate, as `|log2(ours / truth)|`, in percent — its median, 99th
-//! percentile and worst — and the share of pixels whose distance shading
-//! (`shading::distance_shade`) moves by more than a code value's worth, 1/255.
+use clap::Parser;
 use rayon::prelude::*;
 use rsfractal_mandelbrot::shading::distance_shade;
 use rsfractal_mandelbrot::wide::Cx;
@@ -25,27 +6,35 @@ use rsfractal_tools::state;
 use rsfractal_tools::timing::{quantile, time};
 use rsfractal_tools::truth::{Escape, Landed, Truth, rendered};
 
-struct Options {
-    states: Vec<String>,
+/// Measures the exterior distance estimate both renderers shade with —
+/// `Mandelbrot::distance_data`, `2·|z|·ln|z| / |∂z/∂c|` in pixels, from the f32
+/// loops with their BLA runs, rebases and changes of scale — against the same
+/// estimate worked out far more precisely.
+///
+/// The truth is `rsfractal_tools::truth`'s, taken at the pixel's `δc` as the
+/// renderer sees it (its f32 basis), so what is measured is the loops'
+/// arithmetic and not where the pixel is. `∂z/∂c` rides along as f64 with an
+/// exponent of its own, multiplied by `z` taken as `(Z/S + w)·S`, so neither
+/// the derivative past 1e308 nor a `z` that passes below f64's range near a
+/// deep minibrot is lost.
+///
+/// Reported over the pixels that escape at the same count in both: the error
+/// of the estimate, as `|log2(ours / truth)|`, in percent — its median, 99th
+/// percentile and worst — and the share of pixels whose distance shading
+/// (`shading::distance_shade`) moves by more than a code value's worth, 1/255.
+#[derive(Parser)]
+#[command(verbatim_doc_comment)]
+struct Args {
+    /// Draw at this size instead of the state's, keeping the zoom's width.
+    #[arg(long, value_name = "WxH", value_parser = state::parse_size)]
     size: Option<(usize, usize)>,
+    /// Check the truth on N pixels spread over the frame, iterating each one's
+    /// own `c` from scratch in high precision with the derivative beside it.
+    #[arg(long, value_name = "N", default_value_t = 0)]
     verify: usize,
-}
-
-fn options() -> Options {
-    let mut options = Options {
-        states: Vec::new(),
-        size: None,
-        verify: 0,
-    };
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--size" => options.size = Some(state::parse_size(args.next())),
-            "--verify" => options.verify = args.next().expect("--verify N").parse().unwrap(),
-            _ => options.states.push(arg),
-        }
-    }
-    options
+    /// Saved views: a `state.json`, or the directory holding one.
+    #[arg(required = true, value_name = "STATE")]
+    states: Vec<String>,
 }
 
 /// `∂z/∂c` carried beside an iteration.
@@ -76,7 +65,7 @@ impl Derivative {
 }
 
 fn main() {
-    let options = options();
+    let options = Args::parse();
     for state in &options.states {
         let m = state::ready(state, options.size);
         let (width, height, max_iterations) = (m.width, m.height, m.max_iterations);

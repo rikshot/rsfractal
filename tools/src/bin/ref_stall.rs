@@ -1,38 +1,59 @@
-//! `ref_stall [--runs N] [--budgets B,B,...] [--only ACTIONS] [--deferred] <state>...`:
-//! how long the reference work — the search, the orbit and its BLA table —
-//! holds up a frame, for each state at each budget (default 2^17, 2^21 and
-//! 2^22), cold and under the interactive moves that follow.
-//!
-//! Every action starts from the state brought up to date at the budget
-//! (`cold`), and times each `update_perturbation_state` the move makes, as
-//! the GUI makes one a frame:
-//!
-//! - `cold`: the first update of a freshly loaded state.
-//! - `orbit`: `compute_reference_orbit` alone at the reference `cold` picked,
-//!   its table included: what is left of `cold` once the search is gone.
-//! - `budget`: the budget doubled, as one step of the panel's slider does
-//!   (not at the cap).
-//! - `in` / `out`: 24 wheel notches towards, or away from, a point at
-//!   (0.8, 0.3) of the frame, each `0.997^40` as egui scrolls a line.
-//! - `pan`: 40 drags of a tenth of the width.
-//! - `click`: the web app's click, a 4x zoom recentred on (0.8, 0.3).
-//! - `rotate`: a turn of the slider, which re-places the reference.
-//!
-//! For each action prints the worst single update (the stall) and, after
-//! `/`, the sum over the move, both medians over the runs (default 3), and
-//! `[s searches, t tables]`: how many updates replaced the orbit and how many
-//! only rebuilt its table.
-//!
-//! `--deferred` makes each update the GUI's own: the deferred update on the
-//! calling thread, its job run (here, waited for) and adopted. It prints the
-//! worst time the calling thread spent, then after `|` the worst and the
-//! summed time waited for jobs: what the window now shows a stale frame for.
 use std::sync::Arc;
 
+use clap::Parser;
 use rsfractal_mandelbrot::mandelbrot::{MAX_ITERATIONS, Mandelbrot, WHEEL_ZOOM};
 use rsfractal_mandelbrot::perturbation::compute_reference_orbit;
 use rsfractal_tools::state;
 use rsfractal_tools::timing::{median, median_of, time};
+
+/// How long the reference work — the search, the orbit and its BLA table —
+/// holds up a frame, for each state at each budget, cold and under the
+/// interactive moves that follow.
+///
+/// Every action starts from the state brought up to date at the budget
+/// (`cold`), and times each `update_perturbation_state` the move makes, as
+/// the GUI makes one a frame:
+///
+/// - `cold`: the first update of a freshly loaded state.
+/// - `orbit`: `compute_reference_orbit` alone at the reference `cold` picked,
+///   its table included: what is left of `cold` once the search is gone.
+/// - `budget`: the budget doubled, as one step of the panel's slider does
+///   (not at the cap).
+/// - `in` / `out`: 24 wheel notches towards, or away from, a point at
+///   (0.8, 0.3) of the frame, each `0.997^40` as egui scrolls a line.
+/// - `pan`: 40 drags of a tenth of the width.
+/// - `click`: the web app's click, a 4x zoom recentred on (0.8, 0.3).
+/// - `rotate`: a turn of the slider, which re-places the reference.
+///
+/// For each action prints the worst single update (the stall) and, after
+/// `/`, the sum over the move, both medians over the runs, and
+/// `[s searches, t tables]`: how many updates replaced the orbit and how many
+/// only rebuilt its table.
+///
+/// `--deferred` makes each update the GUI's own: the deferred update on the
+/// calling thread, its job run (here, waited for) and adopted. It prints the
+/// worst time the calling thread spent, then after `|` the worst and the
+/// summed time waited for jobs: what the window now shows a stale frame for.
+#[derive(Parser)]
+#[command(verbatim_doc_comment)]
+struct Args {
+    /// Play each action this many times.
+    #[arg(long, value_name = "N", default_value_t = 3)]
+    runs: usize,
+    /// The budgets to try.
+    #[arg(long, value_name = "N,...", value_delimiter = ',', default_values_t = [1 << 17, 1 << 21, MAX_ITERATIONS])]
+    budgets: Vec<usize>,
+    /// Play these actions alone, beside `cold`.
+    #[arg(long, value_name = "ACTION,...", value_delimiter = ',',
+        value_parser = ["cold", "orbit", "budget", "in", "out", "pan", "click", "rotate"])]
+    only: Vec<String>,
+    /// Update as the GUI does, off the calling thread.
+    #[arg(long)]
+    deferred: bool,
+    /// Saved views: a `state.json`, or the directory holding one.
+    #[arg(required = true, value_name = "STATE")]
+    states: Vec<String>,
+}
 
 /// One step of a move, applied to the view before each update.
 type Step = Box<dyn Fn(&mut Mandelbrot)>;
@@ -87,29 +108,14 @@ fn play(warm: &Mandelbrot, steps: usize, step: impl Fn(&mut Mandelbrot), deferre
 }
 
 fn main() {
-    let mut args = std::env::args().skip(1);
-    let mut runs = 3;
-    let mut budgets: Vec<usize> = vec![1 << 17, 1 << 21, MAX_ITERATIONS];
-    let mut only: Option<String> = None;
-    let mut deferred = false;
-    let mut states = Vec::new();
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--runs" => runs = args.next().expect("--runs N").parse().unwrap(),
-            "--budgets" => {
-                budgets = args
-                    .next()
-                    .expect("--budgets B,B")
-                    .split(',')
-                    .map(|b| b.parse().unwrap())
-                    .collect()
-            }
-            "--only" => only = args.next(),
-            "--deferred" => deferred = true,
-            _ => states.push(arg),
-        }
-    }
-    let wanted = |action: &str| only.as_ref().is_none_or(|o| o.split(',').any(|a| a == action));
+    let Args {
+        runs,
+        budgets,
+        only,
+        deferred,
+        states,
+    } = Args::parse();
+    let wanted = |action: &str| only.is_empty() || only.iter().any(|a| a == action);
 
     for state in &states {
         let loaded = state::load(state, None);

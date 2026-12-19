@@ -1,34 +1,51 @@
-//! `accuracy [--width W] [--verify N] [--no-refine] [--perturb] [--maps DIR] <state>...`
-//!
-//! Measures a Smooth CPU render against the truth, pixel by pixel: its escape
-//! counts, its smoothed counts, and the colours they come to. It stands for the
-//! GPU's too, which the GUI's renderer tests hold to the CPU's, bit for bit.
-//!
-//! The truth is `ground_truth`'s (`rsfractal_tools::truth`), but settled: f64
-//! gets a chaotic pixel wrong now and then, so each one whose count the render
-//! disputes is iterated again from scratch in high precision (`--no-refine`
-//! skips that). `--verify N` re-checks N pixels spread over the frame the same
-//! way. A view on the direct path is also set against the truth at the f32 `c`
-//! the renderer iterates, the floor f32 sets, which separates rounding in the
-//! pixel → `c` map from rounding in the loop.
-//!
-//! The colours are the budget mapping's, plain, whatever the state's own: the
-//! truth's are worked out from its position on the palette in f64, through the
-//! palette table and from the palette itself.
-//!
-//! `--perturb` draws a view the direct path would draw by perturbation instead,
-//! around its centre, to compare the two paths' accuracy.
-//!
-//! `--width W` renders at that width instead of the state's, keeping its aspect
-//! and its zoom. `--maps DIR` writes `<state>_errors.png` there, white where the
-//! render misses the truth's iteration count, and the truth as
-//! `<state>_truth.png`.
+use clap::Parser;
 use rayon::prelude::*;
 use rsfractal_mandelbrot::mandelbrot::{Mandelbrot, Mapping, Rendering, pixel_centre};
 use rsfractal_mandelbrot::shading::Shading;
 use rsfractal_tools::timing::quantile;
 use rsfractal_tools::truth::{Escape, Truth, rendered, smooth};
 use rsfractal_tools::{png, state};
+
+/// Measures a Smooth CPU render against the truth, pixel by pixel: its escape
+/// counts, its smoothed counts, and the colours they come to. It stands for the
+/// GPU's too, which the GUI's renderer tests hold to the CPU's, bit for bit.
+///
+/// The truth is `ground_truth`'s (`rsfractal_tools::truth`), but settled: f64
+/// gets a chaotic pixel wrong now and then, so each one whose count the render
+/// disputes is iterated again from scratch in high precision (`--no-refine` skips
+/// that). A view on the direct path is also set against the truth at the f32 `c`
+/// the renderer iterates, the floor f32 sets, which separates rounding in the
+/// pixel → `c` map from rounding in the loop.
+///
+/// The colours are the budget mapping's, plain, whatever the state's own: the
+/// truth's are worked out from its position on the palette in f64, through the
+/// palette table and from the palette itself.
+#[derive(Parser)]
+#[command(verbatim_doc_comment)]
+struct Args {
+    /// Render at this width instead of the state's, keeping its aspect and its
+    /// zoom.
+    #[arg(long, value_name = "W")]
+    width: Option<usize>,
+    /// Iterate N pixels spread over the frame again from scratch in high
+    /// precision, to check the truth by.
+    #[arg(long, value_name = "N", default_value_t = 0)]
+    verify: usize,
+    /// Leave the truth of a disputed pixel as f64 has it.
+    #[arg(long)]
+    no_refine: bool,
+    /// Draw a view the direct path would draw by perturbation instead, around
+    /// its centre, to compare the two paths' accuracy.
+    #[arg(long)]
+    perturb: bool,
+    /// Write `<state>_errors.png` here, white where the render misses the
+    /// truth's iteration count, and the truth as `<state>_truth.png`.
+    #[arg(long, value_name = "DIR")]
+    maps: Option<String>,
+    /// Saved views: a `state.json`, or the directory holding one.
+    #[arg(required = true, value_name = "STATE")]
+    states: Vec<String>,
+}
 
 /// The direct path as it was before the shaders were pinned to explicit fmas:
 /// every operation rounded on its own, the map summed left to right. Kept as
@@ -82,40 +99,8 @@ fn pct(n: usize, of: usize) -> String {
     format!("{:7.3}%", 100.0 * n as f64 / of.max(1) as f64)
 }
 
-struct Options {
-    width: Option<usize>,
-    verify: usize,
-    refine: bool,
-    perturb: bool,
-    maps: Option<String>,
-    states: Vec<String>,
-}
-
-fn options() -> Options {
-    let mut options = Options {
-        width: None,
-        verify: 0,
-        refine: true,
-        perturb: false,
-        maps: None,
-        states: Vec::new(),
-    };
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--width" => options.width = Some(args.next().expect("--width W").parse().unwrap()),
-            "--verify" => options.verify = args.next().expect("--verify N").parse().unwrap(),
-            "--maps" => options.maps = Some(args.next().expect("--maps DIR")),
-            "--no-refine" => options.refine = false,
-            "--perturb" => options.perturb = true,
-            _ => options.states.push(arg),
-        }
-    }
-    options
-}
-
 fn main() {
-    let options = options();
+    let options = Args::parse();
     for state in &options.states {
         let mut m = state::load(state, None);
         m.rendering = Rendering::Smooth;
@@ -135,7 +120,7 @@ fn main() {
     }
 }
 
-fn report(name: &str, m: &Mandelbrot, options: &Options) {
+fn report(name: &str, m: &Mandelbrot, options: &Args) {
     let max = m.max_iterations;
     let pixels = m.width * m.height;
     let cpu = rendered(m);
@@ -157,7 +142,7 @@ fn report(name: &str, m: &Mandelbrot, options: &Options) {
         truth.orbit.len()
     );
 
-    if options.refine {
+    if !options.no_refine {
         let (disputed, changed) = settle(&truth, Truth::exact, &mut exact, &cpu);
         let changed_at_c = at_f32_c
             .as_mut()

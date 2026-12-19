@@ -1,45 +1,71 @@
-//! `reference_eval [--runs N] [--modes grid,nucleus,nucleus-full] [--budget N]
-//! [--search-only] [--precision] [--out DIR] <state>...`
-//!
-//! Compares where the reference is placed, view by view: by the search
-//! `update_perturbation_state` runs (`grid`: the centre, then the
-//! longest-lived of a grid of candidates), or at the nucleus of the
-//! lowest-period minibrot in the frame (`Mandelbrot::place_reference_at_nucleus`),
-//! storing one period of its orbit (`nucleus`) or the whole budget
-//! (`nucleus-full`). A view whose frame holds no nucleus falls back to the
-//! search, and is marked `*`; `+w` marks a reference whose pixels the loops
-//! watch for settling inside the set.
-//!
-//! Per view and placement, it prints:
-//! - `search`: the median time to place the reference on a freshly loaded
-//!   state, the orbit and its table included; for a nucleus that falls back,
-//!   the failed attempt and the search after it.
-//! - `render`: the median CPU render time, the placements' renders
-//!   interleaved so drift in the machine's load hits them alike.
-//! - `orbit` and `bla`: the stored orbit's length and its table's entries.
-//! - `offset`: the reference's distance from the centre, in half-widths.
-//! - `budget`: what `suggested_max_iterations` asks for, without a probe.
-//! - `diff%`: the pixels whose iteration count differs from the first mode's.
-//!   Run `ground_truth` with each placement to say which is right.
-//!
-//! `--search-only` skips the renders. `--budget N` replaces the states'
-//! iteration budgets. `--precision` re-renders with each reference computed
-//! 8, 16 and 24 bits short of the zoom's precision — as far as reuse lets
-//! the zoom run ahead of it, past which the view would replace the reference —
-//! and prints the pixels that change. `--out DIR` writes each render to
-//! `DIR/<state>/cpu_<mode>.png`, beside a copy of the state, for `compare` and
-//! `ground_truth`.
-//!
-//! Time it under `tools/perf_lock.py exclusive`: the search runs its
-//! candidates across every thread, a nucleus on one.
 use std::sync::Arc;
 
+use clap::{Parser, ValueEnum};
 use rsfractal_mandelbrot::mandelbrot::{Mandelbrot, with_precision};
 use rsfractal_mandelbrot::perturbation::{compute_periodic_orbit, compute_reference_orbit};
 use rsfractal_tools::timing::{median, median_of, time};
 use rsfractal_tools::{png, state};
 
-#[derive(Clone, Copy, PartialEq)]
+/// Compares where the reference is placed, view by view: by the search
+/// `update_perturbation_state` runs (`grid`: the centre, then the
+/// longest-lived of a grid of candidates), or at the nucleus of the
+/// lowest-period minibrot in the frame (`Mandelbrot::place_reference_at_nucleus`),
+/// storing one period of its orbit (`nucleus`) or the whole budget
+/// (`nucleus-full`). A view whose frame holds no nucleus falls back to the
+/// search, and is marked `*`; `+w` marks a reference whose pixels the loops
+/// watch for settling inside the set.
+///
+/// Per view and placement, it prints:
+/// - `search`: the median time to place the reference on a freshly loaded
+///   state, the orbit and its table included; for a nucleus that falls back,
+///   the failed attempt and the search after it.
+/// - `render`: the median CPU render time, the placements' renders
+///   interleaved so drift in the machine's load hits them alike.
+/// - `orbit` and `bla`: the stored orbit's length and its table's entries.
+/// - `offset`: the reference's distance from the centre, in half-widths.
+/// - `budget`: what `suggested_max_iterations` asks for, without a probe.
+/// - `diff%`: the pixels whose iteration count differs from the first mode's.
+///   Run `ground_truth` with each placement to say which is right.
+///
+/// Time it under `tools/perf_lock.py exclusive`: the search runs its
+/// candidates across every thread, a nucleus on one.
+#[derive(Parser)]
+#[command(verbatim_doc_comment)]
+struct Args {
+    /// Time each search and render this many times; a search at most five.
+    #[arg(long, value_name = "N", default_value_t = 5)]
+    runs: usize,
+    /// The placements to compare.
+    #[arg(
+        long,
+        value_enum,
+        value_name = "MODE,...",
+        value_delimiter = ',',
+        default_value = "grid,nucleus"
+    )]
+    modes: Vec<Mode>,
+    /// Replace the states' iteration budgets.
+    #[arg(long, value_name = "N")]
+    budget: Option<usize>,
+    /// Skip the renders.
+    #[arg(long)]
+    search_only: bool,
+    /// Render again with each reference computed 8, 16 and 24 bits short of the
+    /// zoom's precision, as far as reuse lets the zoom run ahead of it (past
+    /// which the view would replace the reference), and print the pixels that
+    /// change.
+    #[arg(long)]
+    precision: bool,
+    /// Write each render to `DIR/<state>/cpu_<mode>.png`, beside a copy of the
+    /// state, for `compare` and `ground_truth`.
+    #[arg(long, value_name = "DIR")]
+    out: Option<String>,
+    /// Saved views: a `state.json`, or the directory holding one.
+    #[arg(required = true, value_name = "STATE")]
+    states: Vec<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, ValueEnum)]
 enum Mode {
     Grid,
     Nucleus,
@@ -47,13 +73,9 @@ enum Mode {
 }
 
 impl Mode {
-    fn parse(name: &str) -> Self {
-        match name {
-            "grid" => Self::Grid,
-            "nucleus" => Self::Nucleus,
-            "nucleus-full" => Self::NucleusFull,
-            _ => panic!("unknown mode {name}: grid, nucleus or nucleus-full"),
-        }
+    fn name(self) -> String {
+        let value = self.to_possible_value().expect("every mode is offered");
+        value.get_name().into()
     }
 
     /// Places the reference; false when a nucleus placement fell back.
@@ -75,22 +97,15 @@ struct Run {
 }
 
 fn main() {
-    let mut args = std::env::args().skip(1);
-    let (mut runs, mut budget, mut out) = (5, None::<usize>, None::<String>);
-    let (mut search_only, mut precision) = (false, false);
-    let mut modes = "grid,nucleus".to_string();
-    let mut states = Vec::new();
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--runs" => runs = args.next().expect("--runs N").parse().unwrap(),
-            "--modes" => modes = args.next().expect("--modes LIST"),
-            "--budget" => budget = Some(args.next().expect("--budget N").parse().unwrap()),
-            "--out" => out = args.next(),
-            "--search-only" => search_only = true,
-            "--precision" => precision = true,
-            _ => states.push(arg),
-        }
-    }
+    let Args {
+        runs,
+        modes,
+        budget,
+        search_only,
+        precision,
+        out,
+        states,
+    } = Args::parse();
     println!(
         "{:<30} {:>7} {:>9} {:>9} {:>8} {:>8} {:>7} {:>8} {:>7}",
         "state/mode", "zoom", "search", "render", "orbit", "bla", "offset", "budget", "diff%"
@@ -102,9 +117,8 @@ fn main() {
             loaded.max_iterations = budget;
         }
         let mut results: Vec<Run> = modes
-            .split(',')
-            .map(|name| {
-                let mode = Mode::parse(name);
+            .iter()
+            .map(|&mode| {
                 let search = median_of(runs.min(5), || {
                     let mut m = loaded.clone();
                     time(|| mode.place(&mut m)).0
@@ -113,7 +127,7 @@ fn main() {
                 let placed = mode.place(&mut m);
                 let pixels = vec![0u8; m.width * m.height * 4];
                 Run {
-                    name: name.to_string(),
+                    name: mode.name(),
                     mode,
                     placed,
                     search,

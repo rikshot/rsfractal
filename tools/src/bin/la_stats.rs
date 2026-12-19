@@ -1,40 +1,6 @@
-//! `la_stats [--size WxH] [--iterations N] [--truth] [--cache DIR] [--variants a,b,...|--table-only] [--root R] [--scale S] [--drop-tc] <state>...`
-//!
-//! Measures the LA prototype (`rsfractal_mandelbrot::la`) on saved views:
-//! its table, then per pixel the passes of its measurement loop under each
-//! variant, against the same loop with LA off — the production loop's
-//! structure, BLA runs and exact steps — and, with `--truth`, how far each
-//! variant's escape data strays from the truth.
-//!
-//! Variants (`--variants`, default `loop0,loop,bla,la,exact`):
-//! - `loop`, `loop0`: the production loop itself, with the orbit's table (as a
-//!   view with `linear_approximation` on draws) and without;
-//! - `bla`: the model with LA off: what `iterate_perturbation` does, pass for
-//!   pass;
-//! - `la`: the production loop's: the longer of the row and the BLA run, latched
-//!   off at the first failure until the next rebase;
-//! - `nolatch`: no latch, rows of any length;
-//! - `first`: the row wherever one passes, rather than the longer of the two;
-//! - `laonly`: no BLA, exact steps where no row passes;
-//! - `la64`: `la` in f64, so its errors are the approximation's alone;
-//! - `exact`, `exact64`: neither, only exact steps, in f32 and f64;
-//! - a `+at` suffix runs the Approximation Transform first where the view has
-//!   one under the f32 gate alone; `+atX` also asks its `w`-space copy of the
-//!   view to be at least `X` wide (`la::model::select_transform`).
-//!
-//! All but `la64` round every operation to f32's 24 bits at f64's exponent
-//! range: scaled f32, without its range edge cases. `bla` against truth next
-//! to the `cpu` row (the CPU renderer itself) shows how well that stands in
-//! for the real loop.
-//!
-//! The truth is `ground_truth`'s, of each exact pixel centre
-//! (`rsfractal_tools::truth`). `--cache DIR` keeps it between runs. `--root`,
-//! `--scale` (log2 of the threshold scale, -24) and `--drop-tc` change how the
-//! table is cut. `--iterations` overrides the state's budget, and
-//! `--table-only` stops at the table, for its size and build time on a long
-//! orbit. Heavy: run it under `tools/perf_lock.py shared`.
 use std::time::Instant;
 
+use clap::Parser;
 use rayon::prelude::*;
 use rsfractal_mandelbrot::la::model::{self, AtCandidate, Model, Tally};
 use rsfractal_mandelbrot::la::{LaOptions, LaTable};
@@ -45,60 +11,96 @@ use rsfractal_tools::state;
 use rsfractal_tools::timing::time;
 use rsfractal_tools::truth::{Errors, Escape, Truth, rendered};
 
-struct Options {
-    states: Vec<String>,
+/// Measures the LA prototype (`rsfractal_mandelbrot::la`) on saved views:
+/// its table, then per pixel the passes of its measurement loop under each
+/// variant, against the same loop with LA off — the production loop's
+/// structure, BLA runs and exact steps — and, with `--truth`, how far each
+/// variant's escape data strays from the truth.
+///
+/// Variants:
+/// - `loop`, `loop0`: the production loop itself, with the orbit's table (as a
+///   view with `linear_approximation` on draws) and without;
+/// - `bla`: the model with LA off: what `iterate_carrying` does, pass for
+///   pass;
+/// - `la`: the production loop's: the longer of the row and the BLA run, latched
+///   off at the first failure until the next rebase;
+/// - `nolatch`: no latch, rows of any length;
+/// - `first`: the row wherever one passes, rather than the longer of the two;
+/// - `laonly`: no BLA, exact steps where no row passes;
+/// - `la64`: `la` in f64, so its errors are the approximation's alone;
+/// - `exact`, `exact64`: neither, only exact steps, in f32 and f64;
+/// - a `+at` suffix runs the Approximation Transform first where the view has
+///   one under the f32 gate alone; `+atX` also asks its `w`-space copy of the
+///   view to be at least `X` wide (`la::model::select_transform`).
+///
+/// All but `la64` round every operation to f32's 24 bits at f64's exponent
+/// range: scaled f32, without its range edge cases. `bla` against truth next
+/// to the `cpu` row (the CPU renderer itself) shows how well that stands in
+/// for the real loop.
+///
+/// `--root`, `--scale` and `--drop-tc` change how the table is cut. Heavy: run it
+/// under `tools/perf_lock.py shared`.
+#[derive(Parser)]
+#[command(verbatim_doc_comment)]
+struct Args {
+    /// Draw at this size instead of the state's, keeping the zoom's width.
+    #[arg(long, value_name = "WxH", value_parser = state::parse_size)]
     size: Option<(usize, usize)>,
-    truth: bool,
-    cache: Option<String>,
-    variants: Vec<String>,
-    table: LaOptions,
+    /// Override the state's budget.
+    #[arg(long, value_name = "N")]
     iterations: Option<usize>,
+    /// Measure how far each variant strays from `ground_truth`'s truth, of each
+    /// exact pixel centre (`rsfractal_tools::truth`).
+    #[arg(long)]
+    truth: bool,
+    /// Keep the truth here between runs.
+    #[arg(long, value_name = "DIR")]
+    cache: Option<String>,
+    #[arg(long, value_name = "NAME,...", value_delimiter = ',', value_parser = variant,
+        default_value = "loop0,loop,bla,la,exact")]
+    variants: Vec<Variant>,
+    /// Stop at the table, for its size and build time on a long orbit.
+    #[arg(long, conflicts_with = "variants")]
+    table_only: bool,
+    /// The root a block length is taken as.
+    #[arg(long, value_name = "R", default_value_t = LaOptions::default().root)]
+    root: f64,
+    /// `log2` of the scale on both thresholds.
+    #[arg(long, value_name = "S", allow_negative_numbers = true, default_value_t = LaOptions::default().scale_log2)]
+    scale: i32,
+    /// Drop a composite's second half's own `T_c`, as both sources do.
+    #[arg(long)]
+    drop_tc: bool,
+    /// Saved views: a `state.json`, or the directory holding one.
+    #[arg(required = true, value_name = "STATE")]
+    states: Vec<String>,
 }
 
-fn options() -> Options {
-    let mut options = Options {
-        states: Vec::new(),
-        size: None,
-        truth: false,
-        cache: None,
-        variants: "loop0,loop,bla,la,exact".split(',').map(String::from).collect(),
-        table: LaOptions::default(),
-        iterations: None,
-    };
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--size" => options.size = Some(state::parse_size(args.next())),
-            "--truth" => options.truth = true,
-            "--cache" => options.cache = Some(args.next().expect("--cache DIR")),
-            "--variants" => {
-                options.variants = args
-                    .next()
-                    .expect("--variants a,b")
-                    .split(',')
-                    .map(String::from)
-                    .collect()
-            }
-            "--root" => options.table.root = args.next().expect("--root R").parse().unwrap(),
-            "--scale" => options.table.scale_log2 = args.next().expect("--scale S").parse().unwrap(),
-            "--drop-tc" => options.table.restore_tc = false,
-            "--iterations" => options.iterations = Some(args.next().expect("--iterations N").parse().unwrap()),
-            "--table-only" => options.variants.clear(),
-            _ => options.states.push(arg),
-        }
-    }
-    options
+/// A model, and the least `w`-space extent its transform may have, if it runs
+/// one.
+type Modelled = (Model, Option<f64>);
+
+#[derive(Clone)]
+struct Variant {
+    name: String,
+    /// `None` for the production loop itself.
+    model: Option<Modelled>,
 }
 
-/// The variant's model, and the least `w`-space extent its transform may
-/// have, if it runs one.
-fn variant(name: &str) -> (Model, Option<f64>) {
+/// The variant of this name.
+fn variant(name: &str) -> Result<Variant, String> {
     let (base, at) = match name.split_once("+at") {
         Some((base, "")) => (base, Some(0.0)),
-        Some((base, extent)) => (base, Some(extent.parse().expect("+atX, X the least extent"))),
+        Some((base, extent)) => (base, Some(extent.parse().map_err(|_| "+atX takes a number")?)),
         None => (name, None),
     };
     let model = match base {
+        "loop" | "loop0" if at.is_none() => {
+            return Ok(Variant {
+                name: name.into(),
+                model: None,
+            });
+        }
         "bla" => Model::BLA,
         "la" => Model::LA,
         "nolatch" => Model {
@@ -129,15 +131,16 @@ fn variant(name: &str) -> (Model, Option<f64>) {
             f32: false,
             ..Model::LA
         },
-        _ => panic!("unknown variant {name}"),
+        _ => return Err("no such variant, see --help".into()),
     };
-    (
-        Model {
-            at: at.is_some(),
-            ..model
-        },
-        at,
-    )
+    let model = Model {
+        at: at.is_some(),
+        ..model
+    };
+    Ok(Variant {
+        name: name.into(),
+        model: Some((model, at)),
+    })
 }
 
 /// The truth at every exact pixel centre of `m`'s view, kept in `cache`.
@@ -172,7 +175,7 @@ fn cached_truth(m: &Mandelbrot, cache: Option<&str>, name: &str) -> Vec<Escape> 
 }
 
 fn main() {
-    let options = options();
+    let options = Args::parse();
     for state in &options.states {
         let name = state::name(state);
         let mut m = state::load(state, options.size);
@@ -190,19 +193,23 @@ fn main() {
         // The orbit's own table, as the loop takes rows from, unless the
         // table is cut another way.
         let defaults = LaOptions::default();
-        let cut_as_the_loops = options.table.scale_log2 == defaults.scale_log2
-            && options.table.root == defaults.root
-            && options.table.restore_tc == defaults.restore_tc;
+        let cut = LaOptions {
+            root: options.root,
+            scale_log2: options.scale,
+            restore_tc: !options.drop_tc,
+        };
+        let cut_as_the_loops =
+            cut.scale_log2 == defaults.scale_log2 && cut.root == defaults.root && cut.restore_tc == defaults.restore_tc;
         let own;
         let (build, table) = if cut_as_the_loops {
             time(|| orbit.la_table())
         } else {
-            let (build, table) = time(|| LaTable::build(&orbit.values, &options.table));
+            let (build, table) = time(|| LaTable::build(&orbit.values, &cut));
             own = table;
             (build, &own)
         };
         let z = model::orbit_values(&orbit);
-        let transforms = model::transforms(&z, &options.table);
+        let transforms = model::transforms(&z, &cut);
         let bytes = table.bytes();
         println!(
             "{name}: {width}x{height}, zoom {:.3e}, {max_iterations} iterations, orbit {} (escapes at {}), watched {}; \
@@ -267,12 +274,12 @@ fn main() {
 
         let basis = m.perturbation_basis(width as f64, height as f64);
         let mut base_passes = None;
-        for name in &options.variants {
+        let variants = if options.table_only { &[][..] } else { &options.variants };
+        for Variant { name, model } in variants {
             let started = Instant::now();
-            let (data, tally) = if name == "loop" || name == "loop0" {
-                production(&orbit, &basis, width, pixels, max_iterations, bailout, name == "loop")
-            } else {
-                modelled(name, &orbit, &z, table, &transforms, offset, &m, &basis, pixels)
+            let (data, tally) = match *model {
+                None => production(&orbit, &basis, width, pixels, max_iterations, bailout, name == "loop"),
+                Some(model) => modelled(model, &orbit, &z, table, &transforms, offset, &m, &basis, pixels),
             };
 
             let mut escapes = vec![(0.0, 0); pixels];
@@ -378,7 +385,7 @@ fn production(
 /// The measurement model of a variant over every pixel.
 #[allow(clippy::too_many_arguments)]
 fn modelled(
-    name: &str,
+    (model, extent): Modelled,
     orbit: &ReferenceOrbit,
     z: &[Cx],
     table: &LaTable,
@@ -388,7 +395,6 @@ fn modelled(
     basis: &PerturbationBasis,
     pixels: usize,
 ) -> (Escapes, Tally) {
-    let (model, extent) = variant(name);
     let at =
         extent.and_then(|extent| model::select_transform(transforms, offset, (m.zoom.x, m.zoom.y), m.width, extent));
     let (width, max_iterations, bailout) = (m.width, m.max_iterations, m.bailout);

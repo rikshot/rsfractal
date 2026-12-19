@@ -1,27 +1,36 @@
-//! `bla_error [--every N] <state>...`: how much error each kind
-//! of pass of the CPU perturbation loop — which the GPU's runs operation for
-//! operation — adds on its own, measured pass by pass.
-//!
-//! Every pass of every `N`th pixel (default every one) is replayed exactly, in
-//! f64, from the loop's own correction at the start of the pass and over the
-//! same stored reference values, and the loop's result at the pass's end is
-//! set against that: the pass's own error, apart from whatever the passes
-//! before it got wrong. An exact step loses an f32 rounding; a run of the BLA
-//! table loses the `δ²` terms its linearisation drops and the rounding of its
-//! coefficients to f32, which can be far more than its result's own rounding
-//! where its two terms cancel.
-//!
-//! Prints, per state and per kind of pass (exact steps, rescaled steps, runs
-//! by length), how many there were per pixel, and the median, the 99th and
-//! the 99.9th percentile of their relative error in powers of two, with the
-//! share past 2^-16. Compare two builds' output to see what a change to the
-//! table costs in accuracy, pass by pass, before ground_truth's whole-frame
-//! counts.
+use clap::Parser;
 use rayon::prelude::*;
 use rsfractal_mandelbrot::mandelbrot::pixel_centre;
 use rsfractal_mandelbrot::perturbation::{Pass, Tally, iterate_tallied, unsplit};
 use rsfractal_tools::state;
 use rsfractal_tools::truth::ldexp;
+
+/// How much error each kind of pass of the CPU perturbation loop — which the
+/// GPU's runs operation for operation — adds on its own, measured pass by pass.
+///
+/// Every pass of every pixel, or of every Nth, is replayed exactly, in f64, from
+/// the loop's own correction at the start of the pass and over the same stored
+/// reference values, and the loop's result at the pass's end is set against that:
+/// the pass's own error, apart from whatever the passes before it got wrong. An
+/// exact step loses an f32 rounding; a run of the BLA table loses the `δ²` terms
+/// its linearisation drops and the rounding of its coefficients to f32, which can
+/// be far more than its result's own rounding where its two terms cancel.
+///
+/// Prints, per state and per kind of pass (exact steps, rescaled steps, runs by
+/// length), how many there were per pixel, and the median, the 99th and the
+/// 99.9th percentile of their relative error in powers of two, with the share
+/// past 2^-16. Compare two builds' output to see what a change to the table costs
+/// in accuracy, pass by pass, before ground_truth's whole-frame counts.
+#[derive(Parser)]
+#[command(verbatim_doc_comment)]
+struct Args {
+    /// Replay every Nth pixel.
+    #[arg(long, value_name = "N", default_value_t = 1)]
+    every: usize,
+    /// Saved views: a `state.json`, or the directory holding one.
+    #[arg(required = true, value_name = "STATE")]
+    states: Vec<String>,
+}
 
 /// Histogram buckets: `floor(log2(error))` from `LOWEST` up, the first and
 /// last catching everything beyond.
@@ -121,15 +130,7 @@ fn percentile(counts: &[u64; BUCKETS], share: f64) -> i32 {
 }
 
 fn main() {
-    let mut every = 1;
-    let mut states = Vec::new();
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--every" => every = args.next().expect("--every N").parse().unwrap(),
-            _ => states.push(arg),
-        }
-    }
+    let Args { every, states } = Args::parse();
     for state in states {
         let m = state::ready(&state, None);
         let name = state::name(&state);

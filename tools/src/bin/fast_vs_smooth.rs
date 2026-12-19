@@ -1,21 +1,33 @@
-//! `fast_vs_smooth [views] [seed]`: renders random views at both qualities on
-//! the CPU and counts the pixels where Fast differs from Smooth.
-//!
-//! Fast is meant to draw Smooth's image, differing only where its fill skips a
-//! capped region's pixels and an escaping channel finer than a pixel ran
-//! through them. Each view is found by a steered descent from the default view
-//! to a random depth, shallow or perturbed, with a random rotation, frame size
-//! and final offset; only frames with both capped and escaped pixels count.
-//! The views are coloured by each mapping in turn: the budget, the cyclic and
-//! the linear; and every other one is shaded, by distance and relief, which
-//! Fast does as it traces. With `STRIPES=1` in the environment every view is
-//! also coloured by stripe average, at a density and memory that change from
-//! view to view, shaded or not.
-//! Prints one line per view and a summary; exits non-zero if any view differs
-//! in more than 0.5% of its pixels, or if any pixel differs other than by
-//! having been filled black.
+use clap::Parser;
 use rsfractal_mandelbrot::mandelbrot::{Mandelbrot, Mapping, Rendering};
 use rsfractal_mandelbrot::stripes::Stripes;
+
+/// Renders random views at both qualities on the CPU and counts the pixels where
+/// Fast differs from Smooth.
+///
+/// Fast is meant to draw Smooth's image, differing only where its fill skips a
+/// capped region's pixels and an escaping channel finer than a pixel ran
+/// through them. Each view is found by a steered descent from the default view
+/// to a random depth, shallow or perturbed, with a random rotation, frame size
+/// and final offset; only frames with both capped and escaped pixels count.
+/// The views are coloured by each mapping in turn: the budget, the cyclic and
+/// the linear; and every other one is shaded, by distance and relief, which
+/// Fast does as it traces.
+/// Prints one line per view and a summary; exits non-zero if any view differs
+/// in more than 0.5% of its pixels, or if any pixel differs other than by
+/// having been filled black.
+#[derive(Parser)]
+#[command(verbatim_doc_comment)]
+struct Args {
+    #[arg(default_value_t = 40)]
+    views: usize,
+    #[arg(default_value_t = 1)]
+    seed: u64,
+    /// Colour every view by stripe average too, at a density and memory that
+    /// change from view to view, shaded or not.
+    #[arg(long, env = "STRIPES", value_parser = clap::builder::FalseyValueParser::new())]
+    stripes: bool,
+}
 
 struct Rng(u64);
 
@@ -34,11 +46,12 @@ impl Rng {
 }
 
 fn main() {
-    let mut args = std::env::args().skip(1);
-    let views: usize = args.next().map_or(40, |a| a.parse().expect("views"));
-    let seed: u64 = args.next().map_or(1, |a| a.parse().expect("seed"));
+    let Args {
+        views,
+        seed,
+        stripes: striped,
+    } = Args::parse();
     let mut rng = Rng(seed.max(1).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
-    let striped = std::env::var_os("STRIPES").is_some_and(|v| v == "1");
 
     let (mut total, mut differing, mut worst, mut unfilled) = (0usize, 0usize, 0.0f64, 0usize);
     let mut view = 0;

@@ -8,9 +8,9 @@ member, so build it by name; the binaries land in `target/release`:
 cargo build --release -p rsfractal-gui -p rsfractal-tools
 ```
 
-Every binary starts with a `//!` header in `tools/src/bin/<name>.rs` that says
-what it measures and how to read its output; every script has its usage at the
-top. What follows is a map of them. A *state* is a directory holding a
+Every binary explains itself with `--help`: what it measures, how to read its
+output, and each option (`-h` for the short of it); every script has its usage
+at the top. What follows is a map of them. A *state* is a directory holding a
 `state.json`, or that file itself: one of the regression states in
 `tools/states`, a debug dump from the viewer, or a view saved from the web app.
 
@@ -30,7 +30,7 @@ Anything that times something, and anything heavy, goes under the
 | `compare <a.png> <b.png>` | The share of pixels that differ at all, and by more than 16/255 in some channel. |
 | `diff_histogram <a.png> <b.png>` | A histogram of each pixel's worst channel difference: rounding everywhere apart from a few escape counts far off, and the pixels black in one image only. |
 | `closer <reference.png> <a.png> <b.png>` | Which of two renders is nearer a reference: exact pixels, pixels off by more than 16/255, mean channel error. |
-| `fast_vs_smooth [views] [seed]` | Random views at both qualities on the CPU; fails if Fast differs from Smooth other than by a filled black pixel, or on more than 0.5% of a view. |
+| `fast_vs_smooth [views] [seed] [--stripes]` | Random views at both qualities on the CPU; fails if Fast differs from Smooth other than by a filled black pixel, or on more than 0.5% of a view. |
 | `gen_states <out>` | Writes the fixed set of views twelve of `tools/states` came from. |
 | `deep_location <out_dir> <depth>...` | Writes a state at zoom 1e-`depth` beside a minibrot, found by Newton's method at any depth; `minibrot60` and `minibrot298` came from it. |
 
@@ -47,7 +47,7 @@ See [Regression renders](../README.md#regression-renders) for the workflow.
 | `distance <state>... [--size WxH] [--verify N]` | The exterior distance estimate the shading darkens by, from the f32 loops, against the same estimate in f64 around a reference 96 bits more precise: its error in percent (median, 99th percentile, worst) and the share of pixels whose distance shading moves by more than 1/255. |
 | `stripe_truth <state>... [--size WxH] [--out DIR]` | The renderers' stripe average against the true one, every iteration's term taken from its own `z` in f64: the median and 99th percentile of the difference in palette position, and the share past one table entry and past a twentieth of the palette. `--out` writes both averages as grey images. |
 | `bla_error [--every N] <state>...` | The error each kind of pass of the perturbation loop adds on its own — exact steps, rescaled steps, BLA runs by length — each replayed exactly in f64: how many a pixel takes, and the median, 99th and 99.9th percentile of their relative error. Diff two builds' output to see what a change to the table costs. |
-| `orbit_check [extra_bits] <state>...` | The library's reference orbit against dashu's, at the centre's precision and at `extra_bits` (default 256) more. |
+| `orbit_check [--extra-bits N] <state>...` | The library's reference orbit against dashu's, at the centre's precision and at N (default 256) more. |
 | `gpu_arith` | How this machine's GPU does the f32 arithmetic the shaders rely on: contraction of `a*b + c`, transcendentals in ulps, `round`, subnormals, the palette sampler and the sRGB target. The questions behind every CPU/GPU difference. |
 
 ## Colour
@@ -131,9 +131,9 @@ tools/watch_memory.sh 10 target/release/rsfractal-gui --flight 5000
 
 | Tool | What it is for |
 | --- | --- |
-| `fuzz [cases] [seed] [--seconds N]` | Hostile states (missing fields, wrong types, absurd values) and random sequences of the calls the GUI, the flight and the web app make, checking after every step that nothing panics, hangs or draws garbage, and that the view keeps its promises. |
+| `fuzz [cases] [seed] [--seconds N] [--log]` | Hostile states (missing fields, wrong types, absurd values) and random sequences of the calls the GUI, the flight and the web app make, checking after every step that nothing panics, hangs or draws garbage, and that the view keeps its promises. |
 
-Case `i` is seeded `seed + i`, so `FUZZ_LOG=1 fuzz 1 <seed>` replays one case
+Case `i` is seeded `seed + i`, so `fuzz --log 1 <seed>` replays one case
 with its steps printed. A case that runs past `--seconds` (30 by default) ends
 the run; since the limit is wall time, a timeout counts only if it repeats under
 `tools/perf_lock.py exclusive`.
@@ -142,7 +142,7 @@ the run; since the limit is wall time, a timeout counts only if it repeats under
 
 | Tool | What it is for |
 | --- | --- |
-| `flight_route [frames]` | Replays the flight as the GUI flies it (a 1920² steering view, and a window of `FLIGHT_W` x `FLIGHT_H`, default 1280 x 720, following it) and prints the route. `FLIGHT_DUMP=<dir>` also writes the window's state every `FLIGHT_DUMP_EVERY` frames (default 100) to `<dir>/frame_NNNN/state.json`. |
+| `flight_route [frames] [--width W] [--height H] [--dump DIR] [--dump-every N]` | Replays the flight as the GUI flies it (a 1920² steering view, and a window, 1280 x 720 unless told otherwise, following it) and prints the route. `--dump` also writes the window's state every N frames (default 100) to `DIR/frame_NNNN/state.json`. The options can be given as `FLIGHT_W`, `FLIGHT_H`, `FLIGHT_DUMP` and `FLIGHT_DUMP_EVERY` in the environment too. |
 | `recolour [frames] [--every N] [--images DIR]` | How much of the window each colour mapping repaints when the flight's iteration budget moves. |
 
 The route is a function of the frame number alone, so two builds that fly it

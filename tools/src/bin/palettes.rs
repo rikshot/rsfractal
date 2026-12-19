@@ -1,30 +1,69 @@
-//! Looking at colourings side by side.
-//!
-//! `palettes strips <out.png>`: every colouring as a strip, LCH first and then
-//! each palette in index order, 64 pixels a row. A cyclic palette's loop is
-//! drawn twice over, so a seam where its end meets its start would show.
-//!
-//! `palettes sheet <out_dir> <state> [key=json]...`: the state, with the
-//! fields given overriding its own (`mapping='"Cyclic"' density=0.5`), drawn
-//! once and coloured by every colouring, into `<out_dir>/NN_<name>.png`: LCH as
-//! 00, then each palette at its index plus one. Coloured on the CPU as a Smooth
-//! render is, and so as the GPU does it, stripes and shading included.
-//!
-//! `palettes render <out.png> <state> [key=json]...`: the state, with the
-//! overrides, in its own colouring.
+use clap::{Parser, Subcommand};
 use rsfractal_mandelbrot::mandelbrot::{Coloring, EscapeFrame, Mandelbrot};
 use rsfractal_tools::{png, state};
 
-fn load(arg: &str, overrides: &[String]) -> Mandelbrot {
-    let text = std::fs::read_to_string(state::path(arg)).unwrap_or_else(|e| panic!("{arg}: {e}"));
-    let mut state: serde_json::Value = serde_json::from_str(&text).expect("a state");
-    for field in overrides {
-        let (key, value) = field.split_once('=').expect("key=json");
-        state[key] = serde_json::from_str(value).unwrap_or_else(|e| panic!("{field}: {e}"));
+/// Looking at colourings side by side.
+#[derive(Parser)]
+#[command(verbatim_doc_comment)]
+struct Args {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Every colouring as a strip, LCH first and then each palette in index
+    /// order, 64 pixels a row. A cyclic palette's loop is drawn twice over, so a
+    /// seam where its end meets its start would show.
+    Strips {
+        /// The PNG to write.
+        out: String,
+    },
+    /// A state drawn once and coloured by every colouring, into
+    /// `<OUT_DIR>/NN_<name>.png`: LCH as 00, then each palette at its index plus
+    /// one. Coloured on the CPU as a Smooth render is, and so as the GPU does it,
+    /// stripes and shading included.
+    Sheet {
+        out_dir: String,
+        #[command(flatten)]
+        view: View,
+    },
+    /// A state in its own colouring.
+    Render {
+        /// The PNG to write.
+        out: String,
+        #[command(flatten)]
+        view: View,
+    },
+}
+
+#[derive(clap::Args)]
+struct View {
+    /// A saved view: a `state.json`, or the directory holding one.
+    state: String,
+    /// Fields to override, as `mapping='"Cyclic"' density=0.5`.
+    #[arg(value_name = "KEY=JSON", value_parser = field)]
+    overrides: Vec<(String, serde_json::Value)>,
+}
+
+fn field(value: &str) -> Result<(String, serde_json::Value), String> {
+    let (key, json) = value.split_once('=').ok_or("a field is KEY=JSON")?;
+    let json = serde_json::from_str(json).map_err(|e| e.to_string())?;
+    Ok((key.into(), json))
+}
+
+impl View {
+    fn load(&self) -> Mandelbrot {
+        let Self { state, overrides } = self;
+        let text = std::fs::read_to_string(state::path(state)).unwrap_or_else(|e| panic!("{state}: {e}"));
+        let mut json: serde_json::Value = serde_json::from_str(&text).expect("a state");
+        for (key, value) in overrides {
+            json[key] = value.clone();
+        }
+        let mut m = Mandelbrot::load_state(&json.to_string()).expect("a state");
+        m.update_perturbation_state();
+        m
     }
-    let mut m = Mandelbrot::load_state(&state.to_string()).expect("a state");
-    m.update_perturbation_state();
-    m
 }
 
 /// Writes `frame`, coloured as `m` colours it.
@@ -54,9 +93,8 @@ fn colourings(m: &Mandelbrot) -> Vec<(Mandelbrot, String)> {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.first().map(String::as_str) {
-        Some("strips") => {
+    match Args::parse().command {
+        Command::Strips { out } => {
             let (width, row) = (1024, 64);
             let all = colourings(&Mandelbrot::default());
             let mut pixels = Vec::with_capacity(width * row * all.len() * 4);
@@ -73,25 +111,19 @@ fn main() {
                     pixels.extend_from_slice(&line);
                 }
             }
-            save(&args[1], width, row * all.len(), &pixels);
+            save(&out, width, row * all.len(), &pixels);
         }
-        Some("sheet") => {
-            let m = load(&args[2], &args[3..]);
+        Command::Sheet { out_dir, view } => {
+            let m = view.load();
             let frame = m.escape_frame();
-            std::fs::create_dir_all(&args[1]).expect("an output directory");
+            std::fs::create_dir_all(&out_dir).expect("an output directory");
             for (i, (m, name)) in colourings(&m).iter().enumerate() {
-                save_coloured(&format!("{}/{i:02}_{name}.png", args[1]), m, &frame);
+                save_coloured(&format!("{out_dir}/{i:02}_{name}.png"), m, &frame);
             }
         }
-        Some("render") => {
-            let m = load(&args[2], &args[3..]);
-            save_coloured(&args[1], &m, &m.escape_frame());
-        }
-        _ => {
-            eprintln!(
-                "palettes strips <out.png> | sheet <out_dir> <state> [key=json]... | render <out.png> <state> [key=json]..."
-            );
-            std::process::exit(2);
+        Command::Render { out, view } => {
+            let m = view.load();
+            save_coloured(&out, &m, &m.escape_frame());
         }
     }
 }

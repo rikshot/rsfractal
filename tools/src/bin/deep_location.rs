@@ -1,25 +1,4 @@
-//! `deep_location <out_dir> <depth>...`: writes render states at zoom
-//! 1e-<depth> beside a minibrot, `<out_dir>/minibrot_<depth>/state.json`.
-//!
-//! Deep views near minibrots are where the scaled f32 loops are under the most
-//! strain: the reference passes within a minibrot's own tiny scale of zero once
-//! a period, and with it the deltas of the pixels around it. This finds such a
-//! view at any depth without a hand-picked coordinate. Starting beside the
-//! Misiurewicz point `i`, where minibrots of every size sit at every distance,
-//! it takes the period of the lowest-period nucleus within a ball (the first
-//! `n` with `|z_n| < r·|dz_n/dc|`), finds that nucleus by Newton's method in
-//! high precision, and estimates the minibrot's size and orientation, with
-//! the library's `rsfractal_mandelbrot::nucleus`. The
-//! distance from `i` is narrowed until the minibrot is about fifty times the
-//! requested zoom, and the view is centred on the minibrot's own Seahorse
-//! Valley, half on its boundary and half outside.
-//!
-//! Options: `--size WxH` (default 640x360), `--iterations N` (default: a
-//! hundred times the minibrot's period, which is what the pixels beside it
-//! take to escape), `--at RE,IM` (the view's centre in the minibrot's own
-//! coordinates, as a point of the whole set: default Seahorse Valley,
-//! -0.743643887037151,0.13182590420533; 0.25,0 is its cusp), `--scale F` (the
-//! view's half-width in units of the minibrot's size, default 0.02).
+use clap::Parser;
 use rsfractal_mandelbrot::mandelbrot::{Mandelbrot, Rendering};
 use rsfractal_mandelbrot::nucleus::{ball_period, minibrot_size, nucleus};
 use rsfractal_mandelbrot::perturbation::{complex_from_f64, to_f64_parts};
@@ -27,25 +6,61 @@ use rsfractal_mandelbrot::vector::Vector;
 use rsfractal_mandelbrot::wide::Cx;
 use rsfractal_tools::state;
 
+/// Writes render states at zoom 1e-DEPTH beside a minibrot, as
+/// `<OUT_DIR>/minibrot_<depth>/state.json`.
+///
+/// Deep views near minibrots are where the scaled f32 loops are under the most
+/// strain: the reference passes within a minibrot's own tiny scale of zero once
+/// a period, and with it the deltas of the pixels around it. This finds such a
+/// view at any depth without a hand-picked coordinate. Starting beside the
+/// Misiurewicz point `i`, where minibrots of every size sit at every distance,
+/// it takes the period of the lowest-period nucleus within a ball (the first
+/// `n` with `|z_n| < r·|dz_n/dc|`), finds that nucleus by Newton's method in
+/// high precision, and estimates the minibrot's size and orientation, with
+/// the library's `rsfractal_mandelbrot::nucleus`. The
+/// distance from `i` is narrowed until the minibrot is about fifty times the
+/// requested zoom, and the view is centred on the minibrot's own Seahorse
+/// Valley, half on its boundary and half outside.
+#[derive(Parser)]
+#[command(verbatim_doc_comment)]
+struct Args {
+    /// The size of the views.
+    #[arg(long, value_name = "WxH", default_value = "640x360", value_parser = state::parse_size)]
+    size: (usize, usize),
+    /// Their budget: by default a hundred times the minibrot's period, which is
+    /// what the pixels beside it take to escape.
+    #[arg(long, value_name = "N")]
+    iterations: Option<usize>,
+    /// The view's centre in the minibrot's own coordinates, as a point of the
+    /// whole set: by default Seahorse Valley; 0.25,0 is its cusp.
+    #[arg(long, value_name = "RE,IM", allow_hyphen_values = true,
+        default_value = "-0.743643887037151,0.13182590420533", value_parser = point)]
+    at: (f64, f64),
+    /// The view's half-width in units of the minibrot's size.
+    #[arg(long, value_name = "F", default_value_t = 0.02)]
+    scale: f64,
+    out_dir: String,
+    /// Each a zoom of 1e-DEPTH.
+    #[arg(required = true, value_name = "DEPTH")]
+    depths: Vec<f64>,
+}
+
+fn point(value: &str) -> Result<(f64, f64), String> {
+    value
+        .split_once(',')
+        .and_then(|(re, im)| Some((re.parse().ok()?, im.parse().ok()?)))
+        .ok_or_else(|| "a point is RE,IM".into())
+}
+
 fn main() {
-    let mut args = std::env::args().skip(1);
-    let out = args.next().expect("out_dir");
-    let (mut width, mut height, mut iterations) = (640usize, 360usize, None);
-    let (mut at, mut scale) = ((-0.743_643_887_037_151, 0.131_825_904_205_33), 0.02f64);
-    let mut depths = Vec::new();
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--size" => (width, height) = state::parse_size(args.next()),
-            "--iterations" => iterations = Some(args.next().unwrap().parse::<usize>().unwrap()),
-            "--at" => {
-                let v = args.next().unwrap();
-                let (re, im) = v.split_once(',').unwrap();
-                at = (re.parse().unwrap(), im.parse().unwrap());
-            }
-            "--scale" => scale = args.next().unwrap().parse().unwrap(),
-            depth => depths.push(depth.parse::<f64>().unwrap()),
-        }
-    }
+    let Args {
+        size: (width, height),
+        iterations,
+        at,
+        scale,
+        out_dir: out,
+        depths,
+    } = Args::parse();
 
     for depth in depths {
         // The minibrot's size is to be the zoom over `scale`.

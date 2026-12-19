@@ -1,20 +1,28 @@
-//! `bla_stats <state>...`: how far the BLA table carries each
-//! saved state's pixels, counted pass by pass on the CPU loop, which the GPU's
-//! runs operation for operation.
-//!
-//! Per state: the table's levels and the orbit's length, then per pixel the
-//! iterations, the loop's passes (what a pixel costs: one per exact step or
-//! run), the lookups, runs taken, rebases and rescaled steps (and of those,
-//! the ones `d` being out of range sent there), the iterations the runs
-//! covered, and a histogram of the runs taken by length. Fewer passes for the
-//! same iterations is the table skipping further.
+use clap::Parser;
 use rayon::prelude::*;
 use rsfractal_mandelbrot::mandelbrot::pixel_centre;
 use rsfractal_mandelbrot::perturbation::{LoopTally, tally_perturbation};
 use rsfractal_tools::state;
 
+/// How far the BLA table carries each saved state's pixels, counted pass by pass
+/// on the CPU loop, which the GPU's runs operation for operation.
+///
+/// Per state: the table's levels and the orbit's length, then per pixel the
+/// iterations, the loop's passes (what a pixel costs: one per exact step or run),
+/// the lookups, runs taken, rebases and rescaled steps (and of those, the ones
+/// `d` being out of range sent there), the iterations the runs covered, and a
+/// histogram of the runs taken by length. Fewer passes for the same iterations is
+/// the table skipping further.
+#[derive(Parser)]
+#[command(verbatim_doc_comment)]
+struct Args {
+    /// Saved views: a `state.json`, or the directory holding one.
+    #[arg(required = true, value_name = "STATE")]
+    states: Vec<String>,
+}
+
 fn main() {
-    for state in std::env::args().skip(1) {
+    for state in Args::parse().states {
         let m = state::ready(&state, None);
         let name = state::name(&state);
         let Some(orbit) = m.active_orbit() else {
