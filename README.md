@@ -127,7 +127,7 @@ Given arguments, the viewer runs without a window:
 
 ```sh
 target/release/rsfractal-gui <state_dir | state.json> [--samples N] [--idle MS]
-target/release/rsfractal-gui --flight [frames] [width] [height] [--skip F]
+target/release/rsfractal-gui --flight [frames] [width] [height] [--skip F] [--log FILE]
 target/release/rsfractal-gui --bench [--frames N] [--size WxH] [--out DIR] [--accumulate] [--recolour] <state_dir | state.json>...
 ```
 
@@ -269,12 +269,32 @@ to detect.
   times as fast as a general big float, and more accurate — and stored as f32
   mantissas with exponents. The view keeps it while it still serves,
   rebuilding only its table for a wider frame.
+- **The head start.** Until its difference has grown to some size, every pixel
+  of a deep view follows the reference, and the difference is a smooth function
+  of where the pixel is: a power series, whose coefficients are carried along
+  the orbit once a view, in f64 on the CPU. Each pixel starts where eight terms
+  of it still hold to f32's rounding over the whole frame, with one polynomial
+  in place of a sixth of its iterations at 1e-7 and over two thirds of them
+  from 1e-20 on (`mandelbrot/src/series.rs`). Without it a frame cost more the
+  deeper it was. Fewer steps also round less: against the ground truth it is at
+  least as accurate. Not with stripes on, which take every iteration.
 - **The BLA table** (bivariate linear approximation) holds, for runs of 2, 4,
   8 and more of the reference's iterations, the linear map that carries a
   pixel's difference across the whole run, and the radius within which it
   holds. Each pixel takes the longest run that holds for it, anywhere along the
   orbit and after a rebase too, and skips most of its iterations; the shading's
-  derivative and the stripes' sum are carried across the runs.
+  derivative and the stripes' sum are carried across the runs. A sample of the
+  view's pixels decides whether the table pays, and it is drawn without it where
+  it does not: just past the switch no run holds for long, and exact steps
+  alone are faster. Below about 1e-27 it is looked up only until a pixel's
+  difference outgrows every run; what is left of the pixel is exact steps on
+  one fixed scale.
+- **The LA table** (linear approximation, as in Imagina and FractalShark) has
+  rows that start where the reference passes close to zero, which no run can
+  cross. Beside a deep minibrot a row covers a whole period, or many, and a
+  pixel there takes a sixth to an eighth of the passes. It is used, beside the
+  BLA table, where the same sample finds that it at least halves the passes,
+  and never with stripes on.
 - **Inside the set** a pixel never escapes, and costs the whole budget unless
   it is caught. A shallow one is recognised in the main cardioid or the
   period-2 bulb, or stops when its orbit closes an exact cycle. At depth, a
@@ -292,12 +312,19 @@ to detect.
   seconds of work at a deep zoom and a large budget — is worked out on a thread
   of its own in the native viewer, while the window goes on drawing with the
   reference it has, which stays exact unless the view has outgrown its table.
-  The benchmark flight waits for each instead, so that every frame it times is
-  drawn with its own view's reference. The web app works them out on its worker
-  pool, the flight's with each of its steps.
+  The benchmark flight draws every frame with its own view's reference instead,
+  and as its route depends on the frame number alone, a thread flies it up to 90
+  steps ahead of the window, which so seldom has to wait for one. The web app
+  works them out on its worker pool, the flight's with each of its steps.
 - **On the GPU** the orbit and its table are storage buffers as long as the
   budget; a view whose orbit is longer than the adapter can bind is drawn on the
-  CPU instead.
+  CPU instead. The loops are compute shaders, whose invocations are not
+  pixels but workers: each takes the next pixel nobody has, iterates it, and
+  takes another (`gpu/src/pixels.wgsl`). A GPU runs its invocations in groups
+  that last as long as their slowest member, so with a pixel each, as a
+  fragment shader has it, most of a deep frame was spent waiting. Down to a
+  zoom of about 1e-27 one scale holds all that a pixel computes, and the shader
+  is built without what moves it. Neither changes a bit of the image.
 
 ## Tests
 

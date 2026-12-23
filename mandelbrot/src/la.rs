@@ -1,6 +1,6 @@
 //! Linear approximation v2 — Imagina's `HInfLA`, FractalShark's LAv2 — for
-//! the CPU's perturbation loop, which takes its rows behind
-//! [`crate::mandelbrot::Mandelbrot::linear_approximation`], off by default.
+//! both renderers' perturbation loops, which take its rows where they pay
+//! ([`crate::mandelbrot::Mandelbrot::linear_table`]).
 //!
 //! A row maps the correction at the start of a run of reference iterations to
 //! the one at its end, `δ_b = A·p + B·δc`, where `p = δ_a·(2·Z_a + δ_a)` is the
@@ -511,6 +511,28 @@ impl Starts {
             return NONE;
         }
         self.first[(self.ranks[index >> 6] + (word & (bit - 1)).count_ones()) as usize]
+    }
+
+    /// As the shader binds it, four words at a time: for every 64 indices
+    /// their bits, low half first, the starts before them and a zero, and then
+    /// every start's first row. `la_start` in `perturbation.wgsl` reads it as
+    /// [`Self::at`] does.
+    pub fn packed(&self) -> Vec<[u32; 4]> {
+        let words = self.bits.iter().zip(&self.ranks);
+        let mut packed: Vec<_> = words
+            .map(|(&bits, &rank)| [bits as u32, (bits >> 32) as u32, rank, 0])
+            .collect();
+        packed.extend(self.first.chunks(4).map(|rows| {
+            let mut four = [NONE; 4];
+            four[..rows.len()].copy_from_slice(rows);
+            four
+        }));
+        packed
+    }
+
+    /// The words of 64 indices [`Self::packed`] begins with.
+    pub fn words(&self) -> usize {
+        self.bits.len()
     }
 
     pub fn len(&self) -> usize {
@@ -1304,9 +1326,9 @@ mod tests {
         for index in 0..pixels {
             let (x, y) = ((index % width) as f32 + 0.5, (index / width) as f32 + 0.5);
             let (d, k0) = (basis.at(x, y), basis.scale_exponent);
-            let (_, rows, tally) = tally_perturbation_linear(&orbit, d, k0, max_iterations, bailout);
+            let (_, rows, tally) = tally_perturbation_linear(&orbit, d, k0, max_iterations, bailout, None);
             with = with.merge(&tally);
-            let plain = tally_perturbation(&orbit, d, k0, max_iterations, bailout);
+            let plain = tally_perturbation(&orbit, d, k0, max_iterations, bailout, None);
             without = without.merge(&plain);
             let modelled = iterate(
                 &orbit,
@@ -1372,6 +1394,7 @@ mod tests {
                 &mut tally,
                 (&mut with, &mut ()),
                 table,
+                None,
             );
             let (b, p) = iterate_carrying(
                 &exact,
@@ -1382,6 +1405,7 @@ mod tests {
                 &mut (),
                 (&mut without, &mut ()),
                 (),
+                None,
             );
             rows += tally.rows;
             if n == p && n < m.max_iterations && (a / b - 1.0).abs() < 0.05 {
@@ -1414,8 +1438,8 @@ mod tests {
         for index in 0..width * height {
             let (x, y) = ((index % width) as f32 + 0.5, (index / width) as f32 + 0.5);
             let (d, k) = (basis.at(x, y), basis.scale_exponent);
-            let (_, n, tally) = tally_perturbation_linear(&orbit, d, k, m.max_iterations, m.bailout);
-            let plain = tally_perturbation(&orbit, d, k, m.max_iterations, m.bailout);
+            let (_, n, tally) = tally_perturbation_linear(&orbit, d, k, m.max_iterations, m.bailout, None);
+            let plain = tally_perturbation(&orbit, d, k, m.max_iterations, m.bailout, None);
             alike += ((n >= m.max_iterations) == (plain.iterations as usize >= m.max_iterations)) as usize;
             inside += (n >= m.max_iterations) as usize;
             with = with.merge(&tally);
@@ -1431,30 +1455,34 @@ mod tests {
         );
     }
 
-    /// The view's switch: off, a dump does not mention it and the loop takes
-    /// no rows; on, it survives a dump, the loop takes rows, and a frame with
-    /// stripes, whose sums have nothing for a row, draws as with it off.
+    /// The view's switch: on, a dump does not mention it and the loop takes
+    /// rows where they pay, as beside this minibrot; off, it survives a dump
+    /// and the loop takes none. A frame with stripes, whose sums have nothing
+    /// for a row, draws as with it off.
     #[test]
-    fn the_switch_is_off_unless_asked_for() {
+    fn the_switch_is_on_unless_turned_off() {
         let mut m = state("minibrot60");
-        assert!(!m.linear_approximation);
+        assert!(m.linear_approximation);
         assert!(!serde_json::to_string(&m).unwrap().contains("linear_approximation"));
         m.set_resolution(32, 18);
         m.update_perturbation_state();
-        let off = m.escape_data();
-        m.linear_approximation = true;
-        let dump = serde_json::to_string(&m).unwrap();
-        assert!(Mandelbrot::load_state(&dump).unwrap().linear_approximation);
+        assert!(m.linear_table().is_some());
         let on = m.escape_data();
+        m.linear_approximation = false;
+        assert!(m.linear_table().is_none());
+        let dump = serde_json::to_string(&m).unwrap();
+        assert!(!Mandelbrot::load_state(&dump).unwrap().linear_approximation);
+        let off = m.escape_data();
         let alike = off.iter().zip(&on).filter(|(a, b)| a.1 == b.1).count();
         assert!(alike * 100 >= off.len() * 90 && alike < off.len(), "{alike}");
 
         m.stripes.enabled = true;
-        let mut striped = vec![0u8; 32 * 18 * 4];
-        m.render(&mut striped);
-        m.linear_approximation = false;
         let mut plain = vec![0u8; 32 * 18 * 4];
         m.render(&mut plain);
+        m.linear_approximation = true;
+        assert!(m.linear_table().is_none());
+        let mut striped = vec![0u8; 32 * 18 * 4];
+        m.render(&mut striped);
         assert_eq!(striped, plain);
     }
 }

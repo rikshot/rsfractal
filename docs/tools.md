@@ -70,7 +70,7 @@ distance shading against the truth.
 | --- | --- |
 | `rsfractal-gui --bench ...` | GPU time per frame of each state, from timestamp queries; with `--accumulate`, of the pass each anti-aliased subframe adds too; with `--recolour`, of the colour pass alone, which is all a change of colours draws. See [Headless modes](../README.md#headless-modes). |
 | `rsfractal-gui <state> --idle MS` | The GPU time of the state's first frame MS milliseconds after the renderer was made and started building its pipelines in the background, as the window's does: what turning the shading or the stripes on costs a moment after the window opened. |
-| `rsfractal-gui --flight ...` | The benchmark zoom without a window: frame rate, CPU and GPU time per frame. |
+| `rsfractal-gui --flight ...` | The benchmark zoom without a window: frame rate, CPU and GPU time per frame; with `--log FILE`, every frame's, and what it was drawn with, to find the ones that dip. |
 | `tools/perf_lock.py exclusive\|shared -- <command>` | Keeps timing runs apart from everything else on the machine and caps the rest: see [The machine lock](../README.md#the-machine-lock). |
 | `tools/ab_gpu.py <base_bin> <new_bin> [--rounds N] [--frames N] [--size WxH] <state>...` | Two GUI builds' `--bench`, alternated, with the median of each and the ratio new/base. |
 | `bench <state>...` | The median CPU render time of each state, over 21 renders. |
@@ -81,7 +81,7 @@ distance shading against the truth.
 | `path_cost <state>...` | The CPU render time of each view on its own path, and by perturbation around its centre instead. |
 | `orbit_period <state>...` | What the frame's interior costs: the reference's length and period, and the share of pixels at the iteration cap. |
 | `bla_levels <state>...` | How many levels each state's reference table has. |
-| `bla_stats <state>...` | How far the BLA table carries each state's pixels: per pixel, the iterations, the loop's passes (what a pixel costs), lookups, runs, rebases and rescaled steps, the iterations the runs covered, and the runs taken by length. |
+| `bla_stats <state>...` | How far the BLA table carries each state's pixels: per pixel, the iterations, those the frame's head start makes for it (`mandelbrot/src/series.rs`), the loop's passes (what a pixel costs), lookups, runs, rebases and rescaled steps, the iterations the runs covered, and the runs taken by length. |
 | `pass_map <state>...` | Where a perturbation frame's GPU time goes: the quantiles of the escape counts and of the loop's passes per pixel, the share of pixels at the cap, and how evenly a GPU's SIMD groups of 32 pixels are loaded. |
 | `stripe_cost <state>...` | The median Smooth render time without stripes, with the state's (or the default) stripes carried through the table's runs, and with every iteration stepped instead. |
 | `ref_stall [--runs N] [--budgets B,B,...] [--only ACTIONS] [--deferred] <state>...` | How long the reference work holds up a frame, at each budget (default 2¹⁷, 2²¹ and 2²²): cold, and through the moves that follow — a budget step, zooming in and out, a pan, a click, a turn. For each, the worst update and the sum over the move, and how many updates replaced the orbit or only rebuilt its table. `--deferred` times the GUI's own split: the UI thread's share, and the wait for the job off it. |

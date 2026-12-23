@@ -1,11 +1,11 @@
-//! Timing the GPU: a timer for one render pass, or two.
+//! Timing the GPU: a timer for one pass, or two.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::renderer::buffer;
 
-/// Brackets one render pass with a pair of GPU timestamps and reads the time
+/// Brackets one pass, or two, with a pair of GPU timestamps and reads the time
 /// between them once the pass has run.
 pub struct GpuTimer {
     queries: wgpu::QuerySet,

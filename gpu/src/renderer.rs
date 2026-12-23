@@ -5,8 +5,10 @@ use std::thread::JoinHandle;
 
 use rsfractal_mandelbrot::antialias::{resolve_scale, srgb_decode_table, subframe_offset};
 use rsfractal_mandelbrot::histogram::{BINS, Bins, HistogramMode, HistogramState, QUANTILES, Quantiles};
+use rsfractal_mandelbrot::la::PackedRow;
 use rsfractal_mandelbrot::mandelbrot::{COLORING_LUT_SIZE, Coloring, Mandelbrot, Mapping, srgb_encode_table};
-use rsfractal_mandelbrot::perturbation::{OrbitValue, ReferenceOrbit};
+use rsfractal_mandelbrot::perturbation::{OrbitValue, ReferenceOrbit, fixed_scale};
+use rsfractal_mandelbrot::series::TERMS;
 use rsfractal_mandelbrot::stripes::{STRIPE_RUNS, StripeTable};
 
 use wgpu::util::DeviceExt;
@@ -116,6 +118,14 @@ struct PerturbationParams {
     scale_exponent: i32,
     /// As [`Params::distance`].
     distance: [u32; 2],
+    /// Where the starts' first rows begin in the LA table's index:
+    /// [`Starts::words`](rsfractal_mandelbrot::la::Starts::words).
+    la_words: u32,
+    /// The frame's head start, [`PerturbationBasis::start`], none where `skip`
+    /// is zero.
+    skip: u32,
+    skip_exponent: i32,
+    series: [[f32; 4]; TERMS],
 }
 
 /// The colour pass's uniforms: `Colour` in `colour.wgsl`.
@@ -205,7 +215,11 @@ const _: () = {
     assert!(offset_of!(PerturbationParams, bla_level0) == 52);
     assert!(offset_of!(PerturbationParams, scale_exponent) == 56);
     assert!(offset_of!(PerturbationParams, distance) == 60);
-    assert!(size_of::<PerturbationParams>() == 68);
+    assert!(offset_of!(PerturbationParams, la_words) == 68);
+    assert!(offset_of!(PerturbationParams, skip) == 72);
+    assert!(offset_of!(PerturbationParams, skip_exponent) == 76);
+    assert!(offset_of!(PerturbationParams, series) == 80);
+    assert!(size_of::<PerturbationParams>() == 80 + 16 * TERMS);
 
     // The shading starts on 16 bytes, as a struct in a uniform does.
     assert!(offset_of!(ColourUniforms, shading) == 16);
@@ -246,6 +260,10 @@ impl PerturbationParams {
             bla_level0: orbit.bla.level0() as u32,
             scale_exponent: basis.scale_exponent,
             distance: distance_of(mandelbrot, width),
+            la_words: mandelbrot.linear_table().map_or(0, |table| table.starts.words() as u32),
+            skip: basis.start.map_or(0, |start| start.skip as u32),
+            skip_exponent: basis.start.map_or(0, |start| start.exponent),
+            series: basis.start.map_or([[0.0; 4]; TERMS], |start| start.terms),
         }
     }
 }
@@ -332,9 +350,27 @@ enum Loop {
         /// Watches each pixel for settling inside the set, as the CPU does:
         /// [`ReferenceOrbit::watches_interior`].
         interior: bool,
+        scale: Scale,
+    },
+}
+
+/// How the perturbation loop holds the scale `S` of its correction, `S·w`.
+/// Every one draws the same bits: each leaves out what its views never need.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Scale {
+    /// It follows the correction, as the CPU's loop has it, at any depth.
+    Moving {
         /// Reads runs stored over an exponent, for a table that has any:
         /// [`BlaTable::scaled`](rsfractal_mandelbrot::perturbation::BlaTable::scaled).
         scaled: bool,
+    },
+    /// As `Moving`, `scaled`, taking rows of the LA table too:
+    /// [`Mandelbrot::linear_table`].
+    Rows,
+    /// One holds for the whole of every pixel: [`fixed_scale`].
+    Fixed {
+        /// Looks runs up, for a table that has any.
+        tabled: bool,
     },
 }
 
@@ -343,7 +379,20 @@ impl Variant {
         Self {
             path: mandelbrot.active_orbit().map_or(Loop::Direct, |orbit| Loop::Perturbed {
                 interior: orbit.watches_interior(),
-                scaled: orbit.bla.scaled(),
+                scale: {
+                    let size = (mandelbrot.width as f64, mandelbrot.height as f64);
+                    let exponent = mandelbrot.perturbation_basis(size.0, size.1).scale_exponent;
+                    let scaled = orbit.bla.scaled();
+                    if mandelbrot.linear_table().is_some() {
+                        Scale::Rows
+                    } else if !scaled && fixed_scale(exponent, mandelbrot.bailout) {
+                        Scale::Fixed {
+                            tabled: orbit.bla.levels() > 0,
+                        }
+                    } else {
+                        Scale::Moving { scaled }
+                    }
+                },
             }),
             shaded: mandelbrot.shading.active(),
             striped: mandelbrot.stripes.enabled,
@@ -354,17 +403,28 @@ impl Variant {
     /// precompiled: its first frame, direct and plain, builds its own meanwhile.
     #[cfg(not(target_arch = "wasm32"))]
     fn all() -> impl Iterator<Item = Self> {
-        let perturbed = |interior, scaled| Loop::Perturbed { interior, scaled };
+        let perturbed = |interior, scale| Loop::Perturbed { interior, scale };
+        // In the order a zoom in comes to them.
+        let [untabled, tabled] = [false, true].map(|tabled| Scale::Fixed { tabled });
+        let [plain, scaled] = [false, true].map(|scaled| Scale::Moving { scaled });
         let paths = [
-            perturbed(false, true),
-            perturbed(false, false),
+            perturbed(false, untabled),
+            perturbed(false, tabled),
             Loop::Direct,
-            perturbed(true, true),
-            perturbed(true, false),
+            perturbed(true, untabled),
+            perturbed(true, tabled),
+            perturbed(false, scaled),
+            perturbed(false, plain),
+            perturbed(false, Scale::Rows),
+            perturbed(true, scaled),
+            perturbed(true, plain),
+            perturbed(true, Scale::Rows),
         ];
         [(false, false), (true, false), (false, true), (true, true)]
             .into_iter()
             .flat_map(move |(shaded, striped)| paths.map(|path| Self { path, shaded, striped }))
+            // A striped frame takes no rows.
+            .filter(|variant| !(variant.striped && matches!(variant.path, Loop::Perturbed { scale: Scale::Rows, .. })))
     }
 
     /// Whether it writes the extra plane as well as the escape plane.
@@ -372,20 +432,32 @@ impl Variant {
         self.shaded || self.striped
     }
 
-    /// Its fragment entry point, in either fractal shader.
-    fn entry(&self) -> String {
-        let interior = matches!(self.path, Loop::Perturbed { interior: true, .. });
-        let planes = match (self.shaded, self.striped) {
-            (true, _) => "_shaded",
-            (false, true) => "_extra",
-            (false, false) => "",
-        };
-        format!("fs_main{}{planes}", if interior { "_interior" } else { "" })
+    /// The overridable constants that make it of its shader: what it carries,
+    /// and what its loop never needs, compiled out. See each in the shaders.
+    fn constants(&self) -> Vec<(&'static str, f64)> {
+        let mut constants = vec![("EXTRA", self.extra()), ("SHADED", self.shaded)];
+        if let Loop::Perturbed { interior, scale } = self.path {
+            constants.extend([
+                ("WATCHED", interior),
+                (
+                    "SCALED_RUNS",
+                    matches!(scale, Scale::Moving { scaled: true } | Scale::Rows),
+                ),
+                ("ROWS", scale == Scale::Rows),
+                ("FIXED_SCALE", matches!(scale, Scale::Fixed { .. })),
+                ("TABLED", scale != Scale::Fixed { tabled: false }),
+            ]);
+        }
+        constants
+            .into_iter()
+            .map(|(name, on)| (name, on as u8 as f64))
+            .collect()
     }
 }
 
-/// Every pipeline draws a full-screen triangle with identical fixed-function
-/// state; only the shader, its bind group layout and the targets differ.
+/// Every render pipeline draws a full-screen triangle with identical
+/// fixed-function state, replacing what its target holds; only the shader, its
+/// bind group layout and the target's format differ.
 fn fullscreen_pipeline(
     device: &wgpu::Device,
     module: &wgpu::ShaderModule,
@@ -393,59 +465,9 @@ fn fullscreen_pipeline(
     bind_group_layout: &wgpu::BindGroupLayout,
     texture_format: wgpu::TextureFormat,
 ) -> wgpu::RenderPipeline {
-    fullscreen_pipeline_layouts(
-        device,
-        module,
-        fragment_entry,
-        &[bind_group_layout],
-        &[colour_target(texture_format)],
-        &[],
-    )
-}
-
-/// A colour target replacing what it holds.
-fn colour_target(format: wgpu::TextureFormat) -> Option<wgpu::ColorTargetState> {
-    Some(wgpu::ColorTargetState {
-        format,
-        blend: Some(wgpu::BlendState {
-            color: wgpu::BlendComponent::REPLACE,
-            alpha: wgpu::BlendComponent::REPLACE,
-        }),
-        write_mask: wgpu::ColorWrites::ALL,
-    })
-}
-
-/// An iteration pipeline's targets: the escape plane, and the extra plane
-/// where it writes one. Integer targets take no blending.
-fn plane_targets(extra: bool) -> Vec<Option<wgpu::ColorTargetState>> {
-    let plane = |format| {
-        Some(wgpu::ColorTargetState {
-            format,
-            blend: None,
-            write_mask: wgpu::ColorWrites::ALL,
-        })
-    };
-    let mut targets = vec![plane(ESCAPE_FORMAT)];
-    if extra {
-        targets.push(plane(EXTRA_FORMAT));
-    }
-    targets
-}
-
-/// [`fullscreen_pipeline`] over bind groups numbered from zero, into
-/// `targets`, with the fragment shader's overridable `constants` set.
-fn fullscreen_pipeline_layouts(
-    device: &wgpu::Device,
-    module: &wgpu::ShaderModule,
-    fragment_entry: &str,
-    bind_group_layouts: &[&wgpu::BindGroupLayout],
-    targets: &[Option<wgpu::ColorTargetState>],
-    constants: &[(&str, f64)],
-) -> wgpu::RenderPipeline {
-    let bind_group_layouts: Vec<_> = bind_group_layouts.iter().copied().map(Some).collect();
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: None,
-        bind_group_layouts: &bind_group_layouts,
+        bind_group_layouts: &[Some(bind_group_layout)],
         immediate_size: 0,
     });
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -463,11 +485,15 @@ fn fullscreen_pipeline_layouts(
         fragment: Some(wgpu::FragmentState {
             module,
             entry_point: Some(fragment_entry),
-            compilation_options: wgpu::PipelineCompilationOptions {
-                constants,
-                ..Default::default()
-            },
-            targets,
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: texture_format,
+                blend: Some(wgpu::BlendState {
+                    color: wgpu::BlendComponent::REPLACE,
+                    alpha: wgpu::BlendComponent::REPLACE,
+                }),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
         }),
         cache: None,
         multiview_mask: None,
@@ -487,6 +513,25 @@ macro_rules! shader_source {
     };
 }
 
+/// A fractal shader: [`shader_source`], with `pixels.wgsl`, which shares a
+/// frame's pixels out, before its own file.
+macro_rules! fractal_source {
+    ($stripes:literal, $file:literal) => {
+        wgpu::ShaderModuleDescriptor {
+            label: Some($file),
+            source: wgpu::ShaderSource::Wgsl(
+                concat!(
+                    include_str!("common.wgsl"),
+                    include_str!($stripes),
+                    include_str!("pixels.wgsl"),
+                    include_str!($file)
+                )
+                .into(),
+            ),
+        }
+    };
+}
+
 /// Compiles a fractal shader without the counter wgpu otherwise threads
 /// through every loop to stop it running forever. The iteration loops are
 /// nearly all these shaders do, and that counter cost 10-20% of a frame.
@@ -494,16 +539,21 @@ fn fractal_module(device: &wgpu::Device, desc: wgpu::ShaderModuleDescriptor) -> 
     let mut checks = wgpu::ShaderRuntimeChecks::checked();
     checks.force_loop_bounding = false;
     // SAFETY: dropping the counter asks only that no loop in the shader can run
-    // forever, and each of the four in these shaders counts up to a bound it
-    // cannot pass. mandelbrot.wgsl's iteration loop adds one to `iterations`
-    // every pass that does not break, up to `max_iterations`. perturbation.wgsl's
-    // adds `stride` to `n` every pass: at least one -- a run's length, or one for
-    // an exact or rescaled step -- and never past `max_iterations - n`, so `n`
-    // cannot wrap; its interior watch and `rescaled_step` are straight-line code
-    // inside that pass. `bla_lookup` counts `level` up to `bla_levels`. The
-    // colouring in common.wgsl has one loop, `stripe_term`'s, which counts
-    // `bit` up to six. `degenerate_uniforms_still_finish`
-    // draws both with uniforms of NaN and infinity. Bounds checks stay.
+    // forever, and each in these shaders counts up to a bound it cannot pass.
+    // A worker's outer loop, in either shader, takes a pixel whenever it has
+    // none, and there are only so many to take (pixels.wgsl). With one, every
+    // turn makes at least one pass of the loops inside it, which count up to
+    // PASSES and TABLE_PASSES: a pinned pixel that comes off its pin before its
+    // first pass makes that pass in the other loop. In mandelbrot.wgsl a pass
+    // that does not finish the pixel adds one to `iterations`, up to
+    // `max_iterations`. In perturbation.wgsl it adds `stride` to `n`: at least
+    // one -- a run's or a row's length, or one for an exact or rescaled step --
+    // and never past `cap - n`, so `n` cannot wrap; the interior watch and
+    // `rescaled_step` are straight-line code inside that pass. `bla_lookup`
+    // counts `level` up to `bla_levels`, and `climb` up to 64. The colouring in
+    // common.wgsl has one loop, `stripe_term`'s, which counts `bit` up to six.
+    // `degenerate_uniforms_still_finish` draws both with uniforms of NaN and
+    // infinity. Bounds checks stay.
     unsafe { device.create_shader_module_trusted(desc, checks) }
 }
 
@@ -516,11 +566,27 @@ fn draw_fullscreen(
     bind_group: &wgpu::BindGroup,
     timestamps: Option<wgpu::RenderPassTimestampWrites>,
 ) {
-    draw_fullscreen_with(encoder, &[target], pipeline, &[bind_group], None, timestamps);
+    let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: target,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                store: wgpu::StoreOp::Store,
+            },
+            depth_slice: None,
+        })],
+        timestamp_writes: timestamps,
+        ..Default::default()
+    });
+    rpass.set_pipeline(pipeline);
+    rpass.set_bind_group(0, bind_group, &[]);
+    rpass.draw(0..3, 0..1);
 }
 
-/// Part of a frame, in pixels from its top left.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// Part of a frame, in pixels from its top left: `Region` in `pixels.wgsl`.
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+#[repr(C)]
 struct Region {
     x: u32,
     y: u32,
@@ -528,47 +594,14 @@ struct Region {
     height: u32,
 }
 
-/// [`draw_fullscreen`] into several targets, with bind groups numbered from
-/// zero; or into `region` of them alone, the rest left as it is.
-fn draw_fullscreen_with(
-    encoder: &mut wgpu::CommandEncoder,
-    targets: &[&wgpu::TextureView],
-    pipeline: &wgpu::RenderPipeline,
-    bind_groups: &[&wgpu::BindGroup],
-    region: Option<Region>,
-    timestamps: Option<wgpu::RenderPassTimestampWrites>,
-) {
-    let attachments: Vec<_> = targets
-        .iter()
-        .map(|view| {
-            Some(wgpu::RenderPassColorAttachment {
-                view,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: match region {
-                        None => wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        Some(_) => wgpu::LoadOp::Load,
-                    },
-                    store: wgpu::StoreOp::Store,
-                },
-                depth_slice: None,
-            })
-        })
-        .collect();
-    let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-        color_attachments: &attachments,
-        timestamp_writes: timestamps,
-        ..Default::default()
-    });
-    if let Some(Region { x, y, width, height }) = region {
-        rpass.set_scissor_rect(x, y, width, height);
-    }
-    rpass.set_pipeline(pipeline);
-    for (index, bind_group) in bind_groups.iter().enumerate() {
-        rpass.set_bind_group(index as u32, *bind_group, &[]);
-    }
-    rpass.draw(0..3, 0..1);
-}
+/// The invocations of an iteration shader's workgroup.
+const WORKGROUP: u32 = 64;
+
+/// The most workgroups an iteration pass is shared among. Enough workers to
+/// fill a GPU however many it runs at once, some tens of thousands, and few
+/// enough that each draws many pixels of a frame, which is what evens them out:
+/// on an RTX 3060 128 took 1.4x the time, and 2048 the same.
+const MOST_WORKGROUPS: u32 = 512;
 
 fn uniform_entry(binding: u32, size: u64) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
@@ -641,6 +674,28 @@ fn writable_storage_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
             min_binding_size: None,
         },
         ..storage_entry(binding)
+    }
+}
+
+/// `entry` as a compute shader's.
+fn in_compute(entry: wgpu::BindGroupLayoutEntry) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ..entry
+    }
+}
+
+/// A plane an iteration shader stores texels of.
+fn plane_out_entry(binding: u32, format: wgpu::TextureFormat) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::StorageTexture {
+            access: wgpu::StorageTextureAccess::WriteOnly,
+            format,
+            view_dimension: wgpu::TextureViewDimension::D2,
+        },
+        count: None,
     }
 }
 
@@ -721,6 +776,10 @@ pub struct MandelbrotRenderer {
     params_buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     perturbation_params_buffer: wgpu::Buffer,
+    /// The part of the planes an iteration pass draws, a [`Region`], and the
+    /// count of its pixels taken so far.
+    region: wgpu::Buffer,
+    taken: wgpu::Buffer,
     perturbation: Option<PerturbationBuffers>,
     /// The table of the frame being striped, [`Mandelbrot::stripe_table`].
     stripes: Option<StripeBuffers>,
@@ -728,8 +787,8 @@ pub struct MandelbrotRenderer {
     colour_pipeline: wgpu::RenderPipeline,
     colour_layout: wgpu::BindGroupLayout,
     colour_params: wgpu::Buffer,
-    /// What a colour pass binds for the extra plane of a frame that has
-    /// none: one texel, never read.
+    /// What a colour pass, and an iteration pass, bind for the extra plane of
+    /// a frame that has none: one texel, never read or written.
     no_extra: wgpu::TextureView,
     /// The histogram mapping's counts and table: see [`Histogram`].
     histogram: Histogram,
@@ -772,12 +831,14 @@ pub struct MandelbrotRenderer {
 /// [`EXTRA_FORMAT`], eight and sixteen bytes a pixel.
 pub struct Planes {
     escape: wgpu::Texture,
-    escape_view: wgpu::TextureView,
     extra: Option<(wgpu::Texture, wgpu::TextureView)>,
     /// The colour pass's bindings, these planes among them.
     colour_bind_group: wgpu::BindGroup,
     /// The histogram's counting passes', the escape plane and the counts.
     histogram_bind_group: wgpu::BindGroup,
+    /// The iteration passes', which write these planes: group 2 of both
+    /// fractal shaders, `pixels.wgsl`.
+    work_bind_group: wgpu::BindGroup,
 }
 
 /// [`Mapping::Histogram`] on the GPU: `histogram.wgsl` counts a frame's
@@ -818,11 +879,10 @@ const COUNT_WORDS: usize = 2 + BINS;
 
 impl Histogram {
     fn new(device: &wgpu::Device) -> Self {
-        let compute = |entry| wgpu::BindGroupLayoutEntry {
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ..entry
-        };
-        let layout = layout(device, &[compute(plane_entry(0)), compute(writable_storage_entry(1))]);
+        let layout = layout(
+            device,
+            &[in_compute(plane_entry(0)), in_compute(writable_storage_entry(1))],
+        );
         let module = device.create_shader_module(shader_source!("no_stripes.wgsl", "histogram.wgsl"));
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: None,
@@ -975,7 +1035,9 @@ struct Pipelines {
     perturbation_layout: wgpu::BindGroupLayout,
     /// Group 1 of the striped perturbation pipelines: the stripe table.
     stripe_layout: wgpu::BindGroupLayout,
-    built: Mutex<HashMap<Variant, wgpu::RenderPipeline>>,
+    /// Group 2 of them all: [`Planes::work_bind_group`].
+    work_layout: wgpu::BindGroupLayout,
+    built: Mutex<HashMap<Variant, wgpu::ComputePipeline>>,
 }
 
 impl Pipelines {
@@ -983,7 +1045,7 @@ impl Pipelines {
         Self {
             device: device.clone(),
             modules: Default::default(),
-            direct_layout: layout(device, &[uniform_entry(0, uniform_size::<Params>())]),
+            direct_layout: layout(device, &[in_compute(uniform_entry(0, uniform_size::<Params>()))]),
             perturbation_layout: layout(
                 device,
                 &[
@@ -992,9 +1054,21 @@ impl Pipelines {
                     storage_entry(2),
                     storage_entry(3),
                     storage_entry(4),
+                    storage_entry(5),
+                    storage_entry(6),
+                ]
+                .map(in_compute),
+            ),
+            stripe_layout: layout(device, &[in_compute(storage_entry(0))]),
+            work_layout: layout(
+                device,
+                &[
+                    in_compute(uniform_entry(0, uniform_size::<Region>())),
+                    in_compute(writable_storage_entry(1)),
+                    plane_out_entry(2, ESCAPE_FORMAT),
+                    plane_out_entry(3, EXTRA_FORMAT),
                 ],
             ),
-            stripe_layout: layout(device, &[storage_entry(0)]),
             built: Default::default(),
         }
     }
@@ -1003,7 +1077,7 @@ impl Pipelines {
     /// unless Metal has its shader cached. Built with nothing locked, so that
     /// one being precompiled holds up no frame: a frame that wants the same one
     /// meanwhile builds its own, and the first there is kept.
-    fn get(&self, variant: Variant) -> wgpu::RenderPipeline {
+    fn get(&self, variant: Variant) -> wgpu::ComputePipeline {
         let built = || self.built.lock().expect("nothing panics holding it");
         if let Some(pipeline) = built().get(&variant) {
             return pipeline.clone();
@@ -1012,36 +1086,62 @@ impl Pipelines {
         built().entry(variant).or_insert(pipeline).clone()
     }
 
-    fn build(&self, variant: Variant) -> wgpu::RenderPipeline {
-        let (perturbed, scaled) = match variant.path {
-            Loop::Direct => (false, true),
-            Loop::Perturbed { scaled, .. } => (true, scaled),
-        };
+    fn build(&self, variant: Variant) -> wgpu::ComputePipeline {
+        let perturbed = variant.path != Loop::Direct;
         let module = self.modules[perturbed as usize][variant.striped as usize].get_or_init(|| {
             let source = match (perturbed, variant.striped) {
-                (false, false) => shader_source!("no_stripes.wgsl", "mandelbrot.wgsl"),
-                (false, true) => shader_source!("stripes.wgsl", "mandelbrot.wgsl"),
-                (true, false) => shader_source!("no_stripes.wgsl", "perturbation.wgsl"),
-                (true, true) => shader_source!("stripes.wgsl", "perturbation.wgsl"),
+                (false, false) => fractal_source!("no_stripes.wgsl", "mandelbrot.wgsl"),
+                (false, true) => fractal_source!("stripes.wgsl", "mandelbrot.wgsl"),
+                (true, false) => fractal_source!("no_stripes.wgsl", "perturbation.wgsl"),
+                (true, true) => fractal_source!("stripes.wgsl", "perturbation.wgsl"),
             };
             fractal_module(&self.device, source)
         });
-        let layouts: &[&wgpu::BindGroupLayout] = match (perturbed, variant.striped) {
-            (false, _) => &[&self.direct_layout],
-            (true, false) => &[&self.perturbation_layout],
-            (true, true) => &[&self.perturbation_layout, &self.stripe_layout],
+        let view = match perturbed {
+            false => &self.direct_layout,
+            true => &self.perturbation_layout,
         };
-        // Compiled out where the table has no run over an exponent.
-        let constants: &[(&str, f64)] = if scaled { &[] } else { &[("SCALED_RUNS", 0.0)] };
-        fullscreen_pipeline_layouts(
-            &self.device,
+        // Only the perturbed loop takes runs, whose stripes the table has.
+        let stripes = (perturbed && variant.striped).then_some(&self.stripe_layout);
+        let layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[Some(view), stripes, Some(&self.work_layout)],
+            immediate_size: 0,
+        });
+        self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: None,
+            layout: Some(&layout),
             module,
-            &variant.entry(),
-            layouts,
-            &plane_targets(variant.extra()),
-            constants,
-        )
+            entry_point: Some("iterate"),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                constants: &variant.constants(),
+                ..Default::default()
+            },
+            cache: None,
+        })
     }
+}
+
+/// A row of the LA table as `Row` in `perturbation.wgsl` reads it.
+fn row_words(row: &PackedRow) -> [u32; 12] {
+    let [a_re, a_im] = row.a.map(f32::to_bits);
+    let [b_re, b_im] = row.b.map(f32::to_bits);
+    let (t, tc) = (row.t.to_bits(), row.tc.to_bits());
+    let [a_exp, b_exp, t_exp, tc_exp] = [row.a_exp, row.b_exp, row.t_exp, row.tc_exp].map(|e| e as u32);
+    [
+        a_re,
+        a_im,
+        b_re,
+        b_im,
+        a_exp,
+        b_exp,
+        t,
+        t_exp,
+        tc,
+        tc_exp,
+        row.len,
+        row.coarser,
+    ]
 }
 
 /// The stripe table of the frame being drawn, [`Mandelbrot::stripe_table`].
@@ -1170,7 +1270,7 @@ impl MandelbrotRenderer {
             "no extra plane",
             (1, 1),
             EXTRA_FORMAT,
-            wgpu::TextureUsages::TEXTURE_BINDING,
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
         )
         .create_view(&Default::default());
 
@@ -1219,6 +1319,13 @@ impl MandelbrotRenderer {
             bind_group: bind_group(device, &pipelines.direct_layout, &[params_buffer.as_entire_binding()]),
             params_buffer,
             perturbation_params_buffer: uniform_buffer("perturbation uniforms", uniform_size::<PerturbationParams>()),
+            region: uniform_buffer("region", uniform_size::<Region>()),
+            taken: buffer(
+                device,
+                "pixels taken",
+                size_of::<u32>() as u64,
+                Usage::STORAGE | Usage::COPY_DST,
+            ),
             perturbation: None,
             stripes: None,
             pipelines: Arc::new(pipelines),
@@ -1328,9 +1435,16 @@ impl MandelbrotRenderer {
             return true;
         }
         let bla = &orbit.bla;
+        // The LA table's, where the view takes its rows; otherwise one that is
+        // never read, as a binding has to hold one.
+        let (rows, starts) = match orbit.paying_rows() {
+            Some(table) => (table.rows.iter().map(row_words).collect(), table.starts.packed()),
+            None => (vec![[0; 12]], vec![[0; 4]]),
+        };
         let largest = (orbit.values.len() * size_of::<OrbitValue>())
             .max(size_of_val(bla.coefficients()))
-            .max(size_of_val(bla.radii())) as u64;
+            .max(size_of_val(bla.radii()))
+            .max(size_of_val(&rows[..])) as u64;
         // Taken rather than kept: a table the view no longer uses would draw
         // it wrongly.
         let resident = self.perturbation.take();
@@ -1356,6 +1470,8 @@ impl MandelbrotRenderer {
                 reference.as_entire_binding(),
                 storage(device, bytemuck::cast_slice(bla.coefficients())).as_entire_binding(),
                 storage(device, bytemuck::cast_slice(bla.radii())).as_entire_binding(),
+                storage(device, bytemuck::cast_slice(&rows)).as_entire_binding(),
+                storage(device, bytemuck::cast_slice(&starts)).as_entire_binding(),
             ],
         );
         self.perturbation = Some(PerturbationBuffers {
@@ -1370,9 +1486,8 @@ impl MandelbrotRenderer {
 
     /// Planes for a `width × height` frame, the extra one too where `extra`.
     pub fn planes(&self, device: &wgpu::Device, (width, height): (u32, u32), extra: bool) -> Planes {
-        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
-            | wgpu::TextureUsages::TEXTURE_BINDING
-            | wgpu::TextureUsages::COPY_SRC;
+        let usage =
+            wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC;
         let escape = texture(device, "escape plane", (width, height), ESCAPE_FORMAT, usage);
         let escape_view = escape.create_view(&Default::default());
         let extra = extra.then(|| {
@@ -1400,12 +1515,22 @@ impl MandelbrotRenderer {
                 self.histogram.counts.as_entire_binding(),
             ],
         );
+        let work_bind_group = bind_group(
+            device,
+            &self.pipelines.work_layout,
+            &[
+                self.region.as_entire_binding(),
+                self.taken.as_entire_binding(),
+                wgpu::BindingResource::TextureView(&escape_view),
+                wgpu::BindingResource::TextureView(extra.as_ref().map_or(&self.no_extra, |(_, view)| view)),
+            ],
+        );
         Planes {
             escape,
-            escape_view,
             extra,
             colour_bind_group,
             histogram_bind_group,
+            work_bind_group,
         }
     }
 
@@ -1451,24 +1576,46 @@ impl MandelbrotRenderer {
     ) {
         #[cfg(test)]
         self.iterations_drawn.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let mut targets = vec![&planes.escape_view];
-        if uniforms.extra() {
-            targets.push(&planes.extra.as_ref().expect("planes made for the frame").1);
-        }
-        let (buffer, groups) = match uniforms.params {
-            LoopParams::Direct(_) => (&self.params_buffer, vec![&self.bind_group]),
+        debug_assert!(planes.extra.is_some() || !uniforms.extra(), "planes made for the frame");
+        let (buffer, view, stripes) = match uniforms.params {
+            LoopParams::Direct(_) => (&self.params_buffer, &self.bind_group, None),
             LoopParams::Perturbation(_) => {
                 let orbit = self.perturbation.as_ref().expect("the view's orbit, synced");
-                let mut groups = vec![&orbit.bind_group];
-                if uniforms.variant.striped {
-                    groups.push(&self.stripes.as_ref().expect("its stripe table, synced").bind_group);
-                }
-                (&self.perturbation_params_buffer, groups)
+                let stripes = uniforms
+                    .variant
+                    .striped
+                    .then(|| &self.stripes.as_ref().expect("its stripe table, synced").bind_group);
+                (&self.perturbation_params_buffer, &orbit.bind_group, stripes)
             }
         };
+        let region = region.unwrap_or_else(|| {
+            let (width, height) = planes.size();
+            Region {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            }
+        });
         queue.write_buffer(buffer, 0, uniforms.bytes());
-        let pipeline = self.pipelines.get(uniforms.variant);
-        draw_fullscreen_with(encoder, &targets, &pipeline, &groups, region, timestamps);
+        queue.write_buffer(&self.region, 0, bytemuck::bytes_of(&region));
+        encoder.clear_buffer(&self.taken, 0, None);
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: None,
+            timestamp_writes: timestamps.map(|writes| wgpu::ComputePassTimestampWrites {
+                query_set: writes.query_set,
+                beginning_of_pass_write_index: writes.beginning_of_pass_write_index,
+                end_of_pass_write_index: writes.end_of_pass_write_index,
+            }),
+        });
+        pass.set_pipeline(&self.pipelines.get(uniforms.variant));
+        pass.set_bind_group(0, view, &[]);
+        if let Some(stripes) = stripes {
+            pass.set_bind_group(1, stripes, &[]);
+        }
+        pass.set_bind_group(2, &planes.work_bind_group, &[]);
+        let workgroups = (region.width * region.height).div_ceil(WORKGROUP);
+        pass.dispatch_workgroups(workgroups.min(MOST_WORKGROUPS), 1, 1);
     }
 
     /// Writes `colour` and colours `planes` into `target`, timing the pass
@@ -2225,9 +2372,16 @@ mod tests {
     /// `striped`.
     fn perturbed(renderer: &MandelbrotRenderer, scaled: bool, shaded: bool, striped: bool) -> bool {
         built(renderer).iter().any(|variant| {
-            matches!(variant.path, Loop::Perturbed { scaled: s, .. } if s == scaled)
-                && (variant.shaded, variant.striped) == (shaded, striped)
+            reads_exponents(variant) == Some(scaled) && (variant.shaded, variant.striped) == (shaded, striped)
         })
+    }
+
+    /// Whether a perturbation pipeline reads runs stored over an exponent.
+    fn reads_exponents(variant: &Variant) -> Option<bool> {
+        match variant.path {
+            Loop::Direct => None,
+            Loop::Perturbed { scale, .. } => Some(matches!(scale, Scale::Moving { scaled: true } | Scale::Rows)),
+        }
     }
 
     /// Share of pixels whose channels differ by more than `threshold`.
@@ -2265,7 +2419,9 @@ mod tests {
         assert!(!shallow.perturbation_active() && !turned.perturbation_active());
         assert!(deep.perturbation_active() && deep_turned.perturbation_active());
         assert_eq!(untabled.active_orbit().map(|orbit| orbit.bla.levels()), Some(0));
-        assert!(deep.active_orbit().unwrap().bla.levels() > 0);
+        // And from the frame's head start, which leaves most deep views' tables
+        // nothing to do; the_gpu_draws_beside_a_deep_minibrot has one that does.
+        assert!(deep.perturbation_basis(96.0, 64.0).start.is_some());
         for m in [shallow, turned, deep, deep_turned, untabled] {
             let mut renderer = MandelbrotRenderer::new(&device, &queue, &m, FRACTAL_FORMAT);
             let gpu = renderer.render_to_image(&device, &queue, &m).unwrap();
@@ -2274,7 +2430,8 @@ mod tests {
             // A frame builds the one pipeline it draws through. A table with
             // no run stored over an exponent has one that never reads any.
             assert_eq!(built(&renderer), HashSet::from([Variant::of(&m)]));
-            let plain = m.active_orbit().is_some_and(|orbit| !orbit.bla.scaled());
+            // The LA table's rows, where they pay, always do.
+            let plain = m.active_orbit().is_some_and(|orbit| !orbit.bla.scaled()) && m.linear_table().is_none();
             assert_eq!(perturbed(&renderer, false, false, false), plain, "zoom {:e}", m.zoom.x);
         }
     }
@@ -2503,11 +2660,16 @@ mod tests {
                 let plain = {
                     let mut plain = m.clone();
                     plain.stripes.enabled = false;
+                    // Which a striped frame takes none of.
+                    plain.linear_approximation = false;
                     plain.image(1)
                 };
                 let escaped = plain.chunks(4).filter(|p| *p != [0, 0, 0, 0xFF]).count();
                 if blend == 0.0 {
-                    assert!(cpu == plain, "{case}: nothing blended in");
+                    // A plain frame by perturbation has a head start, where a
+                    // striped one takes every step, and rounds apart from it.
+                    let apart = if m.perturbation_active() { 0.1 } else { 0.0 };
+                    assert!(differing(&cpu, &plain, 16) <= apart, "{case}: nothing blended in");
                 } else if escaped * 2 > plain.len() / 4 {
                     assert!(differing(&cpu, &plain, 0) > 0.2, "{case}: no stripes to see");
                 }
@@ -2522,6 +2684,94 @@ mod tests {
         for (scaled, shaded) in [(false, false), (false, true), (true, false), (true, true)] {
             assert!(perturbed(&renderer, scaled, shaded, true));
         }
+    }
+
+    /// One scale serves from where perturbation takes over down to 2^-90, and
+    /// not where a bailout far out would take a square past f32's range.
+    #[test]
+    fn one_scale_serves_the_shallower_views() {
+        for (exponent, bailout, fixed) in [
+            (1, 4.0, true),
+            (-24, 65536.0, true),
+            (-90, 65536.0, true),
+            (-91, 65536.0, false),
+            (-1000, 4.0, false),
+            (-1, 1e18, true),
+            (-24, 1e18, false),
+        ] {
+            assert_eq!(fixed_scale(exponent, bailout), fixed, "2^{exponent}, bailout {bailout}");
+        }
+    }
+
+    /// The loop with one scale draws what the CPU draws, whose own moves, to
+    /// the bit: at depths all the way down to where it hands over and just past
+    /// it, over a table and over none, around a reference that escapes and one
+    /// that is watched, and with the shading and the stripes.
+    #[test]
+    fn one_scale_draws_what_a_moving_one_does() {
+        let (device, queue) = gpu();
+        let mut paths = HashSet::new();
+        let mut renderer = None;
+        let mut views: Vec<_> = [3e-7, 1e-8, 1e-10, 1e-13, 1e-16, 1e-20, 1e-24, 1e-27, 7e-28, 1e-29]
+            .into_iter()
+            .map(|zoom| (format!("{zoom:e}"), seahorse(zoom, 96, 64, 4000)))
+            .collect();
+        views.extend(
+            regression_states(96, 54)
+                .into_iter()
+                .filter(|(name, m)| m.perturbation_active() && (name.starts_with("deep1") || name.starts_with("deep_")))
+                .map(|(name, m)| (name.to_string(), m)),
+        );
+        // Around the minibrot of period 31 and size 8e-22 near c = i, whose
+        // reference settles and whose period is long enough for runs to pay, and
+        // the LA table's rows: with them, and without.
+        let minibrot = r#"{"width":96,"height":54,"position":{"x":3.1644801189347354e-11,"y":1.000000000137703},
+            "zoom":{"x":8e-21,"y":4.5e-21},"rotation":0.0,"rendering":"Smooth","bailout":65536.0,
+            "max_iterations":40000,"chunk_size":256,"period_length":20,"coloring":"LCH","exponent":1.0,
+            "selected_palette":0,"high_precision_position":"0.0000000000000000000000000000000000100010110010110011100000111100110011011010010110111101101000010000010000000100110100001001110101+1.0000000000000000000000000000000010010111011001111111010001110000111111010010111111001001001011111010000111111011110111001111000110i"}"#;
+        for zoom in [2.4e-22, 5e-22, 8e-22, 8e-21] {
+            for rows in [true, false] {
+                let mut m = state(minibrot, 96, 54);
+                m.set_zoom(zoom);
+                m.update_perturbation_state();
+                m.linear_approximation = rows;
+                views.push((format!("a minibrot by i at {zoom:e}, rows {rows}"), m));
+            }
+        }
+        // Beside the one of period 81, whose rows pay, and out to where it is
+        // whole in the frame, around a period of its nucleus, which is watched.
+        let beside = state(include_str!("../../tools/states/minibrot60/state.json"), 96, 54);
+        let mut whole = beside.clone();
+        whole.set_zoom(128.0 * beside.zoom.x);
+        whole.max_iterations = 20000;
+        assert!(whole.place_reference_at_nucleus(true));
+        views.push(("minibrot60".to_string(), beside));
+        views.push(("minibrot60, whole".to_string(), whole));
+        for (name, base) in &views {
+            for (shaded, striped) in [(false, false), (true, false), (false, true), (true, true)] {
+                let mut m = base.clone();
+                m.rendering = Rendering::Smooth;
+                m.stripes.enabled = striped;
+                m.shading = if shaded { both_shadings() } else { Shading::default() };
+                if let Loop::Perturbed { interior, scale } = Variant::of(&m).path {
+                    paths.insert((interior, scale));
+                }
+                let renderer =
+                    renderer.get_or_insert_with(|| MandelbrotRenderer::new(&device, &queue, &m, FRACTAL_FORMAT));
+                let case = format!("{name}, shaded {shaded}, striped {striped}");
+                draws_alike(renderer, &device, &queue, &m, &case);
+            }
+        }
+        for path in [
+            (false, Scale::Fixed { tabled: false }),
+            (false, Scale::Fixed { tabled: true }),
+            (true, Scale::Fixed { tabled: true }),
+            (false, Scale::Rows),
+            (true, Scale::Rows),
+        ] {
+            assert!(paths.contains(&path), "{path:?} of {paths:?}");
+        }
+        assert!(paths.iter().any(|(_, scale)| matches!(scale, Scale::Moving { .. })));
     }
 
     /// Every pipeline there is is precompiled in the background, filling in
@@ -2542,7 +2792,7 @@ mod tests {
         precompiling.join().unwrap();
         assert!(renderer.pipelines.get(Variant::of(relief)) == own);
         let every: HashSet<_> = Variant::all().collect();
-        assert_eq!(every.len(), 20);
+        assert_eq!(every.len(), 40);
         assert_eq!(built(&renderer), every);
         let mut drawn = HashSet::new();
         for (name, base) in &states {
@@ -2559,11 +2809,7 @@ mod tests {
             }
         }
         for scaled in [false, true] {
-            assert!(
-                drawn
-                    .iter()
-                    .any(|v| matches!(v.path, Loop::Perturbed { scaled: s, .. } if s == scaled))
-            );
+            assert!(drawn.iter().any(|v| reads_exponents(v) == Some(scaled)));
         }
         assert_eq!(built(&renderer), every, "none was built besides");
     }

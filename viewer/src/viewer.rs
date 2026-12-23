@@ -191,7 +191,7 @@ impl Viewer {
     /// flight handed over. A page flies elsewhere: see [`crate::Page::prepare`].
     pub fn advance_flight(&mut self) {
         if let Some(flight) = &mut self.flight
-            && !flight.route.advance(&mut self.mandelbrot)
+            && !flight.advance(self.spawn, &mut self.mandelbrot)
         {
             self.flight = None;
         }
@@ -850,9 +850,11 @@ impl Viewer {
     /// job's reference is checked against the view as it is by then, so one
     /// the view has moved away from starts the next.
     ///
-    /// The flight waits instead. Its frames are the benchmark, and each is to
-    /// be drawn with the reference its view gets, however long that takes —
-    /// not with whichever one happened to be ready.
+    /// The flight's frames are the benchmark, and each is to be drawn with the
+    /// reference its view gets, not with whichever one happened to be ready. Its
+    /// steps come with theirs, flown ahead on a thread of its own
+    /// ([`Flight`]), so there is nothing left to find here but for a window
+    /// that has changed size since: that waits.
     fn update_reference(&mut self) {
         self.take_reference();
         if self.flight.is_some() {

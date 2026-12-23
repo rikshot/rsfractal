@@ -18,9 +18,9 @@ use std::time::Duration;
 use rsfractal_gpu::{FractalResources, FrameContent, wgpu};
 use rsfractal_mandelbrot::antialias::Refinement;
 use rsfractal_mandelbrot::cancel::{Cancel, Cancelled};
-use rsfractal_mandelbrot::flight;
 use rsfractal_mandelbrot::mandelbrot::{Mandelbrot, PIXEL_CENTRE};
 
+use crate::flight::Step;
 use crate::viewer::{FrameKey, Screen, Viewer};
 use crate::work::{Spawn, Work, finished};
 
@@ -51,14 +51,6 @@ pub enum Canvas<'a> {
     Gpu(&'a wgpu::Device, &'a wgpu::Queue, &'a mut FractalResources),
     /// No GPU: the CPU draws every frame, and egui shows it.
     Texture(&'a egui::Context),
-}
-
-/// A step of the flight, and the view it led to, its reference found.
-struct Step {
-    route: flight::Flight,
-    view: Mandelbrot,
-    /// Whether it flies on.
-    alive: bool,
 }
 
 /// A frame drawn by the CPU, or the next subframe of one. Cancelled, it is drawn
@@ -111,11 +103,10 @@ impl Page {
         }
         let viewer = &mut self.viewer;
         if let (Some(flight), None) = (&viewer.flight, &self.step) {
-            self.step = Some(Step::start(
-                viewer.spawn,
-                flight.route.clone(),
-                viewer.mandelbrot.clone(),
-            ));
+            let (route, view) = (flight.route.clone(), viewer.mandelbrot.clone());
+            let cancel = Cancel::new();
+            let stop = cancel.clone();
+            self.step = Some(Work::start(viewer.spawn, cancel, move || Step::fly(route, view, &stop)));
         }
 
         if let (true, Canvas::Gpu(device, queue, resources)) = (viewer.gpu_rendering, &mut canvas) {
@@ -177,11 +168,7 @@ impl Page {
         let Some(flight) = viewer.flight.as_mut().filter(|_| !cancel.is_cancelled()) else {
             return;
         };
-        viewer.mandelbrot.follow(&step.view);
-        viewer.mandelbrot.update_high_precision_position();
-        if let Some(reference) = step.view.reference_update() {
-            viewer.mandelbrot.adopt_reference(reference);
-        }
+        step.lead(&mut viewer.mandelbrot);
         flight.route = step.route;
         if !step.alive {
             viewer.flight = None;
@@ -256,20 +243,6 @@ impl Page {
     }
 }
 
-impl Step {
-    fn start(spawn: Spawn, mut route: flight::Flight, mut view: Mandelbrot) -> Work<Self> {
-        let cancel = Cancel::new();
-        let stop = cancel.clone();
-        Work::start(spawn, cancel, move || {
-            let alive = route.advance_cancellable(&mut view, Some(&stop)).unwrap_or(false);
-            // Cancelled, the step is not taken up.
-            let _ = view.update_perturbation_state_cancellable(Some(&stop));
-            view.stripe_table();
-            Self { route, view, alive }
-        })
-    }
-}
-
 impl Render {
     /// Draws the frame, or the subframe that makes it `samples`, elsewhere.
     fn start(mut self, spawn: Spawn) -> Work<Self> {
@@ -302,6 +275,7 @@ mod tests {
     use crate::work::thread;
     use rsfractal_gpu::testing::{gpu, gpu_binding_at_most, in_the_bulb, seahorse};
     use rsfractal_gpu::{FRACTAL_FORMAT, MandelbrotRenderer, read_back};
+    use rsfractal_mandelbrot::flight;
     use rsfractal_mandelbrot::histogram::HistogramMode;
     use rsfractal_mandelbrot::mandelbrot::{Coloring, Mapping};
     use std::time::Instant;

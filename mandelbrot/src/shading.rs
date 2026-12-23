@@ -158,6 +158,9 @@ impl Dzdc {
 pub(crate) trait Track: Copy + Default {
     /// Whether this carries anything: the loops skip what would feed it.
     const ON: bool;
+    /// Starts it at `v·2^e`, `e` not below zero: where a frame's
+    /// [`crate::series::Series`] lands.
+    fn start(&mut self, v: [f32; 2], e: i32);
     fn at(&mut self, z: [f32; 2]);
     fn at_scaled(&mut self, twice_z: [f32; 2], exponent: i32);
     fn step(&mut self);
@@ -171,6 +174,7 @@ pub(crate) trait Track: Copy + Default {
 
 impl Track for () {
     const ON: bool = false;
+    fn start(&mut self, _: [f32; 2], _: i32) {}
     fn at(&mut self, _: [f32; 2]) {}
     fn at_scaled(&mut self, _: [f32; 2], _: i32) {}
     fn step(&mut self) {}
@@ -183,6 +187,12 @@ impl Track for () {
 
 impl Track for Dzdc {
     const ON: bool = true;
+
+    #[inline(always)]
+    fn start(&mut self, v: [f32; 2], e: i32) {
+        (self.v, self.e, self.one) = (v, e, unit(e));
+        self.normalise();
+    }
 
     /// Records `z` for the next step.
     #[inline(always)]

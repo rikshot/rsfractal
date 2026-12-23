@@ -11,6 +11,7 @@ pub mod mandelbrot;
 pub mod nucleus;
 pub mod palette;
 pub mod perturbation;
+pub mod series;
 pub mod shading;
 pub mod stripes;
 #[cfg(test)]

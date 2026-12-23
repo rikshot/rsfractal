@@ -82,6 +82,7 @@ fn main() {
                         max_iterations,
                         bailout,
                         &mut (),
+                        None,
                     )
                     .1
                 })
@@ -147,7 +148,7 @@ fn main() {
                 exact.push((at.m, at.w, at.k))
             });
             let mut passes = Passes::default();
-            let (_, n_end) = iterate_tallied(&orbit, d, k0, max_iterations, bailout, &mut passes);
+            let (_, n_end) = iterate_tallied(&orbit, d, k0, max_iterations, bailout, &mut passes, None);
             println!(
                 "  trace pixel {index}: exact f64 around the same orbit {} production {n_end}, {} passes",
                 exact.len(),

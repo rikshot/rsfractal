@@ -34,18 +34,26 @@ fn main() {
             .into_par_iter()
             .map(|index| {
                 let (x, y) = pixel_centre(index, m.width);
-                tally_perturbation(orbit, basis.at(x, y), basis.scale_exponent, m.max_iterations, m.bailout)
+                tally_perturbation(
+                    orbit,
+                    basis.at(x, y),
+                    basis.scale_exponent,
+                    m.max_iterations,
+                    m.bailout,
+                    basis.start.as_ref(),
+                )
             })
             .reduce(LoopTally::default, |a, b| a.merge(&b));
         let per = |count: u64| count as f64 / tally.pixels as f64;
         let runs: u64 = tally.runs.iter().sum();
         let covered: u64 = tally.runs.iter().enumerate().map(|(j, &n)| n << j).sum();
         println!(
-            "{name}: table {} levels, orbit {}; per pixel: {:.1} iterations, {:.1} passes, {:.1} lookups, \
+            "{name}: table {} levels, orbit {}; per pixel: {:.1} iterations, {} of them its head start, {:.1} passes, {:.1} lookups, \
              {:.2} runs covering {:.1} iterations, {:.2} rebases, {:.3} rescaled ({:.3} for d out of range)",
             orbit.bla.levels(),
             orbit.values.len(),
             per(tally.iterations),
+            basis.start.map_or(0, |start| start.skip),
             per(tally.passes),
             per(tally.lookups),
             per(runs),

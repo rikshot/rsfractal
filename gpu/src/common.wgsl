@@ -116,7 +116,7 @@ fn wrap(x: f32) -> f32 {
 
 // ---------------------------------------------------------------------------
 // Shading from dz/dc: mandelbrot/src/shading.rs, operation for operation. The
-// loops carry it only in their *_shaded entry points.
+// loops carry it only where SHADED (pixels.wgsl).
 
 // ShadingParams' scale and bias, all the loops need of the shading: what
 // turns the distance estimate into pixels. The light is the colour pass's.
@@ -196,6 +196,44 @@ fn dz_run(d: Dzdc, a: vec2f, b: vec2f, exponent: i32) -> Dzdc {
         }
     }
     return dz_normalise(r);
+}
+
+// a * b with both products flushed, as cmul_flushed in float.rs has it.
+fn cmul(a: vec2f, b: vec2f) -> vec2f {
+    return vec2f(fma(a.x, b.x, -(a.y * b.y)), fma(a.x, b.y, a.y * b.x));
+}
+
+// ldexp, zero once it would be subnormal, for e <= 2.
+fn lowered(v: f32, e: i32) -> f32 {
+    return select(ldexp(v, max(e, -149)), 0.0, e < -149);
+}
+
+// dz/dc <- A 2z dz/dc + B across a row of the LA table, A over 2^ae, B over
+// 2^be and 2z = t * 2^te: the two terms summed on the larger one's scale.
+fn dz_row(d: Dzdc, a: vec2f, ae: i32, b: vec2f, be: i32, t: vec2f, te: i32) -> Dzdc {
+    let term = cmul(cmul(a, t), d.v);
+    let term_e = ae + te + d.e;
+    let term_size = max(abs(term.x), abs(term.y));
+    let b_size = max(abs(b.x), abs(b.y));
+    if term_size == 0.0 && b_size == 0.0 {
+        return dz_new();
+    }
+    var top = -2147483647;
+    if term_size > 0.0 {
+        top = exponent_of(term_size) + term_e;
+    }
+    if b_size > 0.0 {
+        top = max(top, exponent_of(b_size) + be);
+    }
+    let v = vec2f(
+        lowered(term.x, term_e - top) + lowered(b.x, be - top),
+        lowered(term.y, term_e - top) + lowered(b.y, be - top),
+    );
+    if top >= 0 {
+        return dz_normalise(Dzdc(v, top, dz_unit(top)));
+    }
+    let scale = max(top, -149);
+    return dz_normalise(Dzdc(vec2f(ldexp(v.x, scale), ldexp(v.y, scale)), 0, 1.0));
 }
 
 // log2 of the distance estimate 2|z| ln|z| / |dz/dc|, in pixels. No plain add

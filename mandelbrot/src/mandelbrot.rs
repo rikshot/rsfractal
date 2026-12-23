@@ -19,10 +19,11 @@ use crate::la::LaTable;
 use crate::nucleus::{ball_period, nucleus};
 use crate::palette::{self, Palette};
 use crate::perturbation::{
-    DetailIterations, ReferenceOrbit, complex_from_f64, compute_orbit, compute_periodic_orbit, detail_iterations_f64,
-    iterate_carrying, needs_perturbation, required_precision_bits, scale_exponent_for, tally_perturbation,
-    test_orbit_f64, test_orbit_hp_cancellable, to_f64_parts,
+    DetailIterations, LoopTally, ReferenceOrbit, complex_from_f64, compute_orbit, compute_periodic_orbit,
+    detail_iterations_f64, fixed_scale, iterate_carrying, iterate_tallied, needs_perturbation, required_precision_bits,
+    scale_exponent_for, tally_perturbation, tally_perturbation_linear, test_orbit_f64, to_f64_parts,
 };
+use crate::series::Series;
 use crate::shading::{Dzdc, Shading, ShadingParams, Track};
 use crate::stripes::{self, Stripe, StripeFrame, StripeTable, Stripes};
 use crate::vector::Vector;
@@ -268,6 +269,9 @@ pub struct PerturbationBasis {
     pub d_step_y: [f32; 2],
     pub d_origin: [f32; 2],
     pub scale_exponent: i32,
+    /// The iterations all its pixels make alike, made: where both loops start.
+    /// `None` with stripes on, whose sums take every iteration.
+    pub start: Option<Series>,
 }
 
 impl PerturbationBasis {
@@ -296,6 +300,7 @@ pub(crate) enum Sampler<'a> {
 /// both: the plain loop, which runs whenever the flag is off, lost what
 /// `unpaired` wins it (`tools/loop_lanes.sh` read 20 lane shuffles, not 5).
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn iterate_linear<D: Track, S: Stripe>(
     orbit: &ReferenceOrbit,
     d: [f32; 2],
@@ -304,6 +309,7 @@ fn iterate_linear<D: Track, S: Stripe>(
     bailout: f32,
     carried: (&mut D, &mut S),
     table: &LaTable,
+    start: Option<&Series>,
 ) -> (f32, usize) {
     iterate_carrying(
         orbit,
@@ -314,6 +320,7 @@ fn iterate_linear<D: Track, S: Stripe>(
         &mut (),
         carried,
         table,
+        start,
     )
 }
 
@@ -329,10 +336,19 @@ pub fn pixel_centre(index: usize, width: usize) -> (f32, f32) {
 pub const PIXEL_CENTRE: (f64, f64) = (0.0, 0.0);
 
 /// The share of a sample's iterations a reference's table has to cover with
-/// runs to be kept: see [`Mandelbrot::weigh_table`].
+/// runs to be kept, in a view whose scale has to follow the correction: see
+/// [`Mandelbrot::weigh_tables`].
 const TABLE_PAYS: f64 = 0.4;
 
-/// The side of the grid of pixels [`Mandelbrot::weigh_table`] samples.
+/// How many exact steps a pass over the table costs, in a view drawn on one
+/// scale.
+const TABLE_COST: u64 = 3;
+
+/// How many times fewer passes the LA rows have to make of a sample to be
+/// taken.
+const ROWS_PAY: u64 = 2;
+
+/// The side of the grid of pixels [`Mandelbrot::weigh_tables`] samples.
 const TABLE_SAMPLE: usize = 4;
 
 /// What [`Mandelbrot::escape_frame`] holds for a pixel drawn black: one that
@@ -397,13 +413,12 @@ pub struct Mandelbrot {
     /// Stripe-average colouring, off unless asked for: see [`stripes`]. With
     /// the shading too, the stripes choose the colour it shades.
     pub stripes: Stripes,
-    /// Whether the CPU's perturbation loop takes rows of the reference's LA
-    /// table ([`crate::la`]) where one is longer than the BLA's run: beside a
-    /// deep minibrot a row covers a period, which the runs take a few dozen
-    /// passes over. Off by default, and out of a dump while off: the GPU does
-    /// not take rows yet, so with it on the two renderers differ. Not with
-    /// stripes on.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    /// Whether the perturbation loops take rows of the reference's LA table
+    /// ([`crate::la`]) where those pay: beside a deep minibrot a row covers a
+    /// period, which the BLA's runs take a few dozen passes over. On by
+    /// default, and out of a dump while on. Never with stripes on. See
+    /// [`Self::linear_table`].
+    #[serde(skip_serializing_if = "Clone::clone")]
     pub linear_approximation: bool,
     /// Whether a still view is anti-aliased: drawn again as [`Self::samples`]
     /// jittered subframes and averaged, see [`crate::antialias`]. On by
@@ -948,6 +963,15 @@ impl Mandelbrot {
             .map(|reference| &reference.orbit)
     }
 
+    /// The LA table whose rows both renderers take in this view, if they do:
+    /// where [`Self::weigh_tables`] found them to pay, and no stripes are
+    /// summed, which have constants only for the BLA's runs.
+    pub fn linear_table(&self) -> Option<&LaTable> {
+        self.active_orbit()
+            .filter(|orbit| self.linear_approximation && !self.stripes.enabled && orbit.rows_pay)
+            .map(|orbit| orbit.la_table())
+    }
+
     /// Whether the view is drawn by perturbation.
     pub fn perturbation_active(&self) -> bool {
         self.perturbation_active
@@ -1015,10 +1039,8 @@ impl Mandelbrot {
             }
             Sampler::Perturbed(orbit, basis) => {
                 let mut dz = D::default();
-                let (d, k) = (basis.at(x, y), basis.scale_exponent);
-                let table = (self.linear_approximation && !S::ON)
-                    .then(|| orbit.la_table())
-                    .filter(|table| !table.rows.is_empty());
+                let (d, k, start) = (basis.at(x, y), basis.scale_exponent, basis.start.as_ref());
+                let table = self.linear_table().filter(|_| !S::ON);
                 let (norm_sq, iterations) = if let Some(table) = table {
                     iterate_linear(
                         orbit,
@@ -1028,10 +1050,21 @@ impl Mandelbrot {
                         self.bailout,
                         (&mut dz, stripes),
                         table,
+                        start,
                     )
                 } else {
                     let carried = (&mut dz, stripes);
-                    iterate_carrying(orbit, d, k, self.max_iterations, self.bailout, &mut (), carried, ())
+                    iterate_carrying(
+                        orbit,
+                        d,
+                        k,
+                        self.max_iterations,
+                        self.bailout,
+                        &mut (),
+                        carried,
+                        (),
+                        start,
+                    )
                 };
                 (norm_sq, iterations, dz)
             }
@@ -2071,7 +2104,7 @@ impl Mandelbrot {
         reference.offset = offset;
         if let Upkeep::Table(max_delta) = upkeep {
             reference.orbit = Arc::new(reference.orbit.with_bla(max_delta));
-            self.weigh_table();
+            self.weigh_tables();
         }
         true
     }
@@ -2147,11 +2180,28 @@ impl Mandelbrot {
         let unscale = (2.0f64).powi(-scale_exponent);
         let narrow = |(re, im): (f64, f64)| [(re * unscale) as f32, (im * unscale) as f32];
 
+        // The furthest pixel's `|d|`, a corner's, and a pixel more: a subframe's
+        // jitter moves them by half of one.
+        let (across, down) = (viewport_width + 1.0, viewport_height + 1.0);
+        let reach = [(-1.0, -1.0), (across, -1.0), (-1.0, down), (across, down)]
+            .map(|(x, y)| {
+                let at = |origin: f64, step_x: f64, step_y: f64| origin + x * step_x + y * step_y;
+                at(origin.0, step_x.0, step_y.0).hypot(at(origin.1, step_x.1, step_y.1)) * unscale
+            })
+            .into_iter()
+            .fold(0.0, f64::max);
+        let start = self
+            .reference
+            .as_ref()
+            .filter(|_| !self.stripes.enabled)
+            .and_then(|reference| reference.orbit.series(scale_exponent, reach, self.max_iterations));
+
         PerturbationBasis {
             d_step_x: narrow(step_x),
             d_step_y: narrow(step_y),
             d_origin: narrow(origin),
             scale_exponent,
+            start,
         }
     }
 
@@ -2200,46 +2250,67 @@ impl Mandelbrot {
         if reference.orbit.bla.max_delta != max_delta {
             reference.orbit = Arc::new(reference.orbit.with_bla(max_delta));
         }
-        self.weigh_table();
+        self.weigh_tables();
         Ok(())
     }
 
-    /// Drops the reference's table where a sample of the view's pixels finds
-    /// its runs covering under [`TABLE_PAYS`] of their iterations. Every
-    /// other pass looks a run up, and a lookup that finds none is pure cost:
-    /// on the benchmark flight at 1040x720, where the sample's runs covered
-    /// 6%, 7% and 27% of frames 500, 750 and 1000, the GPU drew them 16%, 15%
-    /// and 9% faster with no table at all, though frame 1000 then took a
-    /// third more passes. Above the threshold the table pays, and fast: at
-    /// 53% (`deep10`) dropping it cost 8%, at 56% (frame 1250) 35%, at 58%
-    /// (`deep20_i`) twice the time.
+    /// Decides what the loops skip iterations with around the reference, from a
+    /// sample of the view's pixels: its table, or none, and the rows of its LA
+    /// table besides.
     ///
-    /// Decided here, once a reference, so both loops draw from the one
-    /// table, or none, and stay exact with each other. Without one every step
-    /// is exact, which is no less accurate.
-    fn weigh_table(&mut self) {
+    /// A pass over the table costs the GPU several exact steps: it looks a run
+    /// up, its scale may move, and neighbours it would draw together take runs
+    /// of different lengths. In a view drawn on one scale
+    /// ([`fixed_scale`](crate::perturbation::fixed_scale)) a step alone is so
+    /// cheap that the table has to save [`TABLE_COST`] of them a pass: `deep10`,
+    /// where its runs cover 53% of the iterations, draws in half the time
+    /// without it. Not around a reference inside the set, though: some pixels are
+    /// then inside too, and the few by the edge of their component, which no
+    /// sample need hold, run for tens of thousands of iterations before they
+    /// settle. The frame lasts as long as they do, and the table takes them
+    /// there in a fifth of the passes. Past that depth it is looked up only until a correction
+    /// outgrows it, and there it pays from [`TABLE_PAYS`] of the iterations on.
+    /// A shallower view's runs cover a few percent, and are dropped.
+    ///
+    /// The LA rows cost about what a run does, and are taken where they make
+    /// [`ROWS_PAY`] times fewer passes of the sample, as beside a minibrot.
+    ///
+    /// Decided here, once a reference, so both loops skip alike, and stay exact
+    /// with each other. Without a table every step is exact, which is no less
+    /// accurate.
+    fn weigh_tables(&mut self) {
         let basis = self.perturbation_basis(TABLE_SAMPLE as f64, TABLE_SAMPLE as f64);
         let orbit = self.reference_mut().orbit.clone();
         if orbit.bla.levels() == 0 {
             return;
         }
-        let (iterations, covered) = (0..TABLE_SAMPLE * TABLE_SAMPLE)
-            .into_par_iter()
-            .map(|index| {
-                let (x, y) = pixel_centre(index, TABLE_SAMPLE);
-                let tally = tally_perturbation(
-                    &orbit,
-                    basis.at(x, y),
-                    basis.scale_exponent,
-                    self.max_iterations,
-                    self.bailout,
-                );
-                let covered: u64 = tally.runs.iter().enumerate().map(|(j, runs)| runs << j).sum();
-                (tally.iterations, covered)
-            })
-            .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
-        if (covered as f64) < TABLE_PAYS * iterations as f64 {
+        let (k, budget, bailout) = (basis.scale_exponent, self.max_iterations, self.bailout);
+        let sample = |tally: &(dyn Fn([f32; 2]) -> LoopTally + Sync)| {
+            (0..TABLE_SAMPLE * TABLE_SAMPLE)
+                .into_par_iter()
+                .map(|index| {
+                    let (x, y) = pixel_centre(index, TABLE_SAMPLE);
+                    tally(basis.at(x, y))
+                })
+                .reduce(LoopTally::default, |a, b| a.merge(&b))
+        };
+        let runs = sample(&|d| tally_perturbation(&orbit, d, k, budget, bailout, basis.start.as_ref()));
+        let rows_pay = !orbit.la_table().rows.is_empty() && {
+            let rows = sample(&|d| tally_perturbation_linear(&orbit, d, k, budget, bailout, basis.start.as_ref()).2);
+            ROWS_PAY * rows.passes <= runs.passes
+        };
+        let covered = runs.made() - (runs.passes - runs.runs.iter().sum::<u64>());
+        let table_pays = if orbit.never_escapes() {
+            true
+        } else if fixed_scale(k, bailout) {
+            TABLE_COST * runs.passes <= runs.made()
+        } else {
+            covered as f64 >= TABLE_PAYS * runs.made() as f64
+        };
+        if !(table_pays || rows_pay) {
             self.reference_mut().orbit = Arc::new(orbit.without_bla());
+        } else if rows_pay {
+            self.reference_mut().orbit = Arc::new(orbit.with_rows());
         }
     }
 
@@ -2330,9 +2401,9 @@ impl Mandelbrot {
 
     /// Picks a reference for the view and computes its orbit. Starts from the
     /// centre, then tests a grid of candidates across the frame — in f64 while
-    /// the view is shallow enough for f64 to tell them apart, then in high
-    /// precision — keeping the longest-lived and stopping at the first that
-    /// never escapes.
+    /// the view is shallow enough for f64 to tell them apart, then by
+    /// perturbation around the centre's own orbit — keeping the longest-lived
+    /// and stopping at the first that never escapes.
     fn find_and_compute_reference(&mut self, cancel: Option<&Cancel>) -> Result<(), Cancelled> {
         let hp = self.search_centre();
         let precision = hp.precision();
@@ -2387,38 +2458,55 @@ impl Mandelbrot {
             won = Won::F64(center_re + best.1.0, center_im + best.1.1);
         }
 
-        // HP search: test candidates with arbitrary precision when f64 is unreliable.
-        // More expensive but correctly identifies interior points at any zoom depth.
+        // Where f64 cannot tell the candidates apart, perturbation can, at any
+        // depth: they are pixels of the view, and how long one lives is what the
+        // loops work out for every pixel, around the centre's orbit here. That
+        // takes one orbit in high precision, and the winner's another, where
+        // testing all eighty in it took 300 ms at 1e-240, every second or so of
+        // the benchmark flight.
         if best.0 < max_iterations {
+            let centre = match center_orbit.take() {
+                Some(orbit) => orbit,
+                None => compute_orbit(&hp, max_iterations, bailout, cancel)?,
+            };
+            if centre.never_escapes() {
+                return self.set_reference(centre, Some(Won::Centre), cancel);
+            }
+            if centre.escape_iteration() >= best.0 {
+                best = (centre.escape_iteration(), (0.0, 0.0));
+            }
             let candidates = grid(
                 &[-0.8, -0.6, -0.4, -0.2, 0.0, 0.2, 0.4, 0.6, 0.8],
                 (self.zoom.x, self.zoom.y),
             );
-            // The offset is only a candidate position, so f64 carries it fine;
-            // what needs the precision is the centre it is added to. Building
-            // the candidate from the f64 offset the search reports also means
-            // the point tested here is exactly the point the reference is built
-            // at below.
+            let k = scale_exponent_for(self.zoom.x.max(self.zoom.y)).clamp(-1020, 1020);
+            let unscale = (2.0f64).powi(-k);
+            let reach = self.zoom.x.hypot(self.zoom.y) * unscale;
+            let start = centre.series(k, reach, max_iterations);
             best = longest_lived(&candidates, best, max_iterations, cancel, |(re, im)| {
-                test_orbit_hp_cancellable(
-                    &(&hp + complex_from_f64(re, im, precision)),
-                    max_iterations,
-                    bailout,
-                    cancel,
-                )
+                let d = [(re * unscale) as f32, (im * unscale) as f32];
+                Ok(iterate_tallied(&centre, d, k, max_iterations, bailout, &mut (), start.as_ref()).1)
             })?;
             if best.0 >= max_iterations {
                 won = Won::Hp;
             }
+            center_orbit = Some(centre);
         }
 
         let (_, offset) = best;
         let orbit = match center_orbit {
             // Nothing beat the centre, whose orbit is already in hand.
             Some(orbit) if offset == (0.0, 0.0) => orbit,
-            _ => {
+            centre => {
                 let point = &hp + complex_from_f64(offset.0, offset.1, precision);
-                compute_orbit(&point, max_iterations, bailout, cancel)?
+                let orbit = compute_orbit(&point, max_iterations, bailout, cancel)?;
+                if matches!(won, Won::Hp) && !orbit.never_escapes() {
+                    // It only seemed to, to f32's rounding.
+                    won = Won::Longest;
+                }
+                centre
+                    .filter(|centre| centre.escape_iteration() > orbit.escape_iteration())
+                    .unwrap_or(orbit)
             }
         };
         self.set_reference(orbit, Some(won), cancel)
@@ -2784,7 +2872,7 @@ impl Default for Mandelbrot {
             reverse: false,
             shading: Shading::default(),
             stripes: Stripes::default(),
-            linear_approximation: false,
+            linear_approximation: true,
             antialiasing: true,
             samples: crate::antialias::DEFAULT_SAMPLES,
             selected_palette: palette::DEFAULT,
@@ -3615,10 +3703,12 @@ mod tests {
             m.update_perturbation_state();
             m.active_orbit().unwrap().bla.levels()
         };
-        // Beside the period-3 nucleus every pixel runs the whole budget, and
-        // runs cover 6% of it; at 1e-45 they cover 81%.
-        assert_eq!(levels("deep_interior"), 0);
-        assert!(levels("deep45_i") > 0);
+        // Past the frame's head start the corrections have outgrown nearly every
+        // run; but beside a minibrot each period takes them back under, and
+        // around a reference inside the set it is kept for the pixels inside.
+        assert_eq!(levels("deep45_i"), 0);
+        assert!(levels("deep_interior") > 0);
+        assert!(levels("minibrot60") > 0);
     }
 
     #[test]
@@ -4458,6 +4548,7 @@ mod tests {
                     &mut (),
                     (&mut dz, &mut ()),
                     (),
+                    None,
                 );
                 (norm_sq, n, dz)
             };

@@ -2,6 +2,8 @@
 //! and re-rendering a debug dump — the mode the binary runs in when it is
 //! given a dump to render.
 
+use std::io::Write;
+
 use anyhow::{Context, Result};
 use rsfractal_gpu::device::request_device;
 use rsfractal_gpu::{GpuTimer, MandelbrotRenderer, texture, wgpu};
@@ -159,7 +161,7 @@ pub(crate) fn screen(width: u32, height: u32) -> egui_wgpu::ScreenDescriptor {
     }
 }
 
-/// `rsfractal-gui --flight [frames] [width] [height] [--skip F]`: flies the
+/// `rsfractal-gui --flight [frames] [width] [height] [--skip F] [--log FILE]`: flies the
 /// benchmark with no window, each frame the GUI's own — panel, flight,
 /// perturbation update, GPU upload and draw — into an offscreen target of a
 /// window's size, and waits for the GPU before the next. Every hundred frames
@@ -174,14 +176,24 @@ pub(crate) fn screen(width: u32, height: u32) -> egui_wgpu::ScreenDescriptor {
 /// there costs about the larger. The first `F` frames (default 0) are flown
 /// without being drawn, to time a deep stretch sooner: the route depends on the
 /// frame number alone, so the frames drawn are the ones a whole flight draws.
+/// `--log` writes every frame's times to `FILE` as comma-separated values, with
+/// what its view was drawn with, to find the ones that dip.
 pub(crate) fn fly(args: &[String]) -> Result<()> {
     let mut numbers = Vec::new();
     let mut skip = 0;
+    let mut log = None;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         let number = |s: &String| -> Result<u32> { s.parse().with_context(|| format!("reading {s:?} as a number")) };
         match arg.as_str() {
             "--skip" => skip = number(args.next().context("--skip needs a number")?)?,
+            "--log" => {
+                let path = args.next().context("--log needs a file")?;
+                let file = std::fs::File::create(path).with_context(|| format!("creating {path}"))?;
+                let mut file = std::io::BufWriter::new(file);
+                writeln!(file, "frame,seconds,cpu_ms,gpu_ms,zoom,budget,orbit,skipped,table,rows")?;
+                log = Some(file);
+            }
             _ => numbers.push(number(arg)?),
         }
     }
@@ -218,8 +230,8 @@ pub(crate) fn fly(args: &[String]) -> Result<()> {
         }
     }
 
-    let start = std::time::Instant::now();
-    let (mut last, mut last_frame) = (start, 0);
+    let start_of_flight = std::time::Instant::now();
+    let (mut last, mut last_frame) = (start_of_flight, 0);
     let (mut cpu, mut gpu) = (Vec::new(), Vec::new());
     for frame in 1..=frames {
         let begun = std::time::Instant::now();
@@ -237,12 +249,32 @@ pub(crate) fn fly(args: &[String]) -> Result<()> {
             Some(timer) => gpu.extend(timer.read(&device, &queue)),
             None => gpu.push(submitted.elapsed()),
         }
+        if let Some(log) = &mut log {
+            let view = &shell.viewer.mandelbrot;
+            let ms = |times: &[std::time::Duration]| times.last().map_or(0.0, |time| time.as_secs_f64() * 1e3);
+            let (orbit, size) = (view.active_orbit(), (view.width as f64, view.height as f64));
+            let start = orbit.and_then(|_| view.perturbation_basis(size.0, size.1).start);
+            writeln!(
+                log,
+                "{},{:.3},{:.3},{:.3},{:e},{},{},{},{},{}",
+                frame + skip,
+                start_of_flight.elapsed().as_secs_f64(),
+                ms(&cpu),
+                ms(&gpu),
+                view.zoom.x,
+                view.max_iterations,
+                orbit.map_or(0, |orbit| orbit.values.len()),
+                start.map_or(0, |start| start.skip),
+                orbit.map_or(0, |orbit| orbit.bla.levels()),
+                view.linear_table().is_some() as u8,
+            )?;
+        }
         if frame % 100 == 0 || frame == frames || shell.viewer.flight.is_none() {
             let now = std::time::Instant::now();
             eprintln!(
                 "frame {:6} {:8.1}s  {:6.1} frames/s  zoom {:9.2e}  iterations {:8}  cpu {:7.2} ms  gpu {:7.2} ms",
                 frame + skip,
-                now.duration_since(start).as_secs_f64(),
+                now.duration_since(start_of_flight).as_secs_f64(),
                 (frame - last_frame) as f64 / now.duration_since(last).as_secs_f64(),
                 shell.viewer.mandelbrot.zoom.x,
                 shell.viewer.mandelbrot.max_iterations,

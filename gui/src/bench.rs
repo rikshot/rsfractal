@@ -11,7 +11,7 @@
 //! `--recolour`, so is the colour pass alone, which is what a change of
 //! colours costs: the frame's planes are kept and coloured again.
 //!
-//! Times come from timestamp queries around the fractal's render pass where the
+//! Times come from timestamp queries around the fractal's passes where the
 //! adapter has them, and otherwise from the wall time between submitting a
 //! frame and the queue going idle, which includes the submission's overhead.
 //! `tools/ab_gpu.py` runs two builds alternately and compares their medians:

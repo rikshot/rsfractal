@@ -63,8 +63,14 @@ fn main() {
             .into_par_iter()
             .map(|index| {
                 let (x, y) = pixel_centre(index, m.width);
-                let tally =
-                    tally_perturbation(orbit, basis.at(x, y), basis.scale_exponent, m.max_iterations, m.bailout);
+                let tally = tally_perturbation(
+                    orbit,
+                    basis.at(x, y),
+                    basis.scale_exponent,
+                    m.max_iterations,
+                    m.bailout,
+                    basis.start.as_ref(),
+                );
                 (tally.iterations, tally.passes)
             })
             .collect();

@@ -158,6 +158,7 @@ fn main() {
                         m.max_iterations,
                         m.bailout,
                         &mut recorder,
+                        None,
                     );
                     recorder.histograms.pixels += 1;
                     recorder

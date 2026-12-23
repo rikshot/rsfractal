@@ -1,4 +1,4 @@
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, TryLockError};
 
 use dashu::complex::CBig;
 use dashu::float::FBig;
@@ -8,6 +8,7 @@ use crate::fixed::HpComplex;
 
 use crate::float::{chebyshev, cmul_flushed, flush, fma, frexp_exponent, norm_sq, pow2};
 use crate::la::{Climb, LaOptions, LaTable, Linear, MIN_ROW, row_factor, size_of};
+use crate::series::{Landing, Landings, Series};
 use crate::shading::Track;
 use crate::stripes::{Stripe, StripeSetup, StripeTable};
 
@@ -99,9 +100,15 @@ pub struct ReferenceOrbit {
     /// asks and shared like the values it is derived from.
     detail_profile: Arc<OnceLock<DetailProfile>>,
     /// The linear approximation table ([`crate::la`]), built the first time a
-    /// loop asks for it — only a view with `linear_approximation` on does —
-    /// and shared like the values it is built from.
+    /// loop or the weighing of the tables asks for it, and shared like the
+    /// values it is built from.
     la: Arc<OnceLock<LaTable>>,
+    /// Whether its rows pay in the view the orbit is for: weighed with the
+    /// table, `Mandelbrot::weigh_tables`.
+    pub(crate) rows_pay: bool,
+    /// The last few series asked for ([`Self::series`]), and what for; and where
+    /// they land.
+    starts: Arc<Mutex<(Vec<Start>, Landings)>>,
     /// The last stripe table asked for, and the density and weight it is of:
     /// see [`Self::stripe_table`].
     stripes: Arc<Mutex<Option<StripesOf>>>,
@@ -113,6 +120,13 @@ pub struct ReferenceOrbit {
 /// A stripe table, behind the density and the bits of the weight `α` it was
 /// built for.
 type StripesOf = ((u32, u32), Arc<StripeTable>);
+
+/// What a series is worked out from beside the orbit: the view's scale, its
+/// reach, and the most iterations to skip.
+type StartKey = (i32, i32, usize);
+
+/// A series asked for, or that there is none.
+type Start = (StartKey, Option<Series>);
 
 /// How a reference orbit's computation ended.
 #[derive(Clone, Debug)]
@@ -216,6 +230,8 @@ impl ReferenceOrbit {
             bla: Arc::new(BlaTable::build(&[], 0.0)),
             detail_profile: Arc::default(),
             la: Arc::default(),
+            rows_pay: false,
+            starts: Arc::default(),
             stripes: Arc::default(),
             ended,
         }
@@ -278,8 +294,22 @@ impl ReferenceOrbit {
     fn with_table(&self, bla: BlaTable) -> Self {
         Self {
             bla: Arc::new(bla),
+            rows_pay: false,
             ..self.clone()
         }
+    }
+
+    /// The same orbit, whose LA rows pay beside its table.
+    pub(crate) fn with_rows(&self) -> Self {
+        Self {
+            rows_pay: true,
+            ..self.clone()
+        }
+    }
+
+    /// The LA table, where its rows pay in the view the orbit is for.
+    pub fn paying_rows(&self) -> Option<&LaTable> {
+        self.rows_pay.then(|| self.la_table())
     }
 
     /// How the computation ended, by name.
@@ -339,6 +369,48 @@ impl ReferenceOrbit {
             Ended::Cycled(period) | Ended::OnePeriod(period) if period < MIN_ROW => LaTable::default(),
             _ => LaTable::build(&self.values, &LaOptions::default()),
         })
+    }
+
+    /// The head start of a view of the scale `2^k0` whose pixels have `|d|` of
+    /// at most `reach`, at a budget of `max_iterations`: see [`Series`]. Worked
+    /// out for the next power of two past the reach, so a zoom needs a new one
+    /// only every so many frames, and kept: every subframe asks, and so do both
+    /// renderers.
+    pub(crate) fn series(&self, k0: i32, reach: f64, max_iterations: usize) -> Option<Series> {
+        if !(f64::MIN_POSITIVE..1e6).contains(&reach) {
+            return None;
+        }
+        let key = (k0, reach.log2().ceil() as i32, max_iterations.saturating_sub(1));
+        // Where f64 holds the reach itself.
+        if !(-1000..=100).contains(&(key.0 + key.1)) {
+            return None;
+        }
+        // Never waited for: the web page's own thread asks too, which may not
+        // block. Whoever finds it taken works the series out for itself, which
+        // comes to the same, and it is not held while one is worked out.
+        let kept = || match self.starts.try_lock() {
+            Ok(kept) => Some(kept),
+            Err(TryLockError::Poisoned(kept)) => Some(kept.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        };
+        let (k0, reach, limit) = key;
+        let mut from = None;
+        if let Some(kept) = kept() {
+            if let Some((_, series)) = kept.0.iter().find(|(of, _)| *of == key) {
+                return *series;
+            }
+            from = kept.1.nearest(k0 + reach, limit);
+        }
+        let landing = Landing::find(&self.values, k0 + reach, limit, self.bailout, from.as_ref());
+        let series = landing.map(|landing| Series::at(&landing, k0, reach));
+        if let Some(mut kept) = kept() {
+            landing.inspect(|&landing| kept.1.keep(landing));
+            if kept.0.len() >= 16 {
+                kept.0.remove(0);
+            }
+            kept.0.push((key, series));
+        }
+        series
     }
 
     /// The orbit's stripe table for `setup`, built once and kept: a frame asks
@@ -837,7 +909,7 @@ fn largest_coefficient(bla: &Bla) -> f64 {
 }
 
 /// `floor(log2 v)` for a positive normal f64, from its bits.
-fn exponent_f64(v: f64) -> i32 {
+pub(crate) fn exponent_f64(v: f64) -> i32 {
     ((v.to_bits() >> 52) & 0x7FF) as i32 - 1023
 }
 
@@ -1330,6 +1402,42 @@ const OUT_OF_RANGE: f32 = f32::MAX;
 /// be as large as the result's own rounding.
 const TINY: f32 = 1.0 / (1u64 << 56) as f32;
 
+/// Whether one scale `S = 2^(k/2)` holds all a pixel's loop computes inside
+/// f32's normal range, for a view whose own is `2^k` and a table with no run
+/// over an exponent: the GPU then draws it with the scale compiled in. The
+/// least is the square of a correction the size of a pixel's `δc`, `2^k` less
+/// the dozen bits a pixel is of the view, over `S²`; the greatest that of one
+/// as large as the reference's last value, which is past the bailout by a
+/// step, and so about its `|z|²`.
+pub fn fixed_scale(scale_exponent: i32, bailout: f32) -> bool {
+    scale_exponent >= -90 && 2.0 * (bailout.log2() + 1.0) - scale_exponent as f32 <= 126.0
+}
+
+/// The scale a correction is pinned to, in the views [`fixed_scale`] does not
+/// serve, once it has outgrown the table: `|δ|` of [`PIN_BITS`] or more. No
+/// run's radius is past `2^-23·|Z|`, so nearly none applies there, and what is
+/// left of the pixel, most of it on a deep flight's frames, is exact steps up
+/// to the escape. Both loops then take them alone, looking nothing up and
+/// moving no scale, which is what lets the GPU draw them as fast as a shallow
+/// view's. `2^-24` keeps every square in f32's range from where a correction is
+/// pinned to the bailout's own, up to [`PINNED_BAILOUT`].
+const PINNED: i32 = -24;
+const PIN_BITS: i32 = -22;
+
+/// The largest bailout corrections are pinned under: `2^38`.
+const PINNED_BAILOUT: f32 = (1u64 << 38) as f32;
+
+/// What [`TINY`] is while the scale is pinned: a step that leaves `|δ|` under
+/// `2^-24` is redone by [`rescaled_step`], on a scale of its own, since a `δc`
+/// too small for the pinned one could matter to it; and the pin is gone.
+const PINNED_LEAST: f32 = 1.0;
+
+/// Whether a correction of `w_sq = |w|²` on the scale `2^k` is to be pinned.
+#[inline(always)]
+fn outgrown(w_sq: f32, k: i32) -> bool {
+    (w_sq.to_bits() >> 23) as i32 - 127 + 2 * k >= 2 * PIN_BITS
+}
+
 /// One exact step, `δ' = 2·Z·δ + δ² + δc`, with every term carried as an f32
 /// mantissa and an exponent, and the result put on a scale of its own.
 ///
@@ -1475,6 +1583,15 @@ impl Contraction {
             peak: 0,
             // Nothing passes before there are two windows to compare with.
             last: [NO_PEAK; 2],
+        }
+    }
+
+    /// From iteration `n` on, where a frame's head start lands: the derivative
+    /// is then that from there, whose first window is the one `n` is in.
+    fn from(n: usize) -> Self {
+        Self {
+            next: CONTRACTION_START.max((n + 1).next_power_of_two()),
+            ..Self::new()
         }
     }
 
@@ -1773,6 +1890,8 @@ pub struct Pass {
     /// Whether `d` held `δc/S` exactly going in; a pass where it did not is
     /// always `rescaled`.
     pub d_holds: bool,
+    /// Whether the scale was pinned going in ([`PINNED`]).
+    pub pinned: bool,
     pub before: ([f32; 2], i32),
     pub after: ([f32; 2], i32),
     pub d: ([f32; 2], i32),
@@ -1810,6 +1929,20 @@ pub struct LoopTally {
     /// LA rows taken, and the iterations they covered; not among `runs`.
     pub rows: u64,
     pub row_iterations: u64,
+    /// Iterations the frame's head start made, in no pass.
+    pub skipped: u64,
+    /// Passes made with the scale pinned ([`PINNED`]).
+    pub pinned: u64,
+}
+
+impl LoopTally {
+    /// The iterations the passes made, where `iterations` counts a pixel that
+    /// settled inside the set, and stopped there, as the whole budget.
+    pub fn made(&self) -> u64 {
+        let covered: u64 = self.runs.iter().enumerate().map(|(j, runs)| runs << j).sum();
+        let steps = self.passes - self.runs.iter().sum::<u64>() - self.rows;
+        steps + covered + self.row_iterations
+    }
 }
 
 impl Tally for LoopTally {
@@ -1817,6 +1950,7 @@ impl Tally for LoopTally {
         self.passes += 1;
         self.rescaled += pass.rescaled as u64;
         self.out_of_range += !pass.d_holds as u64;
+        self.pinned += pass.pinned as u64;
         if pass.stride > 1 {
             self.runs[pass.stride.ilog2() as usize] += 1;
         }
@@ -1850,6 +1984,8 @@ impl LoopTally {
         self.rebases += other.rebases;
         self.rows += other.rows;
         self.row_iterations += other.row_iterations;
+        self.skipped += other.skipped;
+        self.pinned += other.pinned;
         for (mine, theirs) in self.runs.iter_mut().zip(&other.runs) {
             *mine += theirs;
         }
@@ -1864,24 +2000,27 @@ pub fn tally_perturbation(
     scale_exponent: i32,
     max_iterations: usize,
     bailout: f32,
+    start: Option<&Series>,
 ) -> LoopTally {
     let mut tally = LoopTally {
         pixels: 1,
         ..LoopTally::default()
     };
-    let (_, n) = iterate_tallied(orbit, d, scale_exponent, max_iterations, bailout, &mut tally);
+    let (_, n) = iterate_tallied(orbit, d, scale_exponent, max_iterations, bailout, &mut tally, start);
     tally.iterations = n as u64;
+    tally.skipped = start.map_or(0, |start| start.skip as u64);
     tally
 }
 
 /// [`tally_perturbation`] with the orbit's LA table ([`crate::la`]): what the
-/// loop does for a view with `linear_approximation` on.
+/// loop does where its rows pay.
 pub fn tally_perturbation_linear(
     orbit: &ReferenceOrbit,
     d: [f32; 2],
     scale_exponent: i32,
     max_iterations: usize,
     bailout: f32,
+    start: Option<&Series>,
 ) -> (f32, usize, LoopTally) {
     let mut tally = LoopTally {
         pixels: 1,
@@ -1896,8 +2035,10 @@ pub fn tally_perturbation_linear(
         &mut tally,
         (&mut (), &mut ()),
         orbit.la_table(),
+        start,
     );
     tally.iterations = n as u64;
+    tally.skipped = start.map_or(0, |start| start.skip as u64);
     (norm_sq, n, tally)
 }
 
@@ -1911,6 +2052,7 @@ pub fn iterate_tallied<T: Tally>(
     max_iterations: usize,
     bailout: f32,
     tally: &mut T,
+    start: Option<&Series>,
 ) -> (f32, usize) {
     iterate_carrying(
         orbit,
@@ -1921,6 +2063,7 @@ pub fn iterate_tallied<T: Tally>(
         tally,
         (&mut (), &mut ()),
         (),
+        start,
     )
 }
 
@@ -1960,6 +2103,7 @@ pub(crate) fn iterate_carrying<T: Tally, D: Track, S: Stripe, L: Linear>(
     tally: &mut T,
     (dz, stripes): (&mut D, &mut S),
     linear: L,
+    start: Option<&Series>,
 ) -> (f32, usize) {
     let values = &orbit.values;
     let bla = &*orbit.bla;
@@ -2011,6 +2155,10 @@ pub(crate) fn iterate_carrying<T: Tally, D: Track, S: Stripe, L: Linear>(
     let mut twice_z = ([0.0f32; 2], 0);
     // |w|², as the foot of each pass leaves it for the next one's lookup.
     let mut mag_sq = 0.0f32;
+    // Whether corrections are pinned to one scale once they outgrow the table,
+    // and whether this one is: see [`PINNED`].
+    let pins = (L::ON || bla.scaled() || !fixed_scale(k0, bailout)) && bailout <= PINNED_BAILOUT;
+    let mut pinned = false;
     // Whether to try the LA table's rows: not after a climb fails at its first
     // row, until the next rebase, as Imagina descends only — on the flight's
     // frames it held the failed climbs to one a rebase, from three to ten.
@@ -2018,6 +2166,42 @@ pub(crate) fn iterate_carrying<T: Tally, D: Track, S: Stripe, L: Linear>(
     // The next index a climb starts at, so the loop looks there only.
     let mut next_start = 0;
     let dc_size = size_of(d0, k0);
+
+    // `z` itself, as the last pass left it.
+    let (mut full_re, mut full_im) = (0.0f32, 0.0f32);
+    // Where the frame's head start lands, if it has one, as the foot of a pass
+    // there would leave it; but with stripes, whose sums take every iteration.
+    if let Some(start) = start.filter(|_| !S::ON) {
+        [w_re, w_im] = start.correction(d0);
+        k = start.exponent;
+        (m, n) = (start.skip, start.skip);
+        z = reference[m];
+        mag_sq = norm_sq(w_re, w_im);
+        tiny = tiny_at(k);
+        if pins && outgrown(mag_sq, k) {
+            (w_re, w_im) = (scale_by(w_re, k - PINNED), scale_by(w_im, k - PINNED));
+            k = PINNED;
+            tiny = PINNED_LEAST;
+            mag_sq = norm_sq(w_re, w_im);
+            pinned = true;
+        }
+        (d_re, d_im) = (scale_by(d0[0], k0 - k), scale_by(d0[1], k0 - k));
+        s = scale_by(1.0, k);
+        (full_re, full_im) = (flush(fma(s, w_re, z[0])), flush(fma(s, w_im, z[1])));
+        let twice = if chebyshev(full_re, full_im) >= TINY {
+            ([2.0 * full_re, 2.0 * full_im], 0)
+        } else {
+            twice_scaled(values[m], [w_re, w_im], k)
+        };
+        if D::ON {
+            dz.start(start.slope(d0), start.exponent - k0);
+            dz.at_scaled(twice.0, twice.1);
+        }
+        if watch {
+            contraction = Contraction::from(n);
+            twice_z = twice;
+        }
+    }
 
     // Invariant: `m + 1 < orbit_len` on entry to each pass, so the indexing
     // below is in bounds. The rebase test at the foot of the loop restores it.
@@ -2027,8 +2211,12 @@ pub(crate) fn iterate_carrying<T: Tally, D: Track, S: Stripe, L: Linear>(
         let max_stride = (max_iterations - n).min(orbit_len - 1 - m);
         // Every multiply that feeds an add is an explicit fma, nested in the
         // order `perturbation.wgsl` nests them: see `crate::float`.
-        let skip = bla.lookup(m, mag_sq, k, max_stride);
-        if m & 1 == 1 && bla.levels > 0 {
+        let skip = if pinned {
+            None
+        } else {
+            bla.lookup(m, mag_sq, k, max_stride)
+        };
+        if m & 1 == 1 && bla.levels > 0 && !pinned {
             tally.lookup(skip.map_or(1, |(stride, ..)| stride));
         }
         let (next_re, next_im, mut stride, exponent) = match skip {
@@ -2041,21 +2229,15 @@ pub(crate) fn iterate_carrying<T: Tally, D: Track, S: Stripe, L: Linear>(
                 stride,
                 exponent,
             ),
-            // w(n+1) = 2·Z(n)·w(n) + S·w(n)² + d. The squared term underflows to
-            // zero where it stops mattering, and where the result is too small
-            // for that to hold it is redone below. It
-            // is also the last of the three to be ready, so it is added last:
-            // the other two fmas run while it is being formed. Of the orders
-            // measured against high-precision escape counts at 1e-10, adding
-            // it first was the most accurate (7.5% of escapes wrong, against
-            // 7.9% here and 8.5% for the plain arithmetic this replaced) but
-            // 12% slower; this order costs 3% over the plain one.
+            // w(n+1) = (Z(n) + z(n))·w(n) + d: 2·Z·δ + δ² is (2·Z + δ)·δ, and
+            // the pass before left z = Z + δ. What f32 dropped of z is under its
+            // rounding, but where the result is too small for that to hold,
+            // and it is redone below.
             None => {
-                let (sq_re, sq_im) = ((w_re - w_im) * (w_re + w_im), 2.0 * w_re * w_im);
-                let (z2_re, z2_im) = (2.0 * z[0], 2.0 * z[1]);
+                let (t_re, t_im) = (flush(z[0] + full_re), flush(z[1] + full_im));
                 (
-                    fma(s, sq_re, fma(z2_re, w_re, fma(-z2_im, w_im, d_re))),
-                    fma(s, sq_im, fma(z2_re, w_im, fma(z2_im, w_re, d_im))),
+                    fma(t_re, w_re, fma(-t_im, w_im, d_re)),
+                    fma(t_re, w_im, fma(t_im, w_re, d_im)),
                     1,
                     0,
                 )
@@ -2096,7 +2278,7 @@ pub(crate) fn iterate_carrying<T: Tally, D: Track, S: Stripe, L: Linear>(
             }
             None => (next_re, next_im, exponent),
         };
-        let (before, before_holds) = (([w_re, w_im], k), tiny == TINY);
+        let (before, before_holds, before_pinned) = (([w_re, w_im], k), tiny != OUT_OF_RANGE, pinned);
         let rescaled = chebyshev(next_re, next_im) < tiny;
         // Both ways the scale moves share one branch, off the common path:
         // with a second copy of it there, taken or not, the shader drew views
@@ -2115,6 +2297,7 @@ pub(crate) fn iterate_carrying<T: Tally, D: Track, S: Stripe, L: Linear>(
             (d_re, d_im) = (scale_by(d0[0], k0 - k), scale_by(d0[1], k0 - k));
             s = scale_by(1.0, k);
             tiny = tiny_at(k);
+            pinned = false;
         } else {
             (w_re, w_im) = (unpaired(next_re), unpaired(next_im));
         }
@@ -2123,6 +2306,7 @@ pub(crate) fn iterate_carrying<T: Tally, D: Track, S: Stripe, L: Linear>(
             stride,
             rescaled,
             d_holds: before_holds,
+            pinned: before_pinned,
             before,
             after: ([w_re, w_im], k),
             d: (d0, k0),
@@ -2157,7 +2341,7 @@ pub(crate) fn iterate_carrying<T: Tally, D: Track, S: Stripe, L: Linear>(
         // Escape is decided unscaled: Z is of order one there, and S·w is
         // either of order one too or so small that z = Z, which is the answer.
         z = reference[m];
-        let (full_re, full_im) = (fma(s, w_re, z[0]), fma(s, w_im, z[1]));
+        (full_re, full_im) = (flush(fma(s, w_re, z[0])), flush(fma(s, w_im, z[1])));
         let full_norm_sq = norm_sq(full_re, full_im);
         // The z the next step of ∂z/∂c multiplies by, and the escaped one the
         // shading reads; where it is too small for f32, on a scale of its own.
@@ -2206,12 +2390,18 @@ pub(crate) fn iterate_carrying<T: Tally, D: Track, S: Stripe, L: Linear>(
             }
         }
 
-        // Keep |w| near one. |Z| is bounded, so this is rare.
-        if needs_rescale(mag_sq) {
+        // Keep |w| near one. |Z| is bounded, so this is rare. A pinned one
+        // moves only where a rebase has left it small enough for the table.
+        if (!pinned && needs_rescale(mag_sq)) || (pinned && mag_sq < PINNED_LEAST) {
             // Halving the exponent brings |w|² into [½, 2) — within the
             // 2^60 `scale_by` moves a value by, so that `w` and `k` move
-            // together; a `w` further out takes another pass.
-            let shift = (frexp_exponent(mag_sq) >> 1).clamp(-60, 60);
+            // together; a `w` further out takes another pass. A zero, which
+            // only a pinned one can be here, stays where it is.
+            let shift = if mag_sq < f32::MIN_POSITIVE {
+                0
+            } else {
+                (frexp_exponent(mag_sq) >> 1).clamp(-60, 60)
+            };
             w_re = unpaired(scale_by(w_re, -shift));
             w_im = unpaired(scale_by(w_im, -shift));
             k += shift;
@@ -2219,6 +2409,17 @@ pub(crate) fn iterate_carrying<T: Tally, D: Track, S: Stripe, L: Linear>(
             s = scale_by(1.0, k);
             tiny = tiny_at(k);
             mag_sq = norm_sq(w_re, w_im);
+            pinned = false;
+        }
+        if pins && !pinned && outgrown(mag_sq, k) {
+            w_re = unpaired(scale_by(w_re, k - PINNED));
+            w_im = unpaired(scale_by(w_im, k - PINNED));
+            k = PINNED;
+            (d_re, d_im) = (scale_by(d0[0], k0 - k), scale_by(d0[1], k0 - k));
+            s = scale_by(1.0, k);
+            tiny = PINNED_LEAST;
+            mag_sq = norm_sq(w_re, w_im);
+            pinned = true;
         }
     }
 
@@ -2238,7 +2439,7 @@ mod tests {
         max_iterations: usize,
         bailout: f32,
     ) -> (f32, usize) {
-        iterate_tallied(orbit, d, scale_exponent, max_iterations, bailout, &mut ())
+        iterate_tallied(orbit, d, scale_exponent, max_iterations, bailout, &mut (), None)
     }
 
     fn make_orbit(center_re: f64, center_im: f64, max_iterations: usize, max_delta: f64) -> ReferenceOrbit {
@@ -2913,8 +3114,17 @@ mod tests {
                 // The truth at the very δc the loop sees.
                 let seen = [d[0] as f64 * 2f64.powi(k), d[1] as f64 * 2f64.powi(k)];
                 let mut dz = crate::shading::Dzdc::default();
-                let (norm_sq, n) =
-                    iterate_carrying(&orbit, d, k, max_iterations, bailout, &mut (), (&mut dz, &mut ()), ());
+                let (norm_sq, n) = iterate_carrying(
+                    &orbit,
+                    d,
+                    k,
+                    max_iterations,
+                    bailout,
+                    &mut (),
+                    (&mut dz, &mut ()),
+                    (),
+                    None,
+                );
                 match exact(seen) {
                     Some((z, u, count)) if count == n => {
                         let got = 0.5 * (norm_sq as f64).log2() - dz.log2_magnitude();
@@ -3478,7 +3688,15 @@ mod tests {
         let mut tally = LoopTally::default();
         for x in 158..173 {
             let d = basis.at(x as f32 + 0.5, 12.5);
-            let (_, with) = iterate_tallied(&orbit, d, basis.scale_exponent, m.max_iterations, m.bailout, &mut tally);
+            let (_, with) = iterate_tallied(
+                &orbit,
+                d,
+                basis.scale_exponent,
+                m.max_iterations,
+                m.bailout,
+                &mut tally,
+                None,
+            );
             let (_, without) = iterate_perturbation(&exact, d, basis.scale_exponent, m.max_iterations, m.bailout);
             assert!(without < 4300, "pixel {x} escapes at {without}");
             assert!(
@@ -3632,7 +3850,7 @@ mod tests {
             Some((4, -99))
         );
         let mut passes = Passes(Vec::new());
-        iterate_tallied(&orbit, [1.0, 0.0], -130, 7, 4.0, &mut passes);
+        iterate_tallied(&orbit, [1.0, 0.0], -130, 7, 4.0, &mut passes, None);
         let strides: Vec<_> = passes
             .0
             .iter()
@@ -3651,7 +3869,7 @@ mod tests {
         assert_eq!(w as f64 * 2f64.powi(k), 1.5 * 2f64.powi(-130));
         // A d0 of zero is zero at any scale, and never sends a pass there.
         let mut passes = Passes(Vec::new());
-        iterate_tallied(&orbit, [0.0, 0.0], -130, 7, 4.0, &mut passes);
+        iterate_tallied(&orbit, [0.0, 0.0], -130, 7, 4.0, &mut passes, None);
         assert!(passes.0.iter().all(|p| p.d_holds));
     }
 
@@ -3673,7 +3891,7 @@ mod tests {
         assert!(c.iter().all(|c| c.abs() <= 2.0));
         let mut tally = LoopTally::default();
         let d = [0.3, -0.2];
-        let with = iterate_tallied(&orbit, d, k, 150, 65536.0, &mut tally);
+        let with = iterate_tallied(&orbit, d, k, 150, 65536.0, &mut tally, None);
         let without = iterate_perturbation(&exact, d, k, 150, 65536.0);
         assert_eq!(with.1, without.1);
         assert!((with.0 - without.0).abs() <= 1e-5 * without.0);
@@ -3711,7 +3929,7 @@ mod tests {
         let k = scale_exponent_for(1e-24);
         let unscale = 2f64.powi(-k);
         let d = [(dc_re * unscale) as f32, (dc_im * unscale) as f32];
-        let tally = tally_perturbation(&orbit, d, k, 1000, 4.0);
+        let tally = tally_perturbation(&orbit, d, k, 1000, 4.0, None);
         let covered: u64 = tally.runs.iter().enumerate().map(|(j, &n)| n << j).sum();
         let runs: u64 = tally.runs.iter().sum();
         assert_eq!(tally.pixels, 1);

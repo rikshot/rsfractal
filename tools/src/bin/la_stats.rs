@@ -346,13 +346,13 @@ fn production(
             let (x, y) = pixel_centre(index, width);
             let (d, k) = (basis.at(x, y), basis.scale_exponent);
             let (norm_sq, n, tally) = if linear {
-                tally_perturbation_linear(orbit, d, k, max_iterations, bailout)
+                tally_perturbation_linear(orbit, d, k, max_iterations, bailout, None)
             } else {
                 let mut tally = LoopTally {
                     pixels: 1,
                     ..LoopTally::default()
                 };
-                let (norm_sq, n) = iterate_tallied(orbit, d, k, max_iterations, bailout, &mut tally);
+                let (norm_sq, n) = iterate_tallied(orbit, d, k, max_iterations, bailout, &mut tally, None);
                 tally.iterations = n as u64;
                 (norm_sq, n, tally)
             };
