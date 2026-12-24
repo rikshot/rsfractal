@@ -3,10 +3,8 @@ use rsfractal_mandelbrot::mandelbrot::{Coloring, Mandelbrot, Mapping, Rendering}
 use rsfractal_mandelbrot::perturbation::{complex_from_f64, required_precision_bits};
 use rsfractal_tools::state;
 
-/// Writes a fixed set of render states to `<OUT>/<name>/state.json`, for the
-/// GUI's headless re-render mode. Twelve of the states in tools/states were
-/// written by it: from before the dump had the colourings' later fields, which
-/// those lack and a load fills in with what is written here.
+/// Writes the twelve generated states of `tools/states` to
+/// `<OUT>/<name>/state.json`.
 #[derive(Parser)]
 #[command(verbatim_doc_comment)]
 struct Args {
@@ -15,8 +13,7 @@ struct Args {
 
 struct State {
     name: &'static str,
-    /// Exact centre as (re, im) plus a small offset, so deep views do not sit
-    /// on a preperiodic point and the reference search has work to do.
+    /// Keeps deep views off preperiodic points, so that the reference search has work to do.
     centre: (f64, f64),
     offset: (f64, f64),
     zoom: f64,
@@ -29,7 +26,6 @@ struct State {
     deep: bool,
 }
 
-/// What most of them are: deep Smooth views, upright, coloured by LCH.
 const DEEP: State = State {
     name: "",
     centre: (0.0, 1.0),
@@ -44,7 +40,6 @@ const DEEP: State = State {
     deep: true,
 };
 
-/// The same, shallow enough for the direct path.
 const SHALLOW: State = State {
     centre: (-0.5, 0.0),
     zoom: 2.0,
@@ -125,7 +120,7 @@ fn main() {
             max_iterations: 8000,
             ..DEEP
         },
-        // The deepest zoom there is, on the boundary at i and at the tip.
+        // At `MIN_ZOOM`.
         State {
             name: "floor_i_rot",
             offset: (3e-301, 1e-301),
@@ -170,9 +165,7 @@ fn main() {
             let precision = required_precision_bits(s.zoom);
             let hp = complex_from_f64(s.centre.0, s.centre.1, precision)
                 + complex_from_f64(s.offset.0, s.offset.1, precision);
-            m.position.x = (s.centre.0 + s.offset.0) as f32;
-            m.position.y = (s.centre.1 + s.offset.1) as f32;
-            m.high_precision_position = Some(hp);
+            m.set_centre(hp);
         } else {
             m.position.x = s.centre.0 as f32;
             m.position.y = s.centre.1 as f32;

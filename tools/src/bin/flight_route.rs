@@ -1,33 +1,29 @@
 use std::sync::Arc;
 
 use clap::Parser;
-use rsfractal_mandelbrot::flight::Flight;
-use rsfractal_mandelbrot::mandelbrot::Mandelbrot;
 use rsfractal_mandelbrot::perturbation::OrbitValue;
+use rsfractal_tools::at_least_one;
+use rsfractal_tools::flight::fly;
 use rsfractal_tools::state;
 
-/// Replays the benchmark flight (`rsfractal_mandelbrot::flight`) with a window
-/// following it, as the GUI flies it, and prints the route.
-///
-/// A line a frame, from the steering view; and at the end, how many of the
-/// window's frames were drawn with the steering's reference.
+/// Replays the benchmark flight and prints its route, one line per frame.
+/// Positions and zooms are raw float bits, so that two routes diff exactly.
 #[derive(Parser)]
 #[command(verbatim_doc_comment)]
 struct Args {
     #[arg(default_value_t = 1500)]
     frames: usize,
-    /// The window's width.
+    /// Window width.
     #[arg(long, env = "FLIGHT_W", value_name = "W", default_value_t = 1280)]
     width: usize,
-    /// The window's height.
+    /// Window height.
     #[arg(long, env = "FLIGHT_H", value_name = "H", default_value_t = 720)]
     height: usize,
-    /// Write the window's state to `DIR/frame_NNNN/state.json` as it goes, for
-    /// the headless renderer and `ground_truth`.
+    /// Write the window's state to `DIR/frame_NNNN/state.json` along the way.
     #[arg(long, env = "FLIGHT_DUMP", value_name = "DIR")]
     dump: Option<String>,
-    /// The frames from one such state to the next.
-    #[arg(long, env = "FLIGHT_DUMP_EVERY", value_name = "N", default_value_t = 100)]
+    /// Frames between dumps.
+    #[arg(long, env = "FLIGHT_DUMP_EVERY", value_name = "N", default_value_t = 100, value_parser = at_least_one())]
     dump_every: usize,
 }
 
@@ -40,16 +36,10 @@ fn main() {
         dump_every,
     } = Args::parse();
 
-    let mut flight = Flight::new();
-    let mut window = Mandelbrot::default();
-    window.set_resolution(w, h);
     let (mut shared, mut own, mut searches) = (0, 0, 0);
     let mut last_window_ref: Option<*const Vec<OrbitValue>> = None;
 
-    for frame in 0..frames {
-        let alive = flight.advance(&mut window);
-        // The GUI's frame: the window's own perturbation update.
-        window.update_perturbation_state();
+    fly(frames, (w, h), |frame, flight, window| {
         let steering = flight.steering();
         let (deep, capped, tail) = flight
             .last_probe()
@@ -74,7 +64,7 @@ fn main() {
         if let Some(dir) = &dump
             && frame % dump_every == 0
         {
-            state::save(&format!("{dir}/frame_{frame:04}"), &window);
+            state::save(&format!("{dir}/frame_{frame:04}"), window);
         }
 
         let hp = steering.high_precision_position.as_ref().map(|hp| format!("{hp:?}"));
@@ -91,10 +81,7 @@ fn main() {
             flight.aim().re.to_bits(),
             flight.aim().im.to_bits(),
         );
-        if !alive {
-            break;
-        }
-    }
+    });
     eprintln!(
         "window {w}x{h}: deep frames drawn with the steering's reference {shared}, with its own {own}; own searches {searches}"
     );

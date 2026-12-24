@@ -1,6 +1,5 @@
-//! The benchmark zoom, as the window flies it: the library's flight
-//! ([`rsfractal_mandelbrot::flight`]), and the clock the panel's frame rate is
-//! read from.
+//! The benchmark zoom as a window flies it, on top of
+//! [`rsfractal_mandelbrot::flight`].
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -13,61 +12,44 @@ use web_time::Instant;
 
 use crate::work::Spawn;
 
-/// The most steps a window's flight is flown ahead of the one on show: a second
-/// and a half of them at 60 frames a second. A new reference takes the flight
-/// up to some 200 ms at 1e-150, every fifty frames or so, and a step between
-/// two milliseconds or less, so a thread of its own stays ahead.
+/// 1.5 s at 60 fps, enough to hide the search for a new reference.
 const AHEAD: usize = 90;
 
-/// The library's [`flight::Flight`] and when it set off. The library holds no
-/// clock, so it runs where `Instant` cannot — the web app's threads.
-pub struct Flight {
-    pub started: Instant,
-    /// As it was flown to the step on show.
+/// Keeps the start time, as the library has no clock.
+pub(crate) struct Flight {
+    pub(crate) started: Instant,
+    /// As of the step on show, not the ones flown ahead.
     pub(crate) route: flight::Flight,
-    /// The steps after it, where a window flies them ahead.
     ahead: Option<Ahead>,
 }
 
-/// A step of the flight, and the view it led to, its reference found.
 pub(crate) struct Step {
     pub(crate) route: flight::Flight,
     view: Mandelbrot,
-    /// Whether it flies on.
     pub(crate) alive: bool,
 }
 
 impl Step {
-    /// Flies `route` a step on, with `view` the window's that follows it.
-    /// Given up once `stop` is set, and then not to be taken up.
+    /// Discard the result if `stop` was set meanwhile.
     pub(crate) fn fly(mut route: flight::Flight, mut view: Mandelbrot, stop: &Cancel) -> Self {
         let alive = route.advance_cancellable(&mut view, Some(stop)).unwrap_or(false);
-        let _ = view.update_perturbation_state_cancellable(Some(stop));
-        // Kept with the orbit, so that no frame has to work them out.
-        view.stripe_table();
-        if view.active_orbit().is_some() {
-            view.perturbation_basis(view.width as f64, view.height as f64);
-        }
+        view.work_out_ahead();
         Self { route, view, alive }
     }
 
-    /// Has `window` show the view it led to, around the reference found for it.
     pub(crate) fn lead(&self, window: &mut Mandelbrot) {
         window.follow(&self.view);
-        window.update_high_precision_position();
         if let Some(reference) = self.view.reference_update() {
             window.adopt_reference(reference);
         }
     }
 }
 
-/// The flight flown ahead of the window on a thread of its own. The route is a
-/// function of the frame number alone, so the steps are the ones the window
-/// would have flown, and each frame is drawn with its own view's reference, as
-/// ever: it only no longer waits while that is found.
+/// The route depends only on the frame number, so these are the steps the window
+/// would have flown itself.
 struct Ahead {
     steps: Receiver<Step>,
-    /// The window's width and height, which its references are for.
+    /// The window's current size, which references depend on.
     size: Arc<[AtomicUsize; 2]>,
     stop: Cancel,
 }
@@ -87,7 +69,6 @@ impl Ahead {
                 let step = Step::fly(route, view, &stopped);
                 (route, view) = (step.route.clone(), step.view.clone());
                 let alive = step.alive;
-                // Nobody takes them once the flight is over.
                 if sender.send(step).is_err() || !alive || stopped.is_cancelled() {
                     return;
                 }
@@ -103,14 +84,8 @@ impl Drop for Ahead {
     }
 }
 
-impl Default for Flight {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl Flight {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             started: Instant::now(),
             route: flight::Flight::new(),
@@ -118,9 +93,7 @@ impl Flight {
         }
     }
 
-    /// Has `window` show the next step, flown ahead of it by a thread that
-    /// `spawn` starts; waits for it where there is none yet. False once there is
-    /// no flight left to fly.
+    /// Waits for the next step if necessary. False once the flight has ended.
     pub(crate) fn advance(&mut self, spawn: Spawn, window: &mut Mandelbrot) -> bool {
         let ahead = self
             .ahead
@@ -128,7 +101,7 @@ impl Flight {
         for (side, now) in ahead.size.iter().zip([window.width, window.height]) {
             side.store(now, Ordering::Relaxed);
         }
-        // None comes from a thread that was lost, and the flight with it.
+        // The flight's thread panicked.
         let Ok(step) = ahead.steps.recv() else {
             return false;
         };
@@ -137,10 +110,9 @@ impl Flight {
         step.alive
     }
 
-    /// A flight one step from its end: outside the set, where everything
-    /// escapes, and at the deepest zoom there is.
+    /// One step from the end: at the deepest zoom, outside the set.
     #[cfg(test)]
-    pub fn ending() -> Self {
+    pub(crate) fn ending() -> Self {
         use rsfractal_mandelbrot::mandelbrot::MIN_ZOOM;
         use rsfractal_mandelbrot::vector::Vector;
 
@@ -160,9 +132,6 @@ mod tests {
     use super::*;
     use crate::work;
 
-    /// Flown ahead, the window shows the very steps it would have flown itself,
-    /// past where perturbation takes over and through a change of its size, each
-    /// with a reference that serves it.
     #[test]
     fn the_steps_flown_ahead_are_the_routes_own() {
         let (mut flight, mut route) = (Flight::new(), flight::Flight::new());
@@ -193,7 +162,6 @@ mod tests {
             perturbed += shown.perturbation_active() as usize;
         }
         assert!(perturbed > 60, "{perturbed}");
-        // Given up part way, it stops its thread.
         let stop = flight.ahead.as_ref().unwrap().stop.clone();
         drop(flight);
         assert!(stop.is_cancelled());

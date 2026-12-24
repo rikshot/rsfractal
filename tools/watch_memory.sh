@@ -1,11 +1,8 @@
 #!/bin/bash
 # Usage: tools/watch_memory.sh <seconds> <command> [args...]
 #
-# Runs the command and, every <seconds>, prints its resident set and, on macOS,
-# its physical footprint — which, unlike the resident set, counts the GPU
-# memory Metal allocates for the process. A footprint that keeps climbing over
-# a long run (`rsfractal-gui --flight 5000`, say) is a leak; one that levels
-# off is a working set. The command's own output passes through.
+# Runs the command and prints its resident set every <seconds>, and on macOS its
+# physical footprint, which includes the GPU memory Metal allocates.
 set -euo pipefail
 INTERVAL=$1
 shift

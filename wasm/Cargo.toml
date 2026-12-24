@@ -10,25 +10,21 @@ repository.workspace = true
 license.workspace = true
 
 [dependencies]
-rsfractal-mandelbrot = { path = "../mandelbrot" }
-# The page's thread hands work to the pool, which takes rayon's locks, and a
-# browser traps a wait on the page's thread: with this they spin there instead.
-rayon = { version = "*", features = ["web_spin_lock"] }
+rsfractal-mandelbrot.workspace = true
+# Browsers trap a blocking wait on the page's thread, so rayon's locks must spin.
+rayon = { workspace = true, features = ["web_spin_lock"] }
 wasm-bindgen = "*"
 wasm-bindgen-futures = "*"
 js-sys = "*"
-# The exact centre of a deep view, written to links in hexadecimal.
-dashu = { version = "*", default-features = false, features = ["std"] }
-# Views saved and loaded as the native viewer's debug dumps.
-serde_json = "*"
+dashu.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-rsfractal-gpu = { path = "../gpu" }
-rsfractal-viewer = { path = "../viewer" }
-# glow, WebGL, shows the CPU's frames in a browser without WebGPU.
+rsfractal-gpu.workspace = true
+rsfractal-viewer.workspace = true
+# glow is for browsers without WebGPU.
 eframe = { version = "*", default-features = false, features = ["glow", "wgpu_no_default_features"] }
 log = "*"
-web-time = "*"
+web-time.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies.web-sys]
 version = "*"
@@ -45,7 +41,6 @@ features = [
     "HtmlInputElement",
     "Location",
     "Navigator",
-    "Performance",
     "Url",
     "Window",
 ]

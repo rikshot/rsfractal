@@ -1,42 +1,43 @@
 #!/usr/bin/env node
-// Opens the built web app (wasm/dist) in a browser of its own and checks that it
-// draws: headless, on a temporary profile, so no tab or login of yours is near.
+// Checks that the built web app (wasm/dist) works in a headless browser, on a
+// temporary profile.
 //
 //   node tools/browser_check.mjs chrome|firefox [--no-gpu] [--shots DIR] [--link '#re=...']
 //
-// It serves wasm/dist with the two isolation headers, opens the app on a few
-// links in turn, and for each waits for the picture to come to rest, saves a
-// screenshot and checks that the fractal is not blank. It then drives the app
-// as a visitor does, by the wheel, a drag, a double click and the H key, and
-// checks that the address follows, and at the end that nothing was logged as an
-// error; in Chrome it then crashes the GPU's process, which the page has to
-// outlive. --no-gpu hides WebGPU from the page, for its fallback to the CPU.
-// --link opens that link alone.
-// Chrome is driven over its DevTools protocol, Firefox over WebDriver BiDi.
-// A headless Firefox has no WebGPU adapter, so there this checks the fallback.
+// --no-gpu  hides WebGPU, to test the CPU fallback (headless Firefox never has it)
+// --shots   saves screenshots in DIR
+// --link    opens only that link
 
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { extname, join, normalize } from "node:path";
+import { parseArgs } from "node:util";
 import { inflateSync } from "node:zlib";
 
-const args = process.argv.slice(2);
-const browser = args.find((a) => a === "chrome" || a === "firefox");
-if (!browser) {
-  console.error("usage: node tools/browser_check.mjs chrome|firefox [--no-gpu] [--shots DIR]");
+const usage = (error) => {
+  if (error) console.error(error.message);
+  console.error("usage: node tools/browser_check.mjs chrome|firefox [--no-gpu] [--shots DIR] [--link '#re=...']");
   process.exit(2);
+};
+const options = { "no-gpu": { type: "boolean" }, shots: { type: "string" }, link: { type: "string" } };
+let parsed;
+try {
+  parsed = parseArgs({ options, allowPositionals: true });
+} catch (error) {
+  usage(error);
 }
-const noGpu = args.includes("--no-gpu");
-const shots = args.includes("--shots") ? args[args.indexOf("--shots") + 1] : null;
+const { "no-gpu": noGpu, shots, link } = parsed.values;
+const [browser, ...more] = parsed.positionals;
+if (!["chrome", "firefox"].includes(browser) || more.length) usage();
 if (shots) mkdirSync(shots, { recursive: true });
-const link = args.includes("--link") ? args[args.indexOf("--link") + 1] : null;
 const root = new URL("../wasm/dist/", import.meta.url).pathname;
 const [WIDTH, HEIGHT] = [1000, 700];
+/// In milliseconds.
+const REST_LIMIT = 30000;
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 
-// --- the page's server
 const TYPES = { ".html": "text/html", ".js": "text/javascript", ".wasm": "application/wasm" };
 const server = createServer((request, response) => {
   const path = normalize(new URL(request.url, "http://x").pathname).replace(/\/$/, "/index.html");
@@ -55,7 +56,6 @@ const server = createServer((request, response) => {
 await new Promise((up) => server.listen(0, "127.0.0.1", up));
 const site = `http://127.0.0.1:${server.address().port}/`;
 
-// --- the browser
 const profile = mkdtempSync(join(tmpdir(), "rsfractal-browser-"));
 const [binary, flags] = {
   chrome: [
@@ -84,7 +84,6 @@ const endpoint = await new Promise((found, failed) => {
   setTimeout(() => failed(new Error(`${browser} did not answer: ${log.slice(-500)}`)), 30000).unref();
 });
 
-// --- one socket, with its commands and events
 const socket = new WebSocket(browser === "chrome" ? endpoint : `${endpoint}/session`);
 await new Promise((open, failed) => ((socket.onopen = open), (socket.onerror = failed)));
 const pending = new Map();
@@ -114,7 +113,6 @@ const send = (method, params = {}) =>
     socket.send(JSON.stringify({ id: next++, method, params, ...(session && { sessionId: session }) }));
   });
 
-// --- what the two protocols say differently
 const HIDE_GPU = "delete Navigator.prototype.gpu";
 let page;
 if (browser === "chrome") {
@@ -142,7 +140,7 @@ if (browser === "chrome") {
 } else {
   await send("session.new", { capabilities: {} });
   await send("session.subscribe", { events: ["log.entryAdded"] });
-  // A tab of its own: the first is the browser's start page, which is off limits.
+  // Not the first tab: BiDi may not control the browser's start page.
   const { context } = await send("browsingContext.create", { type: "tab" });
   await send("browsingContext.setViewport", { context, viewport: { width: WIDTH, height: HEIGHT }, devicePixelRatio: 1 });
   if (noGpu) await send("script.addPreloadScript", { functionDeclaration: `() => { ${HIDE_GPU} }` });
@@ -162,7 +160,7 @@ if (browser === "chrome") {
   };
 }
 
-/// The pixels of an 8-bit, non-interlaced PNG, which is what browsers write.
+/// Reads only 8-bit, non-interlaced PNGs, which is what browsers write.
 function decode(png) {
   const [width, height] = [png.readUInt32BE(16), png.readUInt32BE(20)];
   const channels = { 2: 3, 6: 4 }[png[25]];
@@ -190,13 +188,18 @@ function decode(png) {
   return { width, height, channels, data: out };
 }
 
-/// How many colours the part of the page left of the panel has.
-function colours(png) {
-  const { width, height, channels, data } = decode(png);
+function colours({ width, height, channels, data }) {
   const seen = new Set();
   for (let y = 10; y < height - 10; y += 3)
     for (let x = 10; x < width * 0.6; x += 3) seen.add(data.readUIntBE((y * width + x) * channels, 3));
   return seen.size;
+}
+
+/// Leaves out the panel, whose frame rate keeps changing.
+function left({ width, height, channels, data }) {
+  const rows = [];
+  for (let y = 0; y < height; y++) rows.push(data.subarray(y * width * channels, (y * width + Math.floor(width * 0.7)) * channels));
+  return Buffer.concat(rows);
 }
 
 let failures = 0;
@@ -205,29 +208,26 @@ const check = (good, what) => {
   if (!good) failures++;
 };
 
-/// Screenshots until two in a row are alike, but for the panel's frame rate:
-/// what the app comes to rest on, and how long that took.
-async function rest(name, limit = 30000) {
+/// Takes screenshots until two in a row match.
+async function rest(name) {
   const start = performance.now();
-  const left = (png) => {
-    const { width, height, channels, data } = decode(png);
-    const rows = [];
-    for (let y = 0; y < height; y++) rows.push(data.subarray(y * width * channels, (y * width + Math.floor(width * 0.7)) * channels));
-    return Buffer.concat(rows);
-  };
-  let [last, png] = [null, null];
-  while (performance.now() - start < limit) {
+  let [last, png, seen] = [null, null, 0];
+  while (performance.now() - start < REST_LIMIT) {
     await sleep(350);
     png = await page.shoot();
-    const now = left(png);
-    if (last?.equals(now) && colours(png) > 50) break;
+    const picture = decode(png);
+    const now = left(picture);
+    seen = colours(picture);
+    if (last?.equals(now) && seen > 50) break;
     last = now;
   }
   const took = performance.now() - start;
   if (shots) writeFileSync(join(shots, `${browser}${noGpu ? "-no-gpu" : ""}-${name}.png`), png);
-  check(colours(png) > 50 && took < limit, `${name}: ${colours(png)} colours, at rest after ${(took / 1000).toFixed(1)} s`);
+  check(seen > 50 && took < REST_LIMIT, `${name}: ${seen} colours, at rest after ${(took / 1000).toFixed(1)} s`);
   return png;
 }
+
+const address = () => page.run("location.hash");
 
 try {
   const VIEWS = link ? { link } : {
@@ -263,29 +263,27 @@ try {
 }
 process.exit(failures ? 1 : 0);
 
-/// Opens the page afresh and uses it as a visitor does.
 async function drive() {
   await page.open("about:blank");
   await page.open(site);
   const before = await rest("driven-0");
-  const zoom = async () => Number(new URLSearchParams((await page.run("location.hash")).slice(1)).get("zoom") ?? 2);
+  const zoom = async () => Number(new URLSearchParams((await address()).slice(1)).get("zoom") ?? 2);
   const [x, y] = [WIDTH * 0.3, HEIGHT * 0.4];
   await page.move(x, y);
   for (let i = 0; i < 5; i++) await page.wheel(x, y, -120);
   await sleep(900);
   const wheeled = await zoom();
   check(wheeled < 2 && wheeled > 0, `the wheel zooms in, and the address follows: zoom ${wheeled}`);
-  const address = await page.run("location.hash");
+  const pressed = await address();
   await page.press(x, y, 1);
   for (let i = 1; i <= 5; i++) {
-    // Over a few frames, as by hand.
     await sleep(40);
     await page.move(x + 20 * i, y + 10 * i, true);
   }
   await sleep(40);
   await page.release(x + 100, y + 50, 1);
   await sleep(900);
-  check((await page.run("location.hash")) !== address && (await zoom()) === wheeled, "a drag pans");
+  check((await address()) !== pressed && (await zoom()) === wheeled, "a drag pans");
   await sleep(600);
   await page.move(x, y);
   for (const n of [1, 2]) {
@@ -303,22 +301,21 @@ async function drive() {
   check(await page.run("document.getElementById('message').hidden"), "the page has nothing to complain of");
 }
 
-/// Has the GPU's process crash, which takes the GPU from the page: the same view
-/// comes back, drawn by the CPU, and can still be moved.
+/// The page must come back with the same view, drawn by the CPU.
 async function crash() {
-  const address = await page.run("location.hash");
+  const before = await address();
   const root = session;
   session = undefined;
   await send("Browser.crashGpuProcess").catch(() => {});
   session = root;
   await sleep(1500);
   await rest("gpu-crashed");
-  check((await page.run("location.hash")) === address, "the view outlives the GPU");
-  // The page started over, and knows of no pointer until it moves.
+  check((await address()) === before, "the view outlives the GPU");
+  // The restarted app has no pointer position until the pointer moves.
   await page.move(WIDTH * 0.3, HEIGHT * 0.4);
   await page.wheel(WIDTH * 0.3, HEIGHT * 0.4, -120);
   await sleep(900);
-  check((await page.run("location.hash")) !== address, "and can still be zoomed");
+  check((await address()) !== before, "and can still be zoomed");
 }
 
 function errorsSoFar() {

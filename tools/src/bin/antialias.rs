@@ -1,87 +1,46 @@
 use clap::Parser;
-use rsfractal_mandelbrot::antialias::Accumulator;
+use rsfractal_mandelbrot::antialias::{Accumulator, subframe_offset};
+use rsfractal_tools::png::{self, Difference};
+use rsfractal_tools::state::SizedStates;
 use rsfractal_tools::timing::time;
-use rsfractal_tools::{png, state};
 
-/// How close anti-aliasing brings a frame to the image it approximates: each
-/// pixel's mean colour over its whole area, a box filter. The truth is a K×K
-/// grid of samples a pixel (default 16: 256 samples), one at the centre of each
-/// cell, averaged in linear light as the renderers average their subframes; a
-/// grid, so it shares no sample with the jitter sequence it judges. Against it,
-/// `Mandelbrot::render_antialiased` at each count — one sample is the plain
-/// frame — by the mean and RMS error in sRGB code values, the share of pixels
-/// off by more than 16/255 in some channel (the speckle) and by more than
-/// 64/255, and the CPU time a subframe took. The truth is drawn by the
-/// renderers' own arithmetic: what is measured is the sampling, not the
-/// arithmetic, whose own error `ground_truth` measures and which is a small
-/// fraction of this.
+/// Measures how close anti-aliased CPU renders come to a K×K grid of samples per
+/// pixel: mean and RMS error in sRGB code values, the share of pixels off by more
+/// than 16/255 and 64/255, and the time per subframe.
 #[derive(Parser)]
 #[command(verbatim_doc_comment)]
 struct Args {
-    /// The counts to render at.
+    /// Sample counts to render; 1 is the plain frame.
     #[arg(long, value_name = "N,...", value_delimiter = ',', default_value = "1,4,16,32")]
     samples: Vec<usize>,
-    /// The side of the truth's grid of samples in each pixel.
+    /// Side of the truth's sample grid in each pixel.
     #[arg(long, value_name = "K", default_value_t = 16)]
     truth: usize,
-    /// Draw at this size instead of the state's, keeping the zoom's width.
-    #[arg(long, value_name = "WxH", value_parser = state::parse_size)]
-    size: Option<(usize, usize)>,
     /// Write `DIR/<state>/truth.png` and `samples_N.png`.
     #[arg(long, value_name = "DIR")]
     out: Option<String>,
-    /// Saved views: a `state.json`, or the directory holding one.
-    #[arg(required = true, value_name = "STATE")]
-    states: Vec<String>,
-}
-
-/// `a` against `b`: mean and RMS error per channel in code values, and the
-/// shares of pixels off by more than 16 and 64 in some channel.
-fn error(a: &[u8], b: &[u8]) -> (f64, f64, f64, f64) {
-    let (mut sum, mut squares, mut speckled, mut wrong) = (0.0, 0.0, 0usize, 0usize);
-    for (p, q) in a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0) {
-        for (&x, &y) in p[..3].iter().zip(&q[..3]) {
-            let d = x.abs_diff(y) as f64;
-            sum += d;
-            squares += d * d;
-        }
-        let worst = png::worst_channel(p, q);
-        speckled += (worst > 16) as usize;
-        wrong += (worst > 64) as usize;
-    }
-    let pixels = (a.len() / 4) as f64;
-    (
-        sum / (3.0 * pixels),
-        (squares / (3.0 * pixels)).sqrt(),
-        100.0 * speckled as f64 / pixels,
-        100.0 * wrong as f64 / pixels,
-    )
+    #[command(flatten)]
+    views: SizedStates,
 }
 
 fn main() {
     let options = Args::parse();
-    for state in &options.states {
-        let name = state::name(state);
-        let m = state::ready(state, options.size);
-        let out = options.out.as_ref().map(|out| {
-            let dir = format!("{out}/{name}");
-            std::fs::create_dir_all(&dir).unwrap();
-            dir
-        });
-
-        let started = std::time::Instant::now();
+    for (name, m) in options.views.ready() {
         let k = options.truth.max(1);
-        let mut accumulator = Accumulator::default();
         let mut subframe = vec![0u8; m.width * m.height * 4];
-        for j in 0..k {
-            for i in 0..k {
-                let cell = |i: usize| (i as f64 + 0.5) / k as f64 - 0.5;
-                m.render_jittered(&mut subframe, (cell(i), cell(j)));
-                accumulator.add(&subframe);
+        let (ms, truth) = time(|| {
+            let mut accumulator = Accumulator::default();
+            for j in 0..k {
+                for i in 0..k {
+                    let cell = |i: usize| (i as f64 + 0.5) / k as f64 - 0.5;
+                    m.render_jittered(&mut subframe, (cell(i), cell(j)));
+                    accumulator.add(&subframe);
+                }
             }
-        }
-        let mut truth = vec![0u8; subframe.len()];
-        accumulator.resolve(&mut truth);
+            let mut truth = vec![0u8; subframe.len()];
+            accumulator.resolve(&mut truth);
+            truth
+        });
         println!(
             "{name}: {}x{}, zoom {:.3e}, {} iterations, {:?}, truth {k}x{k} in {:.1}s",
             m.width,
@@ -89,23 +48,45 @@ fn main() {
             m.zoom.x,
             m.max_iterations,
             m.rendering,
-            started.elapsed().as_secs_f64()
+            ms / 1000.0
         );
-        if let Some(dir) = &out {
-            png::save(format!("{dir}/truth.png"), m.width, m.height, &truth);
-        }
-
-        for &samples in &options.samples {
-            let mut pixels = vec![0u8; truth.len()];
-            let (ms, ()) = time(|| m.render_antialiased(&mut pixels, samples));
-            let per_subframe = ms / samples.max(1) as f64;
-            let (mean, rms, speckled, wrong) = error(&pixels, &truth);
-            println!(
-                "  {samples:>4} samples  mean {mean:6.2}  rms {rms:6.2}  >16 {speckled:6.2}%  >64 {wrong:6.2}%  {per_subframe:7.1} ms/subframe"
-            );
-            if let Some(dir) = &out {
-                png::save(format!("{dir}/samples_{samples}.png"), m.width, m.height, &pixels);
+        let save = |file: &str, pixels: &[u8]| {
+            if let Some(out) = &options.out {
+                png::save(format!("{out}/{name}/{file}.png"), m.width, m.height, pixels);
             }
+        };
+        save("truth", &truth);
+
+        // All counts share one jitter sequence, so carry on from the last sum unless this count is smaller.
+        let (mut accumulator, mut spent) = (Accumulator::default(), 0.0);
+        for &samples in &options.samples {
+            if accumulator.samples() > samples.max(1) {
+                accumulator.clear();
+                spent = 0.0;
+            }
+            while accumulator.samples() < samples.max(1) {
+                let (ms, ()) = time(|| {
+                    m.render_jittered(&mut subframe, subframe_offset(accumulator.samples()));
+                    accumulator.add(&subframe);
+                });
+                spent += ms;
+            }
+            let mut pixels = vec![0u8; truth.len()];
+            accumulator.resolve(&mut pixels);
+            let difference = Difference::of(&pixels, &truth);
+            let count = (m.width * m.height) as f64;
+            let share = |limit| 100.0 * difference.past(limit) as f64 / count;
+            // Red, green and blue only: all pixels are opaque.
+            let mean = |sum: u64| sum as f64 / (3.0 * count);
+            println!(
+                "  {samples:>4} samples  mean {:6.2}  rms {:6.2}  >16 {:6.2}%  >64 {:6.2}%  {:7.1} ms/subframe",
+                mean(difference.sum),
+                mean(difference.squares).sqrt(),
+                share(16),
+                share(64),
+                spent / samples.max(1) as f64,
+            );
+            save(&format!("samples_{samples}"), &pixels);
         }
     }
 }

@@ -1,9 +1,5 @@
-# Native builds are stable: every crate's, the wasm crate's plain-Rust modules
-# among them, which are tested natively. The web app is not: wasm32
-# needs +atomics and -Z build-std for shared-memory threading, both
-# nightly-only, so wasm/rust-toolchain picks nightly inside wasm/, where trunk
-# builds it (see the README).
+# The web app needs nightly for -Z build-std: see wasm/rust-toolchain.
 [toolchain]
 channel = "stable"
-# llvm-tools is what cargo-llvm-cov measures coverage with.
+# cargo-llvm-cov needs llvm-tools.
 components = ["rustfmt", "clippy", "llvm-tools"]

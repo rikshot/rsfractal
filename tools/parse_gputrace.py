@@ -1,12 +1,7 @@
 #!/usr/bin/env python3
-"""
-Parse Apple .gputrace export files and print a human-readable performance summary.
+"""Usage: tools/parse_gputrace.py <path/to/app.gputrace>
 
-Usage: python3 parse_gputrace.py <path/to/app.gputrace>
-
-Parses the binary plists and NSKeyedArchiver structures inside the .gputrace
-directory bundle to extract device info, frame timing, shader profiler data,
-GPU counter definitions, and per-tile counter samples.
+Prints a performance summary of an Xcode GPU trace.
 """
 
 import os
@@ -17,19 +12,14 @@ import zlib
 import datetime
 
 
-# ---------------------------------------------------------------------------
-# NSKeyedArchiver helpers
-# ---------------------------------------------------------------------------
-
 def resolve_uid(objects, uid_or_val):
-    """Resolve a plistlib.UID reference into the actual object."""
+    """The object a plistlib.UID refers to, or the value itself."""
     if isinstance(uid_or_val, plistlib.UID):
         return objects[uid_or_val.data]
     return uid_or_val
 
 
 def resolve_dict(objects, d):
-    """Resolve an NSKeyedArchiver NSDictionary into a plain Python dict."""
     if not isinstance(d, dict):
         return d
     if "NS.keys" in d:
@@ -40,7 +30,6 @@ def resolve_dict(objects, d):
 
 
 def resolve_array(objects, d):
-    """Resolve an NSKeyedArchiver NSArray into a plain Python list."""
     if isinstance(d, dict) and "NS.objects" in d:
         return [resolve_uid(objects, v) for v in d["NS.objects"]]
     if isinstance(d, list):
@@ -49,7 +38,6 @@ def resolve_array(objects, d):
 
 
 def resolve_string(objects, d):
-    """Resolve an NSKeyedArchiver NSString / NSMutableString."""
     if isinstance(d, str):
         return d
     if isinstance(d, dict) and "NS.string" in d:
@@ -58,10 +46,7 @@ def resolve_string(objects, d):
 
 
 def load_keyed_archiver(data):
-    """
-    Load a binary plist that uses NSKeyedArchiver encoding.
-    Returns (objects_list, root_object_dict_or_value).
-    """
+    """(objects, root) of an NSKeyedArchiver plist."""
     plist = plistlib.loads(data)
     objects = plist.get("$objects", [])
     top = plist.get("$top", {})
@@ -73,16 +58,13 @@ def load_keyed_archiver(data):
 
 
 def keyed_root_dict(objects, root):
-    """Given NSKeyedArchiver root dict, return resolved {key: resolved_value}."""
+    """The root as a dict, or {}."""
     result = resolve_dict(objects, root)
     return result if isinstance(result, dict) else {}
 
 
 def nested_archives(outer_objects, items):
-    """
-    Each item that wraps a nested NSKeyedArchiver plist in NSData, as
-    (objects, resolved root dict). Items that are not one are skipped.
-    """
+    """Yields (objects, root dict) for each nested NSKeyedArchiver plist."""
     for item in items:
         item = resolve_uid(outer_objects, item)
         if not isinstance(item, dict):
@@ -102,19 +84,13 @@ def nested_archives(outer_objects, items):
 
 
 def scalars(objects, d):
-    """An archived NSDictionary's plain values (numbers, strings, booleans), or {}."""
     resolved = resolve_dict(objects, d) if isinstance(d, dict) else None
     if not isinstance(resolved, dict):
         return {}
     return {k: v for k, v in resolved.items() if isinstance(v, (int, float, str))}
 
 
-# ---------------------------------------------------------------------------
-# Metadata parsing
-# ---------------------------------------------------------------------------
-
 def parse_metadata(gputrace_dir):
-    """Parse the metadata binary plist for the captured app's title."""
     path = os.path.join(gputrace_dir, "metadata")
     if not os.path.exists(path):
         return {}
@@ -125,12 +101,7 @@ def parse_metadata(gputrace_dir):
     }
 
 
-# ---------------------------------------------------------------------------
-# Expert case config data (frame timing)
-# ---------------------------------------------------------------------------
-
 def parse_expert_config(gputrace_dir):
-    """Parse (gpu.expert-case-config-data) for frame timing."""
     path = os.path.join(gputrace_dir, "(gpu.expert-case-config-data)")
     if not os.path.exists(path):
         return {}
@@ -184,12 +155,7 @@ def parse_expert_config(gputrace_dir):
     return info
 
 
-# ---------------------------------------------------------------------------
-# GPU Profiler Raw parsing
-# ---------------------------------------------------------------------------
-
 def parse_gpuprofiler_raw(gputrace_dir):
-    """Parse the main gpuprofiler_raw plist."""
     raw_file = None
     for name in os.listdir(gputrace_dir):
         if name.endswith(".gpuprofiler_raw"):
@@ -220,28 +186,19 @@ def parse_gpuprofiler_raw(gputrace_dir):
             if val is not None:
                 result["device"][key] = resolve_string(objects, resolve_uid(objects, val)) if isinstance(val, plistlib.UID) else val
 
-    # Layouts are 10 or 12 little-endian u32s; the comments name the fields read.
-    # encoderInfoData:
-    #   [0] object_id, [1] pad, [2-3] ptr (u64), [4] draw_call_count,
-    #   [5] pad, [6] encoder_index, [7] pipeline_ref_count,
-    #   [8] function_count, [9] type (1=render, 2=blit/compute)
+    # u32 indices: 0 object_id, 2-3 ptr, 4 draw_call_count, 6 encoder_index,
+    # 7 pipeline_ref_count, 8 function_count, 9 type (1=render, 2=blit/compute)
     result["encoders"] = _records(
         objects, root, "encoderInfoData", "encoderInfoSize", 40,
-        {"draw_call_count": 4, "encoder_index": 6, "type_hint": 9},
+        {"draw_call_count": 4, "type_hint": 9},
     )
-    # pipelineStateInfoData:
-    #   [0] object_id, [1] pad, [2-3] ptr (u64), [4] unknown,
-    #   [5] pad, [6] vertex_func_index, [7] fragment_func_index,
-    #   [8] pad, [9] num_functions
+    # 0 object_id, 2-3 ptr, 6 vertex_func_index, 7 fragment_func_index, 9 num_functions
     result["pipelines"] = _records(
         objects, root, "pipelineStateInfoData", "pipelineStateInfoSize", 40,
         {"vertex_func_index": 6, "fragment_func_index": 7},
     )
-    # functionInfoData:
-    #   [0] object_id, [1] pad, [2-3] ptr (u64), [4] unknown,
-    #   [5] pad, [6] shader_type (0=vertex, 1=fragment),
-    #   [7] string_index (into strings array), [8] pipeline_func_type,
-    #   [9] pipeline_func_index, [10] pad, [11] pad
+    # 0 object_id, 2-3 ptr, 6 shader_type (0=vertex, 1=fragment), 7 string_index,
+    # 8 pipeline_func_type, 9 pipeline_func_index
     result["functions"] = _records(
         objects, root, "functionInfoData", "functionInfoSize", 48,
         {"string_index": 7},
@@ -267,7 +224,6 @@ def parse_gpuprofiler_raw(gputrace_dir):
 
 
 def _get_nsdata(objects, root, key):
-    """Extract raw bytes from an NSData-wrapped field."""
     obj = resolve_uid(objects, root.get(key))
     if isinstance(obj, dict) and "NS.data" in obj:
         return obj["NS.data"]
@@ -277,13 +233,7 @@ def _get_nsdata(objects, root, key):
 
 
 def _records(objects, root, data_key, size_key, default_size, fields):
-    """
-    Parse an array of fixed-size records of little-endian u32s, as one dict per
-    record mapping each name in `fields` to the u32 at its index. The record
-    size comes from `size_key` in the root, else `default_size`; a trailing
-    partial record is ignored, and records too short to hold every field
-    yield nothing.
-    """
+    """A dict per record, of the u32s at the indices in `fields`."""
     data = _get_nsdata(objects, root, data_key)
     entry_size = root.get(size_key, default_size)
     if not data or entry_size // 4 <= max(fields.values()):
@@ -296,12 +246,7 @@ def _records(objects, root, data_key, size_key, default_size, fields):
     ]
 
 
-# ---------------------------------------------------------------------------
-# Shader profiler data (nested plists)
-# ---------------------------------------------------------------------------
-
 def _parse_shader_profiler_data(outer_objects, sp_items):
-    """Parse the shaderProfilerData array of nested plists."""
     result = {
         "gpu_config": {},
         "counter_defs": {},
@@ -319,8 +264,7 @@ def _parse_shader_profiler_data(outer_objects, sp_items):
         elif "Command Buffer Timestamps" in kv:
             _parse_cb_timestamps(nobjs, kv, result)
         elif "Num Encoders" in kv and "Frame Time Data" in kv:
-            # The frame time summary: nothing in it is printed, but it is not
-            # a counter blob either.
+            # Nothing in this is printed.
             pass
         elif "ShaderProfilerData" in kv:
             result["gprwcntr_entries"] += 1
@@ -329,7 +273,6 @@ def _parse_shader_profiler_data(outer_objects, sp_items):
 
 
 def _parse_counter_config(nobjs, kv, result):
-    """Extract GPU config and counter definitions."""
     result["gpu_config"] = scalars(nobjs, kv.get("DerivedCounterConfigurationVariables"))
 
     dcd = kv.get("DerivedCounterDictionary")
@@ -344,7 +287,6 @@ def _parse_counter_config(nobjs, kv, result):
 
 
 def _extract_counter_defs(nobjs, dc_resolved, result):
-    """Extract limiter counter definitions."""
     for name, val in dc_resolved.items():
         ctr = resolve_dict(nobjs, val) if isinstance(val, dict) else val
         if not isinstance(ctr, dict):
@@ -357,21 +299,15 @@ def _extract_counter_defs(nobjs, dc_resolved, result):
 
 
 def _parse_cb_timestamps(nobjs, kv, result):
-    """Parse Command Buffer Timestamps from summary entry."""
     cbt = kv.get("Command Buffer Timestamps")
     if not isinstance(cbt, bytes) or len(cbt) < 16:
         return
-    # (start, end) u64 pairs; a trailing odd value has no partner.
+    # (start, end) pairs of u64 ticks.
     result["command_buffer_timestamps"] = list(struct.iter_unpack("<QQ", cbt[: len(cbt) - len(cbt) % 16]))
     result["perf_state"] = scalars(nobjs, kv.get("Frame Consistent Perf Info"))
 
 
-# ---------------------------------------------------------------------------
-# GPU timeline data (nested plists)
-# ---------------------------------------------------------------------------
-
 def _parse_timeline_data(outer_objects, tl_items):
-    """Parse gpuTimelineData entries."""
     result = {
         "counter_config": {},
         "summary": {},
@@ -394,7 +330,6 @@ def _parse_timeline_data(outer_objects, tl_items):
 
 
 def _parse_timeline_summary(nobjs, kv, result):
-    """Parse the timeline summary: timebase, tile size, GPU config, samples."""
     tb = kv.get("Timebase")
     if isinstance(tb, dict) and "NS.objects" in tb:
         tb_items = resolve_array(nobjs, tb)
@@ -404,7 +339,6 @@ def _parse_timeline_summary(nobjs, kv, result):
 
     eti = kv.get("Encoder Tile Info")
     if isinstance(eti, bytes) and len(eti) >= 16:
-        # (origin_x, origin_y, width, height)
         _, _, width, height = struct.unpack("<IIII", eti[:16])
         result["summary"]["tile_width"] = width
         result["summary"]["tile_height"] = height
@@ -434,12 +368,7 @@ def _parse_timeline_summary(nobjs, kv, result):
         result["summary"]["counter_sample_groups"] = enc_summaries
 
 
-# ---------------------------------------------------------------------------
-# Pretty printing
-# ---------------------------------------------------------------------------
-
 def format_bytes(n):
-    """Format byte count for display."""
     if n >= 1024 * 1024:
         return f"{n / (1024 * 1024):.1f} MB"
     if n >= 1024:
@@ -448,7 +377,6 @@ def format_bytes(n):
 
 
 def print_summary(gputrace_dir):
-    """Main entry point: parse everything and print the summary."""
     metadata = parse_metadata(gputrace_dir)
     expert = parse_expert_config(gputrace_dir)
     profiler = parse_gpuprofiler_raw(gputrace_dir)
@@ -481,32 +409,8 @@ def print_summary(gputrace_dir):
     num_cores = gpu_config.get("num_cores", "?")
     num_frags = gpu_config.get("num_frags", "?")
 
-    gpu_codename_map = {
-        "Titan": "M1",
-        "Ellis": "M1 Pro",
-        "Jade": "M1 Max",
-        "Rhodes": "M1 Ultra",
-        "Staten": "M2",
-        "Lobos": "M2 Pro",
-        "Bali": "M2 Max",
-        "Palma": "M2 Ultra",
-        "Ibiza": "M3",
-        "Vail": "M3 Pro",
-        "Coll": "M3 Max",
-        "Fuji": "M3 Ultra",
-        "Donan": "M4",
-        "Brava": "M4 Pro",
-        "Tahoe": "M4 Max",
-    }
-
-    chip_name = gpu_codename_map.get(device_name, "")
-    if chip_name:
-        full_device = f"{chip_name} ({device_name})"
-    else:
-        full_device = device_name
-
     print(
-        f"Device: Apple {full_device}"
+        f"Device: {device_name}"
         f", {num_cores} cores, {num_frags} fragment units"
     )
     print(f"Metal: {metal_ver}, macOS {os_ver}" + (f" ({build})" if build else ""))
@@ -574,35 +478,33 @@ def print_summary(gputrace_dir):
 
     func_lookup = {}
     for fi, fn in enumerate(functions):
-        si = fn.get("string_index", -1)
-        func_lookup[fi] = strings[si] if 0 <= si < len(strings) else f"func_{fi}"
+        si = fn["string_index"]
+        func_lookup[fi] = strings[si] if si < len(strings) else f"func_{fi}"
 
-    # Command buffer i is taken to be encoder i when the counts match, so both
-    # are keyed by position: the lookup below is by position too.
+    # If the counts match, command buffer i is taken to be encoder i.
     enc_durations = {}
     if len(cb_durations) == len(encoders):
         enc_durations = {i: dur for i, (_, dur) in enumerate(cb_durations)}
 
     for i, enc in enumerate(encoders):
-        enc_type = encoder_types.get(enc.get("type_hint", -1), "Unknown")
-        draw_count = enc.get("draw_call_count", 0)
+        enc_type = encoder_types.get(enc["type_hint"], "Unknown")
+        draw_count = enc["draw_call_count"]
         dur = enc_durations.get(i)
         dur_str = f" ({dur:.2f} ms)" if dur and dur > 0.01 else ""
 
-        if enc.get("type_hint") == 1:
+        if enc["type_hint"] == 1:
             print(f"  Encoder {i} ({enc_type}): {draw_count} draw calls{dur_str}")
         elif draw_count:
             print(f"  Encoder {i} ({enc_type}): {draw_count} commands{dur_str}")
         else:
             print(f"  Encoder {i} ({enc_type}){dur_str}")
 
-    if pipelines:
-        for i, pip in enumerate(pipelines):
-            vf_idx = pip.get("vertex_func_index", 0xFFFFFFFF)
-            ff_idx = pip.get("fragment_func_index", 0xFFFFFFFF)
-            vs_name = func_lookup.get(vf_idx, "?") if vf_idx != 0xFFFFFFFF else "none"
-            fs_name = func_lookup.get(ff_idx, "?") if ff_idx != 0xFFFFFFFF else "none"
-            print(f"  Pipeline {i}: {vs_name} / {fs_name}")
+    for i, pip in enumerate(pipelines):
+        vf_idx = pip["vertex_func_index"]
+        ff_idx = pip["fragment_func_index"]
+        vs_name = func_lookup.get(vf_idx, "?") if vf_idx != 0xFFFFFFFF else "none"
+        fs_name = func_lookup.get(ff_idx, "?") if ff_idx != 0xFFFFFFFF else "none"
+        print(f"  Pipeline {i}: {vs_name} / {fs_name}")
 
     tw = summary.get("tile_width", 0)
     th = summary.get("tile_height", 0)
@@ -722,10 +624,6 @@ def print_summary(gputrace_dir):
 
     print()
 
-
-# ---------------------------------------------------------------------------
-# Main
-# ---------------------------------------------------------------------------
 
 def main():
     if len(sys.argv) < 2:

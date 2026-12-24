@@ -8,10 +8,11 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
-rsfractal-mandelbrot = { path = "../mandelbrot" }
-dashu = { version = "*", default-features = false, features = ["std", "serde"] }
+rsfractal-mandelbrot.workspace = true
+dashu.workspace = true
 serde_json = "*"
-image = { version = "*", default-features = false, features = ["png"] }
-rsfractal-gpu = { path = "../gpu" }
-rayon = "*"
-clap = { version = "*", features = ["derive", "env"] }
+image.workspace = true
+rsfractal-gpu = { workspace = true, features = ["testing"] }
+bytemuck.workspace = true
+rayon.workspace = true
+clap = { workspace = true, features = ["env"] }

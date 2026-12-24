@@ -1,46 +1,30 @@
 use clap::Parser;
 use rayon::prelude::*;
+use rsfractal_mandelbrot::mandelbrot::NOT_ESCAPED;
 use rsfractal_mandelbrot::shading::distance_shade;
 use rsfractal_mandelbrot::wide::Cx;
-use rsfractal_tools::state;
-use rsfractal_tools::timing::{quantile, time};
-use rsfractal_tools::truth::{Escape, Landed, Truth, rendered};
+use rsfractal_tools::state::SizedStates;
+use rsfractal_tools::timing::{quantile, sorted, time};
+use rsfractal_tools::truth::{Escape, Landed, Truth};
 
-/// Measures the exterior distance estimate both renderers shade with —
-/// `Mandelbrot::distance_data`, `2·|z|·ln|z| / |∂z/∂c|` in pixels, from the f32
-/// loops with their BLA runs, rebases and changes of scale — against the same
-/// estimate worked out far more precisely.
+/// Measures the error of the renderers' distance estimate, `2·|z|·ln|z| / |∂z/∂c|`
+/// in pixels, against a far more precise one.
 ///
-/// The truth is `rsfractal_tools::truth`'s, taken at the pixel's `δc` as the
-/// renderer sees it (its f32 basis), so what is measured is the loops'
-/// arithmetic and not where the pixel is. `∂z/∂c` rides along as f64 with an
-/// exponent of its own, multiplied by `z` taken as `(Z/S + w)·S`, so neither
-/// the derivative past 1e308 nor a `z` that passes below f64's range near a
-/// deep minibrot is lost.
-///
-/// Reported over the pixels that escape at the same count in both: the error
-/// of the estimate, as `|log2(ours / truth)|`, in percent — its median, 99th
-/// percentile and worst — and the share of pixels whose distance shading
-/// (`shading::distance_shade`) moves by more than a code value's worth, 1/255.
+/// Prints the median, p99 and worst error, and the share of pixels whose shading
+/// moves by more than 1/255. Pixels that escape at another count are left out.
 #[derive(Parser)]
 #[command(verbatim_doc_comment)]
 struct Args {
-    /// Draw at this size instead of the state's, keeping the zoom's width.
-    #[arg(long, value_name = "WxH", value_parser = state::parse_size)]
-    size: Option<(usize, usize)>,
-    /// Check the truth on N pixels spread over the frame, iterating each one's
-    /// own `c` from scratch in high precision with the derivative beside it.
+    /// Check the truth on N pixels by plain high-precision iteration.
     #[arg(long, value_name = "N", default_value_t = 0)]
     verify: usize,
-    /// Saved views: a `state.json`, or the directory holding one.
-    #[arg(required = true, value_name = "STATE")]
-    states: Vec<String>,
+    #[command(flatten)]
+    views: SizedStates,
 }
 
-/// `∂z/∂c` carried beside an iteration.
+/// `∂z/∂c`, in `Cx` because it can overflow f64.
 struct Derivative {
     u: Cx,
-    /// The value it belongs to, for the next step.
     z: Cx,
 }
 
@@ -57,7 +41,7 @@ impl Derivative {
         self.z = Cx::new(landed.scaled[0], landed.scaled[1]).scale(landed.k);
     }
 
-    /// `log2` of `|z|·log2|z| / |u|` at the escape, and its count.
+    /// `log2(|z|·log2|z| / |u|)` at the escape, and the iteration count.
     fn distance(self, (norm, n): Escape, max_iterations: usize) -> Option<(f64, usize)> {
         let log2_z = 0.5 * norm.log2();
         (n < max_iterations).then(|| (log2_z + log2_z.log2() - self.u.log2_abs(), n))
@@ -66,12 +50,12 @@ impl Derivative {
 
 fn main() {
     let options = Args::parse();
-    for state in &options.states {
-        let m = state::ready(state, options.size);
+    for (name, mut m) in options.views.load() {
+        m.shading.distance = true;
+        m.update_perturbation_state();
         let (width, height, max_iterations) = (m.width, m.height, m.max_iterations);
-        let spacing = 2.0 * m.zoom.x / width as f64;
-        // log2(2·ln 2 / spacing): from |z|·log2|z| / |u| to pixels.
-        let bias = 1.0 + std::f64::consts::LN_2.log2() - spacing.log2();
+        // log2(2·ln 2 / spacing): converts to pixels.
+        let bias = 1.0 + std::f64::consts::LN_2.log2() - m.pixel_spacing().log2();
 
         let (ms, (truth, exact)) = time(|| {
             let truth = Truth::new(&m);
@@ -86,26 +70,26 @@ fn main() {
             (truth, exact)
         });
 
-        let ours = m.distance_data();
-        let escapes = rendered(&m);
+        let frame = m.escape_frame();
+        let ours = frame.extra.expect("the frame shades");
         let (mut errors, mut shade_moved, mut miscounted) = (Vec::new(), 0usize, 0usize);
-        for ((&distance, &(_, count)), exact) in ours.iter().zip(&escapes).zip(&exact) {
+        for ((extra, &[count, _]), exact) in ours.iter().zip(&frame.escape).zip(&exact) {
             match exact {
-                Some((log2_truth, n)) if *n == count => {
+                Some((log2_truth, n)) if *n == count as usize => {
+                    let distance = f32::from_bits(extra[1]);
                     let log2_truth = log2_truth + bias;
-                    errors.push(((distance as f64).log2() - log2_truth).abs());
-                    let (a, b) = (distance_shade(distance.log2()), distance_shade(log2_truth as f32));
+                    errors.push((distance as f64 - log2_truth).abs());
+                    let (a, b) = (distance_shade(distance), distance_shade(log2_truth as f32));
                     shade_moved += ((a - b).abs() > 1.0 / 255.0) as usize;
                 }
-                None if count >= max_iterations => {}
+                None if count == NOT_ESCAPED => {}
                 _ => miscounted += 1,
             }
         }
-        errors.sort_by(f64::total_cmp);
+        let errors = sorted(errors);
         let pct = |log2_error: f64| 100.0 * (log2_error.exp2() - 1.0);
         println!(
-            "{}: {width}x{height}, zoom {:.3e}, {} compared, {miscounted} escape elsewhere, truth in {:.1}s",
-            state::name(state),
+            "{name}: {width}x{height}, zoom {:.3e}, {} compared, {miscounted} escape elsewhere, truth in {:.1}s",
             m.zoom.x,
             errors.len(),
             ms / 1000.0

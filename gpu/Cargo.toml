@@ -10,18 +10,19 @@ license.workspace = true
 description = "The Mandelbrot renderer on the GPU, for a window or a web page"
 
 [features]
-# Devices and views for tests: see src/testing.rs.
-testing = []
+# Test devices and views: src/testing.rs.
+testing = ["rsfractal-mandelbrot/testing"]
 
 [dependencies]
-rsfractal-mandelbrot = { path = "../mandelbrot" }
-bytemuck = { version = "*", features = ["derive"] }
+rsfractal-mandelbrot.workspace = true
+bytemuck.workspace = true
 
-# The version egui-wgpu builds on, since a second wgpu would not share a Device
-# with egui's renderer: raise it when egui-wgpu's goes up.
+[dev-dependencies]
+rsfractal-mandelbrot = { workspace = true, features = ["testing"] }
+
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-wgpu = "30"
+wgpu = { workspace = true, default-features = true }
 
-# The browser's own WebGPU, and no other backend.
+# Only the browser's WebGPU backend.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-wgpu = { version = "30", default-features = false, features = ["std", "wgsl", "webgpu"] }
+wgpu = { workspace = true, features = ["std", "wgsl", "webgpu"] }

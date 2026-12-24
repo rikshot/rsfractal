@@ -1,6 +1,4 @@
-//! The Mandelbrot renderer on the GPU: what iterates, colours and averages a
-//! frame, apart from what shows it, so that a window and a web page draw with
-//! the same one. See [`MandelbrotRenderer`].
+//! The GPU renderer, shared by the native window and the web page.
 
 pub mod device;
 mod renderer;
@@ -9,8 +7,8 @@ pub mod testing;
 mod timer;
 
 pub use renderer::{
-    Accumulation, ColourParams, FRACTAL_FORMAT, FractalResources, Frame, FrameContent, MandelbrotRenderer, PaletteKey,
-    Planes, Uniforms, read_back, texture,
+    Accumulation, ColourParams, FRACTAL_FORMAT, FractalResources, Frame, MandelbrotRenderer, PaletteKey, Planes,
+    Uniforms, cleared, read_back, read_buffer, texture,
 };
 pub use timer::GpuTimer;
 pub use wgpu;

@@ -1,6 +1,6 @@
 [workspace]
 members = ["mandelbrot", "gpu", "viewer", "gui", "wasm", "tools"]
-# Without the web app, so that `cargo run` has one thing to run: the viewer.
+# Without the web app and the tools, so that `cargo run` starts the viewer.
 default-members = ["mandelbrot", "gpu", "viewer", "gui"]
 resolver = "3"
 
@@ -14,16 +14,29 @@ homepage = "https://rikshot.github.io/rsfractal"
 repository = "https://github.com/rikshot/rsfractal"
 license = "MIT"
 
+[workspace.dependencies]
+rsfractal-mandelbrot = { path = "mandelbrot" }
+rsfractal-gpu = { path = "gpu" }
+rsfractal-viewer = { path = "viewer" }
+bytemuck = { version = "*", features = ["derive"] }
+clap = { version = "*", features = ["derive"] }
+dashu = { version = "*", default-features = false, features = ["std"] }
+egui = "*"
+egui_kittest = "*"
+image = { version = "*", default-features = false, features = ["png"] }
+rayon = "*"
+# std's Instant panics in a browser.
+web-time = "*"
+# wgpu must be the version egui-wgpu uses, or they cannot share a Device.
+egui-wgpu = { version = "*", default-features = false }
+wgpu = { version = "30", default-features = false }
+
 [profile.release]
 lto = "fat"
 codegen-units = 1
-opt-level = 3
 
 [profile.bench]
-inherits = "release"
 debug = true
 
-# The tests iterate millions of points, so the crate that does it is optimised,
-# with a dev build's checks left on.
 [profile.dev.package.rsfractal-mandelbrot]
 opt-level = 2

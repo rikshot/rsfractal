@@ -1,8 +1,7 @@
-//! A device to render on.
+//! Picks a GPU adapter and creates a device on it.
 
-/// Polls a future to completion on this thread. wgpu's native backends resolve
-/// their futures without an executor, so spinning is all this needs. A browser's
-/// resolve only once its thread is let go, so there this would never return.
+/// Spinning is enough for wgpu's native backends, which need no executor. In a
+/// browser this would never return.
 #[cfg(not(target_arch = "wasm32"))]
 fn block_on<F: std::future::Future>(f: F) -> F::Output {
     let mut f = std::pin::pin!(f);
@@ -16,9 +15,7 @@ fn block_on<F: std::future::Future>(f: F) -> F::Output {
     }
 }
 
-/// The adapter to render with, and a device on it. `surface`, when there is a
-/// window, is one the adapter has to be able to present to. An error says what
-/// there was none of.
+/// `surface` is one that the adapter must be able to present to.
 pub async fn request(
     instance: &wgpu::Instance,
     surface: Option<&wgpu::Surface<'_>>,
@@ -35,7 +32,7 @@ pub async fn request(
     Ok((adapter, device, queue))
 }
 
-/// [`request`], for what cannot go on without.
+/// [`request`], but blocks, and panics on failure.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn request_device(
     instance: &wgpu::Instance,
@@ -44,12 +41,9 @@ pub fn request_device(
     block_on(request(instance, surface)).unwrap_or_else(|e| panic!("{e}"))
 }
 
-/// The defaults, but for texture and buffer sizes, which are the adapter's
-/// own: a window or a dump can be larger than the defaults' textures, and a
-/// reference orbit and its table are storage buffers as long as the iteration
-/// budget — the defaults' 128 MiB binding holds an orbit of only 8 million
-/// iterations, where an Apple GPU binds gigabytes. What does not fit even so
-/// is drawn on the CPU: see [`crate::MandelbrotRenderer::sync`].
+/// The defaults, except that textures and buffers can be as large as the
+/// adapter allows: a long reference orbit doesn't fit in the default 128 MiB
+/// binding.
 fn device_limits(adapter: &wgpu::Limits) -> wgpu::Limits {
     wgpu::Limits {
         max_buffer_size: adapter.max_buffer_size,
@@ -58,8 +52,6 @@ fn device_limits(adapter: &wgpu::Limits) -> wgpu::Limits {
     }
 }
 
-/// A device on `adapter` with exactly `limits`, and timestamp queries where
-/// the adapter has them, for the headless modes to time the GPU with.
 async fn with_limits(adapter: &wgpu::Adapter, limits: wgpu::Limits) -> Result<(wgpu::Device, wgpu::Queue), String> {
     adapter
         .request_device(&wgpu::DeviceDescriptor {
@@ -71,7 +63,6 @@ async fn with_limits(adapter: &wgpu::Adapter, limits: wgpu::Limits) -> Result<(w
         .map_err(|e| format!("Failed to create device: {e}"))
 }
 
-/// [`with_limits`], for tests of what does not fit.
 #[cfg(all(any(test, feature = "testing"), not(target_arch = "wasm32")))]
 pub(crate) fn device_with_limits(adapter: &wgpu::Adapter, limits: wgpu::Limits) -> (wgpu::Device, wgpu::Queue) {
     block_on(with_limits(adapter, limits)).unwrap_or_else(|e| panic!("{e}"))
@@ -81,8 +72,6 @@ pub(crate) fn device_with_limits(adapter: &wgpu::Adapter, limits: wgpu::Limits) 
 mod tests {
     use super::*;
 
-    /// The device asks for the adapter's texture and buffer sizes, which are
-    /// no smaller than the defaults it asks for otherwise.
     #[test]
     fn the_device_binds_what_the_adapter_can() {
         let (adapter, device, _) = request_device(&wgpu::Instance::default(), None);

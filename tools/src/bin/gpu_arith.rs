@@ -1,35 +1,22 @@
 use clap::Parser;
 use rsfractal_gpu::device::request_device;
-use rsfractal_gpu::{read_back, texture, wgpu};
+use rsfractal_gpu::testing::run_kernel;
+use rsfractal_gpu::{cleared, read_back, texture, wgpu};
 use rsfractal_mandelbrot::mandelbrot::linear_to_srgb;
 use rsfractal_tools::rng::Rng;
-use rsfractal_tools::timing::quantile;
+use rsfractal_tools::timing::{quantile, sorted};
 
-/// How this machine's GPU does the f32 arithmetic the shaders rely on, measured
-/// against what the CPU does — the questions behind every CPU/GPU pixel
-/// difference.
-///
-/// - Contraction: whether `a*b + c` written plainly comes back fused, and whether
-///   an explicit `fma` does.
-/// - Transcendentals: `log`, `log2`, `exp2` and `pow` in ulps from the correctly
-///   rounded answer.
-/// - `round` of a half, and whether subnormal results are flushed to zero.
-/// - The palette texture: how finely the sampler's linear filter weights are
-///   quantised, and how the sRGB render target rounds on the way out against the
-///   CPU's encode table.
-///
-/// wgpu compiles every shader with the Metal compiler's defaults, which is fast
-/// math: so this is the arithmetic the GUI's shaders actually get.
+/// Measures how this machine's GPU does f32 arithmetic in shaders, compared with
+/// the CPU: fused multiply-adds, transcendentals, `round`, subnormals, texture
+/// filter weights and sRGB encoding.
 #[derive(Parser)]
 #[command(verbatim_doc_comment)]
 struct Args;
 
-/// A f32 with a full mantissa, uniform in `[lo, hi)`.
 fn uniform(rng: &mut Rng, lo: f64, hi: f64) -> f32 {
     (lo + (hi - lo) * rng.unit()) as f32
 }
 
-/// Uniform in its logarithm.
 fn log_uniform(rng: &mut Rng, lo: f64, hi: f64) -> f32 {
     (lo.ln() + (hi.ln() - lo.ln()) * rng.unit()).exp() as f32
 }
@@ -39,18 +26,6 @@ struct Gpu {
     queue: wgpu::Queue,
 }
 
-fn bytes(v: &[[f32; 4]]) -> Vec<u8> {
-    v.iter().flatten().flat_map(|x| x.to_le_bytes()).collect()
-}
-
-fn texels(b: &[u8]) -> Vec<[f32; 4]> {
-    b.as_chunks::<16>()
-        .0
-        .iter()
-        .map(|t| std::array::from_fn(|i| f32::from_le_bytes(t[4 * i..4 * i + 4].try_into().unwrap())))
-        .collect()
-}
-
 impl Gpu {
     fn new() -> Self {
         let (adapter, device, queue) = request_device(&wgpu::Instance::default(), None);
@@ -58,19 +33,7 @@ impl Gpu {
         Gpu { device, queue }
     }
 
-    fn read(&self, buffer: &wgpu::Buffer) -> Vec<u8> {
-        let slice = buffer.slice(..);
-        slice.map_async(wgpu::MapMode::Read, |r| r.unwrap());
-        let _ = self.device.poll(wgpu::PollType::Wait {
-            submission_index: None,
-            timeout: None,
-        });
-        slice.get_mapped_range().unwrap().to_vec()
-    }
-
-    /// `output[i] = <body>` over `input`, where the body sees `v = input[i]`.
     fn compute(&self, body: &str, input: &[[f32; 4]]) -> Vec<[f32; 4]> {
-        use wgpu::util::DeviceExt;
         let source = format!(
             "@group(0) @binding(0) var<storage, read> input: array<vec4f>;
 @group(0) @binding(1) var<storage, read_write> output: array<vec4f>;
@@ -82,67 +45,15 @@ fn main(@builtin(global_invocation_id) id: vec3u) {{
     {body}
 }}"
         );
-        let device = &self.device;
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: None,
             source: wgpu::ShaderSource::Wgsl(source.into()),
         });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: None,
-            layout: None,
-            module: &module,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-        let size = (input.len() * 16) as u64;
-        let input_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: None,
-            contents: &bytes(input),
-            usage: wgpu::BufferUsages::STORAGE,
-        });
-        let output = device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let staging = device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
-            layout: &pipeline.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: input_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: output.as_entire_binding(),
-                },
-            ],
-        });
-        let mut encoder = device.create_command_encoder(&Default::default());
-        {
-            let mut pass = encoder.begin_compute_pass(&Default::default());
-            pass.set_pipeline(&pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
-            pass.dispatch_workgroups((input.len() as u32).div_ceil(64), 1, 1);
-        }
-        encoder.copy_buffer_to_buffer(&output, 0, &staging, 0, size);
-        self.queue.submit(std::iter::once(encoder.finish()));
-        texels(&self.read(&staging))
+        run_kernel(&self.device, &self.queue, &module, "main", input, input.len())
     }
 
-    /// A fragment pass, one pixel per input in rows of 256, into a `format`
-    /// target.
-    /// The shader sees `v = input[pixel]` and the palette as `palette` with
-    /// the GUI's sampler `palette_sampler`, and returns `<body>`.
+    /// One pixel per input, 256 to a row. `body` returns the colour, from `v` (its input), `palette` and
+    /// `palette_sampler`.
     fn fragment(&self, body: &str, input: &[[f32; 4]], palette: &[[u8; 4]], format: wgpu::TextureFormat) -> Vec<u8> {
         use wgpu::util::DeviceExt;
         let device = &self.device;
@@ -181,18 +92,14 @@ fn fs_main(@builtin(position) p: vec4f) -> @location(0) vec4f {{
                 module: &module,
                 entry_point: Some("fs_main"),
                 compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
+                targets: &[Some(format.into())],
             }),
             cache: None,
             multiview_mask: None,
         });
         let input_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: None,
-            contents: &bytes(input),
+            contents: bytemuck::cast_slice(input),
             usage: wgpu::BufferUsages::STORAGE,
         });
         let palette = device
@@ -222,7 +129,7 @@ fn fs_main(@builtin(position) p: vec4f) -> @location(0) vec4f {{
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        // Only the bindings the body uses survive into the layout.
+        // The automatic layout only has the bindings that `body` uses.
         let layout = pipeline.get_bind_group_layout(0);
         let mut entries = vec![wgpu::BindGroupEntry {
             binding: 0,
@@ -251,15 +158,7 @@ fn fs_main(@builtin(position) p: vec4f) -> @location(0) vec4f {{
         let mut encoder = device.create_command_encoder(&Default::default());
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                    depth_slice: None,
-                })],
+                color_attachments: &[cleared(&view, wgpu::Color::BLACK)],
                 ..Default::default()
             });
             pass.set_pipeline(&pipeline);
@@ -271,7 +170,6 @@ fn fs_main(@builtin(position) p: vec4f) -> @location(0) vec4f {{
     }
 }
 
-/// Distance in ulps between `got` and the correctly rounded `exact`.
 fn ulps(got: f32, exact: f64) -> f64 {
     let rounded = exact as f32;
     if got == rounded {
@@ -281,13 +179,12 @@ fn ulps(got: f32, exact: f64) -> f64 {
     (got as f64 - exact).abs() / ulp
 }
 
-fn histogram(name: &str, errors: &[f64]) {
+fn histogram(name: &str, errors: Vec<f64>) {
     let exact = errors.iter().filter(|e| **e == 0.0).count();
-    let mut sorted = errors.to_vec();
-    sorted.sort_by(f64::total_cmp);
+    let sorted = sorted(errors);
     println!(
         "  {name:<34} correctly rounded {:6.2}%, ulps p50 {:.2} p99 {:.2} max {:.2}",
-        100.0 * exact as f64 / errors.len() as f64,
+        100.0 * exact as f64 / sorted.len() as f64,
         quantile(&sorted, 0.5),
         quantile(&sorted, 0.99),
         quantile(&sorted, 1.0)
@@ -304,7 +201,6 @@ fn main() {
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     const N: usize = 1 << 16;
 
-    // Contraction.
     let input: Vec<[f32; 4]> = (0..N)
         .map(|_| std::array::from_fn(|_| uniform(&mut rng, -2.0, 2.0)))
         .collect();
@@ -313,7 +209,6 @@ fn main() {
         &input,
     );
     let count = |f: &dyn Fn(&[f32; 4], &[f32; 4]) -> bool| input.iter().zip(&out).filter(|(v, o)| f(v, o)).count();
-    // Only the inputs where fusing changes the answer say anything.
     let telling = count(&|v, _| v[0].mul_add(v[1], v[2]) != v[0] * v[1] + v[2]);
     println!("contraction ({telling} of {N} inputs where fusing changes a*b + c):");
     println!(
@@ -352,7 +247,6 @@ fn main() {
         share(count(&|v, o| o[1] == v[2].abs().sqrt()), N),
     );
 
-    // Transcendentals, over the ranges the smooth colouring feeds them.
     let input: Vec<[f32; 4]> = (0..N)
         .map(|i| {
             [
@@ -363,41 +257,34 @@ fn main() {
             ]
         })
         .collect();
-    let out = gpu.compute(
-        "output[i] = vec4f(log(v.x), log2(v.y), exp2(v.z), pow(fract(v.x * 1e-3) + 1e-4, v.w));",
-        &input,
-    );
+    let out = gpu.compute("output[i] = vec4f(log(v.x), log2(v.y), exp2(v.z), 0.0);", &input);
     println!("transcendentals ({N} inputs):");
     let errors = |f: &dyn Fn(&[f32; 4], &[f32; 4]) -> f64| -> Vec<f64> {
         input.iter().zip(&out).map(|(v, o)| f(v, o)).collect()
     };
-    histogram(
-        "log(x), x in [1, 1e30]",
-        &errors(&|v, o| ulps(o[0], (v[0] as f64).ln())),
-    );
+    histogram("log(x), x in [1, 1e30]", errors(&|v, o| ulps(o[0], (v[0] as f64).ln())));
     histogram(
         "log2(x), x in [0.5, 3]",
-        &errors(&|v, o| ulps(o[1], (v[1] as f64).log2())),
+        errors(&|v, o| ulps(o[1], (v[1] as f64).log2())),
     );
     histogram(
         "exp2(x), x in [-20, 0]",
-        &errors(&|v, o| ulps(o[2], (v[2] as f64).exp2())),
+        errors(&|v, o| ulps(o[2], (v[2] as f64).exp2())),
     );
-    // `fract` of a product is itself rounded on the GPU, so the base is
-    // recomputed the GPU's way: only exact products are kept.
-    let pow_errors: Vec<f64> = input
+    let powers: Vec<[f32; 4]> = input
         .iter()
-        .zip(&out)
-        .filter_map(|(v, o)| {
-            let base = (v[0] * 1e-3).fract() + 1e-4;
-            (o[3].is_finite()).then(|| ulps(o[3], (base as f64).powf(v[3] as f64)))
-        })
+        .map(|v| [(v[0] * 1e-3).fract() + 1e-4, v[3], 0.0, 0.0])
         .collect();
-    histogram("pow(x, {0.7, 1, 1.3}), x in (0, 1]", &pow_errors);
+    let raised = gpu.compute("output[i] = vec4f(pow(v.x, v.y), 0.0, 0.0, 0.0);", &powers);
+    let pow_errors = powers
+        .iter()
+        .zip(&raised)
+        .map(|(v, o)| ulps(o[0], (v[0] as f64).powf(v[1] as f64)))
+        .collect();
+    histogram("pow(x, {0.7, 1, 1.3}), x in (0, 1]", pow_errors);
     let cpu: Vec<f64> = input.iter().map(|v| ulps(v[0].ln(), (v[0] as f64).ln())).collect();
-    histogram("CPU f32::ln, for comparison", &cpu);
+    histogram("CPU f32::ln, for comparison", cpu);
 
-    // round() of halves and subnormal results.
     let input: Vec<[f32; 4]> = (0..64)
         .map(|i| [i as f32 - 31.5, 1.5e-39, 1e-20, -130.0 + (i % 8) as f32])
         .collect();
@@ -422,8 +309,6 @@ fn main() {
         (-130f32).exp2()
     );
 
-    // The palette sampler: filter weights. A two-texel palette, black and
-    // white, sampled across the gap between their centres.
     let samples = 4096;
     let input: Vec<[f32; 4]> = (0..samples)
         .map(|i| [(1.0 + i as f32 / samples as f32) / 4.0, 0.0, 0.0, 0.0])
@@ -434,7 +319,7 @@ fn main() {
         [255, 255, 255, 255],
         [255, 255, 255, 255],
     ];
-    let out = texels(&gpu.fragment(
+    let out = bytemuck::pod_collect_to_vec::<u8, [f32; 4]>(&gpu.fragment(
         "return textureSampleLevel(palette, palette_sampler, vec2f(v.x, 0.5), 0.0);",
         &input,
         &palette,
@@ -452,7 +337,6 @@ fn main() {
         (weights.len() as f64).log2()
     );
 
-    // The sRGB target's encode against the exact curve and the CPU's table.
     let values: Vec<[f32; 4]> = (0..N).map(|_| [uniform(&mut rng, 0.0, 1.0), 0.0, 0.0, 1.0]).collect();
     let out = gpu.fragment(
         "return vec4f(v.x, v.x, v.x, 1.0);",

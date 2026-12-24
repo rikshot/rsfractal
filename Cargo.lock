@@ -2564,6 +2564,7 @@ name = "rsfractal-gui"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "clap",
  "egui",
  "egui-wgpu",
  "egui-winit",
@@ -2572,7 +2573,6 @@ dependencies = [
  "rsfractal-gpu",
  "rsfractal-mandelbrot",
  "rsfractal-viewer",
- "serde_json",
  "winit",
 ]
 
@@ -2595,6 +2595,7 @@ dependencies = [
 name = "rsfractal-tools"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "clap",
  "dashu",
  "image",
@@ -2628,7 +2629,6 @@ dependencies = [
  "rsfractal-gpu",
  "rsfractal-mandelbrot",
  "rsfractal-viewer",
- "serde_json",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",

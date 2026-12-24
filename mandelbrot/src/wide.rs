@@ -1,8 +1,4 @@
-//! Real and complex numbers in f64's precision with an exponent of their own,
-//! for what passes f64's range at depth: the derivatives and steps that find a
-//! nucleus ([`crate::nucleus`]), and the coefficients and bounds of the LA
-//! table ([`crate::la`]), where at a zoom of 1e-300 a bound is near 1e-307 and
-//! a coefficient past 1e150.
+//! Real and complex numbers with f64 precision and a separate exponent, for values outside f64's range.
 
 use std::ops::{Add, Div, Mul};
 
@@ -10,12 +6,11 @@ use dashu::complex::CBig;
 use dashu::float::FBig;
 use dashu::integer::IBig;
 
-use crate::float::pow2;
-use crate::perturbation::OrbitValue;
+use crate::float::{exponent_f64, pow2};
+use crate::perturbation::{OrbitValue, orbit_exponent};
 
-/// `x·2^e` for any `e`: in two steps where `2^e` itself is past f64's range,
-/// saturating to zero or infinity where the result is.
-fn ldexp(x: f64, e: i32) -> f64 {
+/// `x·2^e` for any `e`, saturating to zero or infinity.
+pub fn ldexp(x: f64, e: i32) -> f64 {
     if (-1022..=1023).contains(&e) {
         x * pow2(e)
     } else {
@@ -25,23 +20,18 @@ fn ldexp(x: f64, e: i32) -> f64 {
     }
 }
 
-/// `(m, e)` with `x = m·2^e` and `|m|` in `[1, 2)`, for a finite nonzero `x`,
-/// read from the bits.
-fn frexp(x: f64) -> (f64, i32) {
-    let bits = x.to_bits();
-    let field = ((bits >> 52) & 0x7ff) as i32;
-    if field == 0 {
-        // Subnormal: lift it into the normal range first.
+/// `(m, e)` with `x = m·2^e` and `|m|` in `[1, 2)`, for a finite nonzero `x`.
+pub(crate) fn frexp(x: f64) -> (f64, i32) {
+    let e = exponent_f64(x);
+    if e == -1023 {
         let (m, e) = frexp(x * pow2(64));
         return (m, e - 64);
     }
-    (f64::from_bits((bits & !(0x7ff << 52)) | (1023 << 52)), field - 1023)
+    (f64::from_bits((x.to_bits() & !(0x7ff << 52)) | (1023 << 52)), e)
 }
 
-/// `x` rounded to f32's 24 significant bits, to nearest with ties to even, at
-/// f64's exponent range: f32 arithmetic as the scaled loops get it, whose
-/// exponents ride alongside.
-pub fn round24(x: f64) -> f64 {
+/// Rounds to f32's 24 significant bits, ties to even, keeping f64's exponent range.
+pub(crate) fn round24(x: f64) -> f64 {
     let bits = x.to_bits();
     let field = (bits >> 52) & 0x7ff;
     if field == 0 || field == 0x7ff {
@@ -52,16 +42,14 @@ pub fn round24(x: f64) -> f64 {
     f64::from_bits((bits + (1 << (DROP - 1)) - 1 + lsb) & !((1 << DROP) - 1))
 }
 
-/// A non-negative real `m·2^e` with `m` in `[1, 2)`, or zero: the range the
-/// thresholds need. [`Fx::INFINITY`] is a bound that never binds.
+/// A non-negative real `m·2^e` with `m` in `[1, 2)`, or zero.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Fx {
     pub m: f64,
     pub e: i32,
 }
 
-/// The exponent [`Fx::INFINITY`] carries: past any product of real bounds, and
-/// far enough from `i32`'s limits that adding two never overflows.
+/// Far enough from `i32`'s limits that adding two never overflows.
 const INFINITE_EXPONENT: i32 = 1 << 28;
 
 impl Fx {
@@ -94,7 +82,7 @@ impl Fx {
         self.m == 0.0
     }
 
-    /// `self·2^k`.
+    /// `self·2^k`
     pub fn scale(self, k: i32) -> Self {
         if self.is_zero() || self.e >= INFINITE_EXPONENT {
             self
@@ -115,12 +103,10 @@ impl Fx {
         if o.lt(self) { o } else { self }
     }
 
-    /// As f64, saturating.
     pub fn to_f64(self) -> f64 {
         ldexp(self.m, self.e)
     }
 
-    /// `log2` of the value; `-∞` for zero.
     pub fn log2(self) -> f64 {
         if self.is_zero() {
             f64::NEG_INFINITY
@@ -130,8 +116,7 @@ impl Fx {
     }
 }
 
-/// A complex number `(re, im)·2^e` with `max(|re|, |im|)` in `[1, 2)`, or zero:
-/// one exponent for both parts, as the shaders would carry it.
+/// A complex number `(re, im)·2^e` with `max(|re|, |im|)` in `[1, 2)`, or zero.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Cx {
     pub re: f64,
@@ -160,25 +145,19 @@ impl Cx {
         }
     }
 
-    /// A stored orbit value, exactly: each part's f32 mantissa and exponent.
     pub fn from_orbit(v: &OrbitValue) -> Self {
-        let part = |m: f32, e: f32| if m == 0.0 { None } else { Some((m as f64, e as i32)) };
-        match (part(v[0], v[1]), part(v[2], v[3])) {
-            (None, None) => Self::ZERO,
-            (Some((re, e)), None) => Self::normal(re, 0.0, e),
-            (None, Some((im, e))) => Self::normal(0.0, im, e),
-            (Some((re, er)), Some((im, ei))) => {
-                let e = er.max(ei);
-                Self::normal(ldexp(re, er - e), ldexp(im, ei - e), e)
-            }
-        }
+        let Some(e) = orbit_exponent(v) else {
+            return Self::ZERO;
+        };
+        let part = |mantissa: f32, exponent: f32| ldexp(mantissa as f64, exponent as i32 - e);
+        Self::normal(part(v[0], v[1]), part(v[2], v[3]), e)
     }
 
     pub fn is_zero(self) -> bool {
         self.re == 0.0 && self.im == 0.0
     }
 
-    /// `self·2^k`.
+    /// `self·2^k`
     pub fn scale(self, k: i32) -> Self {
         if self.is_zero() {
             self
@@ -187,8 +166,7 @@ impl Cx {
         }
     }
 
-    /// The product with each operation rounded by `r`: an fma's single
-    /// rounding of the first product and the sum, the shaders' complex product.
+    /// Rounds each operation with `r`. The outer sums round once, like an fma.
     pub(crate) fn mul_rounded(self, o: Self, r: fn(f64) -> f64) -> Self {
         Self::normal(
             r(self.re * o.re - r(self.im * o.im)),
@@ -213,7 +191,7 @@ impl Cx {
         )
     }
 
-    /// `self²`, as the loops square: `(re - im)(re + im)` and `2·re·im`.
+    /// Computed as the loops do.
     pub(crate) fn square_rounded(self, r: fn(f64) -> f64) -> Self {
         Self::normal(
             r(r(self.re - self.im) * r(self.re + self.im)),
@@ -222,12 +200,11 @@ impl Cx {
         )
     }
 
-    /// `‖self‖∞ = max(|re|, |im|)`.
+    /// `max(|re|, |im|)`
     pub fn cheb(self) -> Fx {
         Fx::normal(self.re.abs().max(self.im.abs()), self.e)
     }
 
-    /// `|self|²`.
     pub fn norm_sq(self) -> Fx {
         Fx::normal(self.re * self.re + self.im * self.im, 2 * self.e)
     }
@@ -237,32 +214,23 @@ impl Cx {
         Self::normal(self.re / n, -self.im / n, -self.e)
     }
 
-    /// Both parts as f64, saturating to zero or infinity past its range.
     pub fn to_f64(self) -> [f64; 2] {
         [ldexp(self.re, self.e), ldexp(self.im, self.e)]
     }
 
-    /// `log2|self|`; `-∞` for zero.
     pub fn log2_abs(self) -> f64 {
         self.re.hypot(self.im).log2() + self.e as f64
     }
 
-    /// From the parts and exponent of [`HpComplex::to_scaled`].
-    ///
-    /// [`HpComplex::to_scaled`]: crate::fixed::HpComplex::to_scaled
     pub(crate) fn from_scaled(([re, im], e): ([f64; 2], i64)) -> Self {
         Self::normal(re, im, e as i32)
     }
 
-    /// As a high-precision value at `precision` bits. Exact before the
-    /// rounding to `precision`: each part is a 53-bit integer times a power of
-    /// two.
     pub(crate) fn to_big(self, precision: usize) -> CBig {
         let part = |v: f64| {
             if v == 0.0 {
                 return FBig::ZERO.with_precision(precision).value();
             }
-            // v = m·2^e with m an integer of at most 53 bits.
             let e = frexp(v).1 - 52;
             let m = ldexp(v, -e) as i64;
             FBig::from_parts(IBig::from(m), (e + self.e) as isize)
@@ -270,11 +238,6 @@ impl Cx {
                 .value()
         };
         CBig::from_parts(part(self.re), part(self.im))
-    }
-
-    /// With f32 mantissas, as a stored coefficient has them.
-    pub(crate) fn rounded(self) -> Self {
-        Self::normal(round24(self.re), round24(self.im), self.e)
     }
 }
 
@@ -292,9 +255,7 @@ impl Mul for Fx {
 impl Div for Fx {
     type Output = Self;
 
-    /// `self / o`, infinite where `o` is zero: a bound divided by a
-    /// coefficient that vanished — the step through an exact zero of the
-    /// reference — does not bind.
+    /// Infinite where `o` is zero: a bound divided by a vanished coefficient never binds.
     fn div(self, o: Self) -> Self {
         if o.is_zero() {
             return Self::INFINITY;
@@ -326,12 +287,7 @@ impl Add for Cx {
 mod tests {
     use super::*;
     use crate::perturbation::{complex_from_f64, split_pair, to_f64_parts};
-
-    fn close(a: Cx, b: [f64; 2], tolerance: f64) -> bool {
-        let a = a.to_f64();
-        let scale = b[0].abs().max(b[1].abs()).max(1e-300);
-        (a[0] - b[0]).abs() <= tolerance * scale && (a[1] - b[1]).abs() <= tolerance * scale
-    }
+    use crate::testing::close;
 
     #[test]
     fn round24_is_f32_rounding_at_any_exponent() {
@@ -345,10 +301,8 @@ mod tests {
             0.1,
         ] {
             assert_eq!(round24(x), x as f32 as f64, "{x}");
-            // The same mantissa far outside f32's range rounds the same way.
             assert_eq!(round24(x * 2f64.powi(600)), round24(x) * 2f64.powi(600), "{x}");
         }
-        // Ties go to even.
         let tie = 1.0 + f32::EPSILON as f64 / 2.0;
         assert_eq!(round24(tie), 1.0);
         let tie_odd = 1.0 + 1.5 * f32::EPSILON as f64;
@@ -371,7 +325,6 @@ mod tests {
         assert_eq!(tiny.to_f64(), 0.0);
         assert!(huge.to_f64().is_infinite());
         assert_eq!(Fx::ZERO.log2(), f64::NEG_INFINITY);
-        // Zero is below everything; dividing by it never binds.
         assert!(Fx::ZERO.lt(tiny) && !tiny.lt(Fx::ZERO) && !Fx::ZERO.lt(Fx::ZERO));
         assert_eq!(Fx::ONE / Fx::ZERO, Fx::INFINITY);
         assert_eq!(Fx::ZERO / Fx::ONE, Fx::ZERO);
@@ -381,7 +334,6 @@ mod tests {
         assert!(huge.lt(Fx::INFINITY));
         assert_eq!(Fx::new(2.0).min(Fx::new(3.0)), Fx::new(2.0));
         assert_eq!(Fx::new(3.0).min(Fx::new(2.0)), Fx::new(2.0));
-        // A subnormal f64 is lifted, not lost.
         let sub = Fx::new(f64::MIN_POSITIVE / 8.0);
         assert_eq!(sub.e, -1025);
         assert_eq!(sub.m, 1.0);
@@ -401,12 +353,10 @@ mod tests {
         assert_eq!(Cx::ZERO.scale(9), Cx::ZERO);
         assert_eq!(a.scale(3).to_f64(), [24.0, -32.0]);
         assert_eq!(Cx::new(f64::NAN, 0.0), Cx::ZERO);
-        // Far past f64's range in both directions, and back.
         let deep = Cx::new(1e-300, 2e-300) * Cx::new(1e-300, 0.0);
         let back = deep * Cx::new(1e300, 0.0) * Cx::new(1e300, 0.0);
         assert!(close(back, [1.0, 2.0], 1e-14));
         assert_eq!(deep.to_f64(), [0.0, 0.0]);
-        // Squared as the loops square.
         assert_eq!(a.square_rounded(std::convert::identity).to_f64(), [-7.0, -24.0]);
     }
 
@@ -416,7 +366,10 @@ mod tests {
             let v = split_pair(z);
             assert_eq!(Cx::from_orbit(&v).to_f64(), [round24(z[0]), round24(z[1])], "{z:?}");
         }
-        // Parts whose exponents are too far apart to share one drop the smaller.
+        let deep = [1.5 * 2f64.powi(-1030), 0.0];
+        let v = Cx::from_orbit(&split_pair(deep));
+        assert_eq!((v.to_f64(), v.e), (deep, -1030));
+        // Parts too far apart to share an exponent.
         let v = [1.0, 0.0, 1.0, -1500.0];
         assert_eq!(Cx::from_orbit(&v).to_f64(), [1.0, 0.0]);
     }
@@ -444,16 +397,13 @@ mod tests {
             (back[0] - 2.5).abs() < 1e-12 && (back[1] + 1.25).abs() < 1e-12,
             "{back:?}"
         );
-        // a·a⁻¹ = 1, past f64's range either way.
         let one = (huge * huge.inv()).to_f64();
         assert!((one[0] - 1.0).abs() < 1e-15 && one[1].abs() < 1e-15);
-        // Adding what is below the other's precision leaves it.
         assert_eq!(huge + tiny, huge);
         assert_eq!(Cx::ZERO + tiny, tiny);
         assert_eq!(tiny + Cx::ZERO, tiny);
         assert_eq!(Cx::ZERO.log2_abs(), f64::NEG_INFINITY);
         assert_eq!(Cx::new(0.0, 0.0), Cx::ZERO);
-        // The exact value, rounded only to the precision asked for.
         let big = Cx::new(-0.1, 0.3).scale(-700).to_big(200);
         let [re, im] = to_f64_parts(&(big * complex_from_f64(2f64.powi(700), 0.0, 200)));
         assert_eq!((re, im), (-0.1, 0.3));

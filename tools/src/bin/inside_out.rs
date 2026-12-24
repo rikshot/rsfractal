@@ -1,47 +1,33 @@
 use clap::Parser;
 use rayon::prelude::*;
 use rsfractal_mandelbrot::mandelbrot::pixel_centre;
-use rsfractal_mandelbrot::perturbation::{Pass, ReferenceOrbit, Tally, iterate_tallied, unsplit};
-use rsfractal_tools::state;
-use rsfractal_tools::truth::{Truth, ldexp, perturbed};
+use rsfractal_mandelbrot::perturbation::{Pass, ReferenceOrbit, iterate_tallied, unsplit};
+use rsfractal_mandelbrot::wide::ldexp;
+use rsfractal_tools::state::SizedStates;
+use rsfractal_tools::sweep::deltas;
+use rsfractal_tools::truth::{Escape, Truth, perturbed, rendered};
 
-/// Which pixels the perturbation loop calls inside that escape, or escaped
-/// that are inside, and which pass of the loop made them so.
+/// Finds pixels that the perturbation loop wrongly calls inside or escaped.
 ///
-/// Per state: the truth as `ground_truth` takes it (each exact pixel centre,
-/// and the floor, each centre as the renderer's f32 `δc` has it), then the
-/// production loop with its table and the same loop with an empty one, each
-/// counted against both, split by direction.
+/// `floor` is the truth at the renderer's f32 pixel positions, `production` the
+/// real frame, and `table` and `no table` the loop with and without BLA, from the
+/// orbit's start. `capped` pixels are called inside but escape, `escaped` ones
+/// the reverse, and `count` ones escape at a different count.
 #[derive(Parser)]
 #[command(verbatim_doc_comment)]
 struct Args {
-    /// Draw at this size instead of the state's, keeping the zoom's width.
-    #[arg(long, value_name = "WxH", value_parser = state::parse_size)]
-    size: Option<(usize, usize)>,
-    /// List the first N pixels the production loop gets wrong against the floor.
+    /// List the first N pixels that `production` gets wrong.
     #[arg(long, value_name = "N", default_value_t = 0)]
     show: usize,
-    /// Replay this pixel's production loop pass by pass against its floor orbit
-    /// and print the passes past which the correction's relative error grew the
-    /// most. May be given more than once.
+    /// Compare this pixel's loop with an exact one, and print the passes where
+    /// the error jumps. Can be repeated.
     #[arg(long = "trace", value_name = "INDEX")]
     traces: Vec<usize>,
-    /// Saved views: a `state.json`, or the directory holding one.
-    #[arg(required = true, value_name = "STATE")]
-    states: Vec<String>,
+    #[command(flatten)]
+    views: SizedStates,
 }
 
-#[derive(Default)]
-struct Passes(Vec<Pass>);
-
-impl Tally for Passes {
-    fn pass(&mut self, pass: &Pass) {
-        self.0.push(*pass);
-    }
-}
-
-/// Inside/out counts of `a` against `b`: called inside but escaping, called
-/// escaped but inside.
+/// `(called inside but escaping, called escaped but inside)`.
 fn wrong(a: &[usize], b: &[usize], max_iterations: usize) -> (usize, usize) {
     a.iter().zip(b).fold((0, 0), |(capped, escaped), (&p, &q)| {
         (
@@ -52,57 +38,45 @@ fn wrong(a: &[usize], b: &[usize], max_iterations: usize) -> (usize, usize) {
 }
 
 fn main() {
-    let Args {
-        size,
-        show,
-        traces,
-        states,
-    } = Args::parse();
-    for state in states {
-        let m = state::ready(&state, size);
-        let Some(orbit) = m.active_orbit().cloned() else {
-            println!("{state}: drawn directly");
+    let Args { show, traces, views } = Args::parse();
+    for (name, m) in views.ready() {
+        let Some(orbit) = m.active_orbit() else {
+            println!("{name}: drawn directly");
             continue;
         };
         let (width, height, max_iterations, bailout) = (m.width, m.height, m.max_iterations, m.bailout);
         let pixels = width * height;
-        let basis = m.perturbation_basis(width as f64, height as f64);
+        let basis = m.perturbation_basis();
+        let k0 = basis.scale_exponent;
         let reference = Truth::new(&m);
-        let counts = |at| -> Vec<usize> { reference.escapes(at).into_iter().map(|(_, n)| n).collect() };
-        let (truth, floor) = (counts(Truth::exact), counts(Truth::as_rendered));
+        let counts = |escapes: Vec<Escape>| -> Vec<usize> { escapes.into_iter().map(|(_, n)| n).collect() };
+        let truth = counts(reference.escapes(Truth::exact));
         let run = |orbit: &ReferenceOrbit| -> Vec<usize> {
-            (0..pixels)
-                .into_par_iter()
-                .map(|i| {
-                    let (x, y) = pixel_centre(i, width);
-                    iterate_tallied(
-                        orbit,
-                        basis.at(x, y),
-                        basis.scale_exponent,
-                        max_iterations,
-                        bailout,
-                        &mut (),
-                        None,
-                    )
-                    .1
-                })
+            deltas(&m, basis)
+                .map(|d| iterate_tallied(orbit, d, k0, max_iterations, bailout, &mut (), None).1)
                 .collect()
         };
-        let bare = orbit.without_bla();
-        let production = run(&orbit);
-        let no_table = run(&bare);
+        let mut loops = vec![
+            ("floor", counts(reference.escapes(Truth::as_rendered))),
+            ("production", counts(rendered(&m))),
+        ];
+        if orbit.bla.levels() > 0 {
+            loops.push(("table", run(orbit)));
+        }
+        loops.push(("no table", run(&orbit.without_bla())));
+        let (floor, production) = (&loops[0].1, &loops[1].1);
         let inside = truth.iter().filter(|&&n| n >= max_iterations).count();
         println!(
-            "{state}: {width}x{height}, {max_iterations} iterations, table {} levels, reference {} long, watched {}, {:.1}% inside",
+            "{name}: {width}x{height}, {max_iterations} iterations, table {} levels, reference {} long, watched {}, {:.1}% inside",
             orbit.bla.levels(),
             orbit.values.len(),
             orbit.watches_interior(),
             100.0 * inside as f64 / pixels as f64
         );
         let pct = |n: usize| 100.0 * n as f64 / pixels as f64;
-        for (name, data) in [("floor", &floor), ("production", &production), ("no table", &no_table)] {
+        for (name, data) in &loops {
             let (c_t, e_t) = wrong(data, &truth, max_iterations);
-            let (c_f, e_f) = wrong(data, &floor, max_iterations);
+            let (c_f, e_f) = wrong(data, floor, max_iterations);
             let counts = data
                 .iter()
                 .zip(&truth)
@@ -117,42 +91,31 @@ fn main() {
                 pct(e_f)
             );
         }
-        let mut listed = 0;
-        for i in 0..pixels {
-            if listed >= show {
-                break;
+        let missed = |&i: &usize| (production[i] >= max_iterations) != (floor[i] >= max_iterations);
+        for i in (0..pixels).filter(missed).take(show) {
+            print!("    pixel {i} ({}, {}): truth {}", i % width, i / width, truth[i]);
+            for (name, data) in &loops {
+                print!(" {name} {}", data[i]);
             }
-            if (production[i] >= max_iterations) != (floor[i] >= max_iterations) {
-                println!(
-                    "    pixel {i} ({}, {}): truth {} floor {} production {} no table {}",
-                    i % width,
-                    i / width,
-                    truth[i],
-                    floor[i],
-                    production[i],
-                    no_table[i]
-                );
-                listed += 1;
-            }
+            println!();
         }
 
-        // The stored orbit the loops read, not the truth's.
+        // The orbit the loops read, not the truth's.
         let values: Vec<[f64; 2]> = orbit.values.iter().map(|&v| unsplit(v)).collect();
         for &index in &traces {
             let (x, y) = pixel_centre(index, width);
             let d = basis.at(x, y);
-            let k0 = basis.scale_exponent;
-            // Per iteration the reference index and the correction `(w, k)`.
+            // Per iteration: reference index, `w` and `k`.
             let mut exact = Vec::new();
             perturbed(&values, d.map(f64::from), k0, max_iterations, bailout as f64, |at| {
                 exact.push((at.m, at.w, at.k))
             });
-            let mut passes = Passes::default();
-            let (_, n_end) = iterate_tallied(&orbit, d, k0, max_iterations, bailout, &mut passes, None);
+            let mut passes: Vec<Pass> = Vec::new();
+            let (_, n_end) = iterate_tallied(orbit, d, k0, max_iterations, bailout, &mut passes, None);
             println!(
-                "  trace pixel {index}: exact f64 around the same orbit {} production {n_end}, {} passes",
+                "  trace pixel {index}: exact f64 around the same orbit {} loop {n_end}, {} passes",
                 exact.len(),
-                passes.0.len()
+                passes.len()
             );
             let mut n = 0;
             let mut last_error = 0.0f64;
@@ -166,7 +129,7 @@ fn main() {
                     pass.m, pass.stride, pass.rescaled, z[0], z[1]
                 )
             };
-            for (p_index, pass) in passes.0.iter().enumerate() {
+            for (p_index, pass) in passes.iter().enumerate() {
                 n += pass.stride;
                 let ([w_re, w_im], k_p) = pass.after;
                 let at = pass.m + pass.stride;
@@ -175,9 +138,9 @@ fn main() {
                     break;
                 };
                 if m_t != at {
-                    println!("    n {n}: production at m {at}, exact at m {m_t}");
-                    for earlier in &passes.0[p_index.saturating_sub(4)..=p_index] {
-                        println!("      production {}", describe(earlier));
+                    println!("    n {n}: loop at m {at}, exact at m {m_t}");
+                    for earlier in &passes[p_index.saturating_sub(4)..=p_index] {
+                        println!("      loop {}", describe(earlier));
                     }
                     let from = n.saturating_sub(pass.stride + 3);
                     for (j, &(m_e, w_e, k_e)) in exact.iter().enumerate().take(n + 2).skip(from) {

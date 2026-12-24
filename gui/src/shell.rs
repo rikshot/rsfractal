@@ -1,22 +1,19 @@
-//! A frame of the window, short of acquiring a surface and presenting it, which
-//! is all `main.rs` adds: so it runs, and is tested, headless.
+//! A window's frame without its surface, so that it can run headless.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use rsfractal_gpu::{MandelbrotRenderer, wgpu};
+use rsfractal_gpu::{MandelbrotRenderer, cleared, wgpu};
 use rsfractal_viewer::{Viewer, paint};
 
 use crate::headless::save_png;
 
-/// The viewer in a window.
 pub(crate) struct Shell {
     pub(crate) viewer: Viewer,
-    /// The panel's dump button was clicked: the frame, which has the GPU, writes
-    /// it.
+    /// Handled by [`Self::begin_frame`], which has the GPU.
     dump_requested: bool,
-    /// Where dumps are written: the working directory, unless a test says not.
+    /// The working directory, except in tests.
     dump_dir: PathBuf,
 }
 
@@ -30,19 +27,14 @@ impl Default for Shell {
     }
 }
 
-/// A frame whose CPU-side work is done — the panel run, the fractal prepared,
-/// egui's buffers written — waiting for a target to draw into. The window
-/// acquires its surface only now, so the frame's work is not held up waiting
-/// for one.
+/// A frame whose CPU work is done, waiting for a target.
 pub(crate) struct PendingFrame {
     encoder: wgpu::CommandEncoder,
     commands: Vec<wgpu::CommandBuffer>,
     paint_jobs: Vec<egui::ClippedPrimitive>,
     free: Vec<egui::TextureId>,
     screen: egui_wgpu::ScreenDescriptor,
-    /// For the window to act on: the cursor, the clipboard, links opened.
     pub(crate) platform_output: egui::PlatformOutput,
-    /// How long egui is content to wait for the next frame.
     pub(crate) repaint_delay: Duration,
 }
 
@@ -52,18 +44,14 @@ impl Shell {
         self.viewer.ui(ui, buttons, |_| {});
     }
 
-    /// Writes the state and a CPU and a GPU render of it, the latter unless its
-    /// reference is past what the GPU can bind, into a new directory, which it
-    /// returns. Fails rather than panics: a dump is for keeping a view, and
-    /// losing the session to a read-only directory would lose the view too.
+    /// Must not panic, or a read-only directory would lose the session.
     fn debug_dump(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         renderer: &mut MandelbrotRenderer,
     ) -> Result<PathBuf> {
-        // The renders are of the state as it will be drawn: mid-flight, the view
-        // has moved since the perturbation state was last brought up to date.
+        // Mid-flight, the view has moved since the last update.
         self.viewer.mandelbrot.update_perturbation_state();
 
         let timestamp = std::time::SystemTime::now()
@@ -71,31 +59,23 @@ impl Shell {
             .context("reading the clock")?
             .as_millis();
         let dir = self.dump_dir.join(format!("debug_dump_{timestamp}"));
-        // Not `create_dir_all`: an existing directory is an earlier dump.
+        // Not `create_dir_all`, which would accept an earlier dump's directory.
         std::fs::create_dir(&dir).with_context(|| format!("creating {}", dir.display()))?;
-        let path = |name: &str| dir.join(name).to_string_lossy().into_owned();
 
-        let json = serde_json::to_string_pretty(&self.viewer.mandelbrot)?;
-        std::fs::write(path("state.json"), &json).with_context(|| format!("writing {}", path("state.json")))?;
+        let mandelbrot = &self.viewer.mandelbrot;
+        let state = dir.join("state.json");
+        std::fs::write(&state, mandelbrot.save_state()).with_context(|| format!("writing {}", state.display()))?;
 
-        // At the fractal viewport's size, which the panel keeps the state at.
-        save_png(
-            &path("cpu_render.png"),
-            &self.viewer.mandelbrot,
-            self.viewer.mandelbrot.image(1),
-        )?;
-        if let Some(pixels) = renderer.render_to_image(device, queue, &self.viewer.mandelbrot) {
-            save_png(&path("gpu_render.png"), &self.viewer.mandelbrot, pixels)?;
+        save_png(&dir.join("cpu_render.png"), mandelbrot, mandelbrot.image(1))?;
+        if let Some(pixels) = renderer.render_to_image(device, queue, mandelbrot) {
+            save_png(&dir.join("gpu_render.png"), mandelbrot, pixels)?;
         }
 
         eprintln!("Debug dump saved to {}/", dir.display());
         Ok(dir)
     }
 
-    /// The CPU-side work of a frame: the frame rate and the flight, the panel
-    /// over `raw_input`, a dump if one was asked for, the fractal brought up to
-    /// date, and egui's shapes tessellated and written. What is left — drawing
-    /// into a target and submitting — is [`PendingFrame::finish`].
+    /// All of a frame's CPU work. [`PendingFrame::finish`] draws and submits it.
     pub(crate) fn begin_frame(
         &mut self,
         ctx: &egui::Context,
@@ -120,17 +100,12 @@ impl Shell {
         {
             eprintln!("Debug dump failed: {e:#}");
         }
-        // After egui has applied this frame's zoom, pan and settings. A still
-        // view being anti-aliased comes straight back for its next subframe.
-        if self.viewer.prepare_fractal(device, queue, resources) {
-            repaint_delay = Duration::ZERO;
-        }
-        if let Some(poll) = self.viewer.reference_poll() {
-            repaint_delay = repaint_delay.min(poll);
+        if let Some(due) = self.viewer.prepare_fractal(device, queue, resources) {
+            repaint_delay = repaint_delay.min(due);
         }
 
         let paint_jobs = ctx.tessellate(full_output.shapes, full_output.pixels_per_point);
-        // `TexturesDelta` asserts on drop that every delta was applied, so drain it.
+        // `TexturesDelta` asserts on drop that it is empty, so drain it.
         let mut textures_delta = full_output.textures_delta;
         for (id, deltas) in textures_delta.set.drain() {
             for delta in deltas {
@@ -139,13 +114,11 @@ impl Shell {
         }
 
         let mut encoder = device.create_command_encoder(&Default::default());
-        // Calls FractalCallback::prepare(), rendering the fractal offscreen.
-        // egui's contract: the command buffers it collects from callback
-        // `prepare()`s run before the pass that consumes them.
+        // Calls `FractalCallback::prepare`. These commands must run before egui's
+        // pass.
         let commands = egui_renderer.update_buffers(device, queue, &mut encoder, &paint_jobs, &screen);
-        // A Live histogram frame just drawn by the last frame's table comes
-        // back to be recoloured by its own, so a still view ends on it.
-        if paint::resources(egui_renderer).renderer.lags() {
+        // A Live histogram lags a frame: come back to recolour with its own counts.
+        if paint::resources(egui_renderer).lags() {
             repaint_delay = Duration::ZERO;
         }
 
@@ -162,10 +135,8 @@ impl Shell {
 }
 
 impl PendingFrame {
-    /// Draws the frame into `target` — the fractal blitted under egui's widgets
-    /// — and submits it. With no target, because the surface had no frame to
-    /// give, the work is still submitted, so queued writes (egui's staging
-    /// belt) are flushed instead of growing unbounded.
+    /// Submits even without a target, or queued writes would pile up in egui's
+    /// staging belt.
     pub(crate) fn finish(
         mut self,
         queue: &wgpu::Queue,
@@ -176,25 +147,16 @@ impl PendingFrame {
             let mut rpass = self
                 .encoder
                 .begin_render_pass(&wgpu::RenderPassDescriptor {
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view,
-                        resolve_target: None,
-                        depth_slice: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
+                    color_attachments: &[cleared(view, wgpu::Color::BLACK)],
                     ..Default::default()
                 })
                 .forget_lifetime();
-            // Calls FractalCallback::paint(), blitting the fractal under the widgets.
             egui_renderer.render(&mut rpass, &self.paint_jobs, &self.screen);
         }
         self.commands.push(self.encoder.finish());
         queue.submit(self.commands);
 
-        // Freed after painting: this frame's paint jobs may still reference them.
+        // Freed after painting, as the paint jobs may still use them.
         for id in self.free {
             egui_renderer.free_texture(&id);
         }
@@ -204,38 +166,36 @@ impl PendingFrame {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::headless::Offscreen;
     use crate::headless::tests::scratch_dir;
-    use crate::headless::{input, screen};
     use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
-    use rsfractal_gpu::testing::{gpu, gpu_binding_at_most, in_the_bulb, seahorse};
-    use rsfractal_gpu::{FRACTAL_FORMAT, read_back, texture};
+    use rsfractal_gpu::testing::{gpu, seahorse, small_gpu, unbindable};
+    use rsfractal_gpu::{FRACTAL_FORMAT, read_back};
     use rsfractal_mandelbrot::histogram::HistogramMode;
     use rsfractal_mandelbrot::mandelbrot::{Mandelbrot, Mapping};
-    use rsfractal_viewer::paint::egui_renderer;
 
-    /// A shell looking into Seahorse Valley at `zoom`, its perturbation state
-    /// brought up to date.
     fn deep(zoom: f64) -> Shell {
         let mut shell = Shell::default();
         shell.viewer.mandelbrot = seahorse(zoom, 64, 48, 1000);
         shell
     }
 
-    /// While reference work is in flight the window keeps drawing, to look
-    /// for it landing: nothing else would wake it.
     #[test]
     fn a_frame_with_work_in_flight_asks_to_be_drawn_again() {
-        let (device, queue) = gpu();
-        let format = FRACTAL_FORMAT;
-        let ctx = egui::Context::default();
         let mut shell = deep(1e-7);
+        let mut window = Offscreen::new(gpu(), (480, 320));
+        shell.viewer.mandelbrot.antialiasing = false;
+        // Wait for egui to finish laying out its panel.
+        assert!((0..100).any(|_| window.frame(&mut shell) == Duration::MAX));
         shell.viewer.mandelbrot.max_iterations *= 8;
-        let mut renderer = egui_renderer(&device, &queue, &shell.viewer.mandelbrot, format);
-        let (input, screen) = (input(480, 320), screen(480, 320));
-        let frame = shell.begin_frame(&ctx, input, &device, &queue, &mut renderer, screen);
-        assert!(frame.repaint_delay <= shell.viewer.reference_poll().expect("a search in flight"));
-        frame.finish(&queue, &mut renderer, None);
+        let delay = window.frame(&mut shell);
+        assert!(
+            delay > Duration::ZERO && delay < Duration::from_millis(100),
+            "{delay:?}"
+        );
+        shell.viewer.start_flight();
+        assert!(window.frame(&mut shell).is_zero());
     }
 
     #[test]
@@ -255,7 +215,7 @@ mod tests {
         let (device, queue) = gpu();
         let mut shell = deep(1e-7);
         shell.dump_dir = scratch_dir("dump");
-        let renderer = &mut MandelbrotRenderer::new(&device, &queue, &shell.viewer.mandelbrot, FRACTAL_FORMAT);
+        let renderer = &mut MandelbrotRenderer::new(&device, &queue, FRACTAL_FORMAT);
         let dir = shell.debug_dump(&device, &queue, renderer).unwrap();
         let state = std::fs::read_to_string(dir.join("state.json")).unwrap();
         let loaded = Mandelbrot::load_state(&state).unwrap();
@@ -267,115 +227,74 @@ mod tests {
             assert_eq!(image::open(dir.join(png)).unwrap().width(), 64);
         }
 
-        // A directory that cannot be written is an error, not a panic.
         shell.dump_dir = shell.dump_dir.join("missing").join("deeper");
         assert!(shell.debug_dump(&device, &queue, renderer).is_err());
     }
 
-    /// A view whose reference is past what the GPU can bind has no GPU render to
-    /// write: a budget of ten thousand iterations, all run in the period-3 bulb,
-    /// on a GPU that binds 128 KiB.
     #[test]
     fn a_dump_the_gpu_cannot_draw_has_the_cpus_render_alone() {
-        let (device, queue) = gpu_binding_at_most(128 << 10);
-        let mut shell = deep(1e-9);
+        let (device, queue) = small_gpu();
+        let mut shell = Shell::default();
+        shell.viewer.mandelbrot = unbindable(1e-9, 64, 48);
         shell.dump_dir = scratch_dir("unbound");
-        let view = &mut shell.viewer.mandelbrot;
-        view.max_iterations = 10_000;
-        *view = in_the_bulb(view.clone());
-        let renderer = &mut MandelbrotRenderer::new(&device, &queue, view, FRACTAL_FORMAT);
+        let renderer = &mut MandelbrotRenderer::new(&device, &queue, FRACTAL_FORMAT);
         let dir = shell.debug_dump(&device, &queue, renderer).unwrap();
         assert!(dir.join("cpu_render.png").exists() && !dir.join("gpu_render.png").exists());
     }
 
-    /// A whole frame, panel and fractal, drawn into an offscreen target as it
-    /// would be into the window's surface.
     #[test]
     fn a_frame_draws_the_fractal_under_the_panel() {
-        let (device, queue) = gpu();
         let (width, height) = (480u32, 320u32);
-        let format = FRACTAL_FORMAT;
-        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC;
-        let target = texture(&device, "target", (width, height), format, usage);
-        let view = target.create_view(&Default::default());
-
-        let ctx = egui::Context::default();
         let mut shell = Shell {
             dump_dir: scratch_dir("frame"),
             ..Default::default()
         };
-        let mut renderer = egui_renderer(&device, &queue, &shell.viewer.mandelbrot, format);
-        let (input, screen) = (|| input(width, height), || screen(width, height));
-        // egui lays out over two passes, and a dump requested in one is taken
-        // by the frame.
+        let mut window = Offscreen::new(gpu(), (width, height));
+        // egui takes two passes to lay out.
         for _ in 0..2 {
             shell.dump_requested = true;
-            let frame = shell.begin_frame(&ctx, input(), &device, &queue, &mut renderer, screen());
-            // A still view being anti-aliased asks to be drawn again at once.
-            assert!(frame.repaint_delay.is_zero());
-            frame.finish(&queue, &mut renderer, Some(&view));
+            // Anti-aliasing asks for the next frame at once.
+            assert!(window.frame(&mut shell).is_zero());
         }
         assert!(!shell.dump_requested);
         assert_eq!(std::fs::read_dir(&shell.dump_dir).unwrap().count(), 2);
 
-        let pixels = read_back(&device, &queue, &target);
+        let pixels = read_back(&window.device, &window.queue, window.target.texture());
         let at = |x: u32, y: u32| -> [u8; 4] { pixels[((y * width + x) * 4) as usize..][..4].try_into().unwrap() };
         let (fractal_width, fractal_height) = (
             shell.viewer.mandelbrot.width as u32,
             shell.viewer.mandelbrot.height as u32,
         );
         assert!(fractal_width < width, "the panel takes the right");
-        // The view centre, at -0.5, is inside the set; the corner far outside.
+        // The centre is inside the set, the corner far outside.
         assert_eq!(at(fractal_width / 2, fractal_height / 2), [0, 0, 0, 255]);
         assert_ne!(at(1, 1), [0, 0, 0, 255]);
-        // The panel is drawn over the rest.
         assert_ne!(at(width - 20, height / 2), [0, 0, 0, 255]);
 
-        // A Live histogram frame drawn by the last frame's table comes
-        // straight back to be recoloured by its own, and then rests.
         let shown = &mut shell.viewer.mandelbrot;
         (shown.mapping, shown.histogram, shown.antialiasing) = (Mapping::Histogram, HistogramMode::Live, false);
-        let comes_back = |shell: &mut Shell, renderer: &mut egui_wgpu::Renderer| {
-            let frame = shell.begin_frame(&ctx, input(), &device, &queue, renderer, screen());
-            let delay = frame.repaint_delay;
-            frame.finish(&queue, renderer, Some(&view));
-            delay.is_zero()
-        };
-        // Once egui has laid its panel out anew and faded its scroll bar in.
-        assert!((0..30).any(|_| !comes_back(&mut shell, &mut renderer)));
+        // Wait for the new layout, and for the scroll bar to fade in.
+        assert!((0..30).any(|_| !window.frame(&mut shell).is_zero()));
         shell.viewer.mandelbrot.pan(4.0, 0.0);
-        assert!(comes_back(&mut shell, &mut renderer), "lagging");
-        assert!(!comes_back(&mut shell, &mut renderer), "recoloured");
+        assert!(window.frame(&mut shell).is_zero(), "lagging");
+        assert!(!window.frame(&mut shell).is_zero(), "recoloured");
 
-        // With no target the frame's work is still submitted; a dump that
-        // cannot be written is reported, and the frame goes on.
         shell.dump_dir = shell.dump_dir.join("missing").join("deeper");
         shell.dump_requested = true;
-        let frame = shell.begin_frame(&ctx, input(), &device, &queue, &mut renderer, screen());
-        frame.finish(&queue, &mut renderer, None);
+        let frame = window.begin(&mut shell);
+        frame.finish(&window.queue, &mut window.renderer, None);
         assert!(!shell.dump_requested);
     }
 
-    /// A window shrunk to almost nothing — a single pixel, narrower than the
-    /// panel, a sliver, or minimised to no size at all — still lays out,
-    /// renders on either path, and draws a frame.
     #[test]
     fn a_window_of_almost_nothing_still_draws() {
-        let (device, queue) = gpu();
-        let format = FRACTAL_FORMAT;
-        let ctx = egui::Context::default();
         let mut shell = Shell::default();
-        let mut renderer = egui_renderer(&device, &queue, &shell.viewer.mandelbrot, format);
-        for (width, height) in [(0u32, 0u32), (1, 1), (100, 1), (1, 300), (60, 40)] {
-            // The surface is never configured smaller than a pixel.
-            let (side, up) = (width.max(1), height.max(1));
-            let usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
-            let view = texture(&device, "target", (side, up), format, usage).create_view(&Default::default());
+        let mut window = Offscreen::new(gpu(), (480, 320));
+        for (width, height) in [(0, 0), (1, 1), (100, 1), (1, 300), (60, 40)] {
+            window.resize((width, height));
             for gpu_rendering in [true, false] {
                 shell.viewer.gpu_rendering = gpu_rendering;
-                let (input, screen) = (input(width, height), screen(side, up));
-                let frame = shell.begin_frame(&ctx, input, &device, &queue, &mut renderer, screen);
-                frame.finish(&queue, &mut renderer, Some(&view));
+                window.frame(&mut shell);
                 let m = &shell.viewer.mandelbrot;
                 assert!(
                     m.width >= 1 && m.height >= 1,

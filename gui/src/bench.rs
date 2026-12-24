@@ -1,33 +1,17 @@
-//! The `--bench` mode: timing the GPU.
-//!
-//! `rsfractal-gui --bench [--frames N] [--size WxH] [--out DIR] [--accumulate] [--recolour] <state_dir|state.json>...`
-//! draws each state `N` times (default 31, after three warm-up draws) at its own
-//! resolution, or at `WxH`, and prints the median, minimum and slowest tenth of
-//! the GPU time per frame. One draw per submission, each waited for, so the
-//! frames do not overlap. With `--out`, each state's last frame is saved as
-//! `DIR/<state_dir's name>.png`, to check that a faster build draws the same.
-//! With `--accumulate`, the pass that averages an anti-aliased subframe in is
-//! timed too, as many times: a subframe costs a frame and that. With
-//! `--recolour`, so is the colour pass alone, which is what a change of
-//! colours costs: the frame's planes are kept and coloured again.
-//!
-//! Times come from timestamp queries around the fractal's passes where the
-//! adapter has them, and otherwise from the wall time between submitting a
-//! frame and the queue going idle, which includes the submission's overhead.
-//! `tools/ab_gpu.py` runs two builds alternately and compares their medians:
-//! one run on a shared machine says little.
+//! The `--bench` mode, which times the GPU.
 
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use clap::builder::RangedU64ValueParser;
 use rsfractal_gpu::device::request_device;
 use rsfractal_gpu::{ColourParams, FRACTAL_FORMAT, GpuTimer, MandelbrotRenderer, Uniforms, read_back, texture, wgpu};
 use rsfractal_mandelbrot::mandelbrot::PIXEL_CENTRE;
 
 use crate::headless::{fits, load_dump, save_png};
 
-/// Median, minimum and 90th percentile of `times`, in milliseconds, zeroes
-/// for none.
+/// Median, minimum and 90th percentile in milliseconds; zeroes if empty.
 pub(crate) fn summary(times: &[Duration]) -> (f64, f64, f64) {
     let mut sorted = times.to_vec();
     sorted.sort();
@@ -39,45 +23,58 @@ pub(crate) fn summary(times: &[Duration]) -> (f64, f64, f64) {
     (at(0.5), at(0.0), at(0.9))
 }
 
-/// What `--bench` was asked for.
-#[derive(Debug, Default, PartialEq)]
-struct Options {
-    frames: Option<usize>,
-    size: Option<(u32, u32)>,
-    out: Option<String>,
+const WARM_UP: usize = 3;
+
+/// `draw` gets the number of draws before it.
+fn measure(frames: usize, draw: impl FnMut(usize) -> Duration) -> String {
+    let times: Vec<Duration> = (0..frames + WARM_UP).map(draw).skip(WARM_UP).collect();
+    let (median, min, p90) = summary(&times);
+    format!("median {median:.3} ms, min {min:.3}, p90 {p90:.3}")
+}
+
+/// Times the GPU drawing each saved view.
+///
+/// Draws each view N times, one at a time after three warm-up draws, and prints
+/// the median, minimum and 90th percentile of the GPU time per frame.
+///
+/// Times come from timestamp queries if the adapter has them, otherwise from the
+/// wait for the queue to go idle, which includes the submission overhead.
+/// To compare two builds, use `tools/ab_rotate.py`, which alternates them: a
+/// single run on a busy machine says little.
+#[derive(clap::Args)]
+#[command(verbatim_doc_comment)]
+pub(crate) struct Bench {
+    /// Draws of each view.
+    #[arg(long, value_name = "N", default_value_t = 31,
+        value_parser = RangedU64ValueParser::<usize>::new().range(1..))]
+    frames: usize,
+    /// Draw at this size instead of the state's, keeping the view's horizontal extent.
+    #[arg(long, value_name = "WxH", value_parser = size)]
+    size: Option<(usize, usize)>,
+    /// Save each view's last frame as `DIR/<name>.png`, named after the state's
+    /// directory, to check that two builds draw the same.
+    #[arg(long, value_name = "DIR")]
+    out: Option<PathBuf>,
+    /// Also time the pass that adds an anti-aliased subframe to the average.
+    #[arg(long)]
     accumulate: bool,
+    /// Also time the colour pass alone, which is all that a change of colours costs.
+    #[arg(long)]
     recolour: bool,
+    /// Saved views: a `state.json`, or a directory holding one.
+    #[arg(required = true, value_name = "STATE")]
     states: Vec<String>,
 }
 
-fn parse_options(args: &[String]) -> Result<Options> {
-    let mut options = Options::default();
-    let mut args = args.iter();
-    while let Some(arg) = args.next() {
-        let mut value = || args.next().with_context(|| format!("{arg} needs a value"));
-        match arg.as_str() {
-            "--frames" => options.frames = Some(value()?.parse().context("--frames")?),
-            "--size" => {
-                let size = value()?;
-                let (w, h) = size.split_once('x').context("--size is WxH")?;
-                let (w, h): (u32, u32) = (w.parse()?, h.parse()?);
-                if w == 0 || h == 0 {
-                    bail!("--size {size} is empty");
-                }
-                options.size = Some((w, h));
-            }
-            "--out" => options.out = Some(value()?.clone()),
-            "--accumulate" => options.accumulate = true,
-            "--recolour" => options.recolour = true,
-            _ if arg.starts_with("--") => bail!("unknown option {arg}"),
-            _ => options.states.push(arg.clone()),
-        }
-    }
-    Ok(options)
+fn size(value: &str) -> Result<(usize, usize), String> {
+    value
+        .split_once('x')
+        .and_then(|(width, height)| Some((width.parse().ok()?, height.parse().ok()?)))
+        .filter(|&(width, height)| width > 0 && height > 0)
+        .ok_or_else(|| "a size is WIDTHxHEIGHT, as 640x360".into())
 }
 
-/// What `encode` records, submitted and waited for: its GPU time, by the
-/// timer when there is one, whose writes it takes.
+/// Returns the GPU time, or the wall time if `timer` has none.
 fn timed(
     (device, queue): (&wgpu::Device, &wgpu::Queue),
     timer: Option<&GpuTimer>,
@@ -94,150 +91,96 @@ fn timed(
     timer.and_then(|t| t.read(device, queue)).unwrap_or(wall)
 }
 
-/// `--bench`: the GPU time per frame of each state given.
-pub(crate) fn bench_states(args: &[String]) -> Result<()> {
-    let options = parse_options(args)?;
-    if options.states.is_empty() {
-        bail!("--bench needs at least one state directory or state.json");
-    }
-    let frames = options.frames.unwrap_or(31).max(1);
-    let (adapter, device, queue) = request_device(&wgpu::Instance::default(), None);
-    let gpu = (&device, &queue);
-    let timer = GpuTimer::new(&device, &queue);
-    let timer = timer.as_ref();
-    let info = adapter.get_info();
-    let timing = GpuTimer::describe(timer);
-    eprintln!("{} ({:?}), timed by {timing}", info.name, info.backend);
+impl Bench {
+    pub(crate) fn run(self) -> Result<()> {
+        let frames = self.frames;
+        let (adapter, device, queue) = request_device(&wgpu::Instance::default(), None);
+        let gpu = (&device, &queue);
+        let timer = GpuTimer::new(&device, &queue);
+        let timer = timer.as_ref();
+        let info = adapter.get_info();
+        let timing = GpuTimer::describe(timer);
+        eprintln!("{} ({:?}), timed by {timing}", info.name, info.backend);
 
-    for arg in &options.states {
-        let (dir, mut mandelbrot) = load_dump(arg)?;
-        if let Some((width, height)) = options.size {
-            mandelbrot.set_resolution(width as usize, height as usize);
-        }
-        fits(&device.limits(), &mandelbrot).with_context(|| format!("{dir}: no target to draw into"))?;
-        mandelbrot.update_perturbation_state();
+        for arg in &self.states {
+            let (dir, mut mandelbrot) = load_dump(arg)?;
+            if let Some((width, height)) = self.size {
+                mandelbrot.set_resolution(width, height);
+            }
+            fits(&device.limits(), (mandelbrot.width, mandelbrot.height))
+                .with_context(|| format!("{}: no target to draw into", dir.display()))?;
+            mandelbrot.update_perturbation_state();
 
-        let mut renderer = MandelbrotRenderer::new(&device, &queue, &mandelbrot, FRACTAL_FORMAT);
-        if !renderer.sync(&device, &queue, &mandelbrot) {
-            bail!("{dir}: the reference orbit is past what this GPU can bind");
-        }
-        let size = (mandelbrot.width as u32, mandelbrot.height as u32);
-        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC;
-        let target = texture(&device, "bench target", size, FRACTAL_FORMAT, usage);
-        let view = target.create_view(&Default::default());
-        let uniforms = Uniforms::of(&mandelbrot, size, PIXEL_CENTRE);
-        let colour = ColourParams::of(&mandelbrot, size.0);
-        let planes = renderer.planes(&device, size, uniforms.extra());
+            let mut renderer = MandelbrotRenderer::new(&device, &queue, FRACTAL_FORMAT);
+            if !renderer.sync(&device, &queue, &mandelbrot) {
+                bail!("{}: the reference orbit is past what this GPU can bind", dir.display());
+            }
+            let size = (mandelbrot.width as u32, mandelbrot.height as u32);
+            let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC;
+            let target = texture(&device, "bench target", size, FRACTAL_FORMAT, usage);
+            let view = target.create_view(&Default::default());
+            let uniforms = Uniforms::of(&mandelbrot, PIXEL_CENTRE);
+            let colour = ColourParams::of(&mandelbrot);
+            let planes = renderer.planes(&device, size, uniforms.extra());
 
-        let mut draw = || {
-            timed(gpu, timer, |encoder| {
-                renderer.draw(&device, &queue, encoder, &planes, &view, &uniforms, &colour, timer);
-            })
-        };
-        for _ in 0..3 {
-            draw();
-        }
-        let times: Vec<Duration> = (0..frames).map(|_| draw()).collect();
-        let (median, min, p90) = summary(&times);
-        println!(
-            "{dir} {}x{} {}: median {median:.3} ms, min {min:.3}, p90 {p90:.3} over {frames} frames",
-            mandelbrot.width,
-            mandelbrot.height,
-            if mandelbrot.perturbation_active() {
-                "perturbation"
-            } else {
-                "direct"
-            },
-        );
-        if options.recolour {
-            let recolour = |_| {
+            let drawn = measure(frames, |_| {
                 timed(gpu, timer, |encoder| {
-                    let writes = timer.map(GpuTimer::writes);
-                    renderer.colour(&queue, encoder, &planes, &view, &colour, writes);
+                    renderer.draw(&device, &queue, encoder, &planes, &view, &uniforms, &colour, timer);
                 })
-            };
-            let times: Vec<Duration> = (0..frames + 3).map(recolour).skip(3).collect();
-            let (median, min, p90) = summary(&times);
-            println!("  recolour: median {median:.3} ms, min {min:.3}, p90 {p90:.3}");
+            });
+            println!(
+                "{} {}x{} {}: {drawn} over {frames} frames",
+                dir.display(),
+                mandelbrot.width,
+                mandelbrot.height,
+                if mandelbrot.perturbation_active() {
+                    "perturbation"
+                } else {
+                    "direct"
+                },
+            );
+            if self.recolour {
+                let recoloured = measure(frames, |_| {
+                    timed(gpu, timer, |encoder| {
+                        let writes = timer.map(GpuTimer::writes);
+                        renderer.colour(&queue, encoder, &planes, &view, &colour, writes);
+                    })
+                });
+                println!("  recolour: {recoloured}");
+            }
+            if self.accumulate {
+                let accumulation = renderer
+                    .accumulation(&device, size.0, size.1)
+                    .with_context(|| format!("{}: the sums are past what this GPU can bind", dir.display()))?;
+                let accumulated = measure(frames, |added| {
+                    timed(gpu, timer, |encoder| {
+                        let writes = timer.map(GpuTimer::writes);
+                        renderer.add_subframe(&queue, encoder, &accumulation, &view, added + 1, writes);
+                    })
+                });
+                println!("  accumulate: {accumulated}");
+            }
+            if let Some(out) = &self.out {
+                std::fs::create_dir_all(out).with_context(|| format!("creating {}", out.display()))?;
+                // Canonical, because `.` and `..` have no file name.
+                let whole = dir
+                    .canonicalize()
+                    .with_context(|| format!("finding {}", dir.display()))?;
+                let name = whole.file_name().map_or("state".into(), |name| name.to_string_lossy());
+                let path = out.join(format!("{name}.png"));
+                save_png(&path, &mandelbrot, read_back(&device, &queue, &target))?;
+            }
         }
-        if options.accumulate {
-            let accumulation = renderer
-                .accumulation(&device, size.0, size.1)
-                .with_context(|| format!("{dir}: the sums are past what this GPU can bind"))?;
-            let add = |samples| {
-                timed(gpu, timer, |encoder| {
-                    let writes = timer.map(GpuTimer::writes);
-                    renderer.add_subframe(&queue, encoder, &accumulation, &view, samples, writes);
-                })
-            };
-            let times: Vec<Duration> = (0..frames + 3).map(|i| add(i + 1)).skip(3).collect();
-            let (median, min, p90) = summary(&times);
-            println!("  accumulate: median {median:.3} ms, min {min:.3}, p90 {p90:.3}");
-        }
-        if let Some(out) = &options.out {
-            std::fs::create_dir_all(out).with_context(|| format!("creating {out}"))?;
-            // Named for the state's directory, so a set of states can share one.
-            let name = std::path::Path::new(&dir)
-                .file_name()
-                .map_or("state".into(), |n| n.to_string_lossy().into_owned());
-            save_png(
-                &format!("{out}/{name}.png"),
-                &mandelbrot,
-                read_back(&device, &queue, &target),
-            )?;
-        }
+        Ok(())
     }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::headless::tests::scratch_dir;
+    use crate::tests::run;
     use rsfractal_mandelbrot::mandelbrot::Mandelbrot;
-
-    fn strings(args: &[&str]) -> Vec<String> {
-        args.iter().map(|s| s.to_string()).collect()
-    }
-
-    #[test]
-    fn options_parse_and_reject_what_they_cannot_read() {
-        let options = parse_options(&strings(&[
-            "--frames",
-            "5",
-            "a",
-            "--size",
-            "64x32",
-            "b",
-            "--out",
-            "d",
-            "--accumulate",
-            "--recolour",
-        ]))
-        .unwrap();
-        assert_eq!(
-            options,
-            Options {
-                frames: Some(5),
-                size: Some((64, 32)),
-                out: Some("d".into()),
-                accumulate: true,
-                recolour: true,
-                states: strings(&["a", "b"]),
-            }
-        );
-        for bad in [
-            &["--frames"][..],
-            &["--frames", "x"],
-            &["--size", "64"],
-            &["--size", "0x4"],
-            &["--size", "ax4"],
-            &["--out"],
-            &["--fast"],
-        ] {
-            assert!(parse_options(&strings(bad)).is_err(), "{bad:?}");
-        }
-    }
 
     #[test]
     fn summaries_read_the_median_the_minimum_and_the_slow_tail() {
@@ -247,19 +190,16 @@ mod tests {
         assert_eq!(summary(&[]), (0.0, 0.0, 0.0));
     }
 
-    /// The bench draws each state and saves its frame where asked, making the
-    /// directory if it has to; no state, or a missing one, is an error.
     #[test]
     fn the_bench_draws_and_saves_each_state() {
         let dir = scratch_dir("bench");
         let mut m = Mandelbrot::default();
         m.set_resolution(48, 32);
-        std::fs::write(dir.join("state.json"), serde_json::to_string(&m).unwrap()).unwrap();
+        std::fs::write(dir.join("state.json"), m.save_state()).unwrap();
         let state = dir.to_str().unwrap();
-        // Into a directory that does not exist yet: the bench makes it.
         let out = dir.join("frames");
-        let _ = std::fs::remove_dir_all(&out);
-        bench_states(&strings(&[
+        run(&[
+            "--bench",
             "--frames",
             "2",
             state,
@@ -269,15 +209,24 @@ mod tests {
             out.to_str().unwrap(),
             "--accumulate",
             "--recolour",
-        ]))
+        ])
         .unwrap();
         let name = dir.file_name().unwrap().to_str().unwrap();
         assert_eq!(image::open(out.join(format!("{name}.png"))).unwrap().width(), 40);
-        assert!(bench_states(&[]).is_err());
-        assert!(bench_states(&strings(&[dir.join("missing").to_str().unwrap()])).is_err());
-        // A size past the GPU's largest texture is an error, as it is for a
-        // dump's re-render and the flight, not a panic in wgpu's validation.
-        let error = bench_states(&strings(&["--frames", "1", "--size", "1000000x8", state])).unwrap_err();
+        let roundabout = dir.join("frames/..");
+        let again = dir.join("again");
+        run(&[
+            "--bench",
+            "--frames",
+            "1",
+            roundabout.to_str().unwrap(),
+            "--out",
+            again.to_str().unwrap(),
+        ])
+        .unwrap();
+        assert!(again.join(format!("{name}.png")).exists());
+        assert!(run(&["--bench", dir.join("missing").to_str().unwrap()]).is_err());
+        let error = run(&["--bench", "--frames", "1", "--size", "1000000x8", state]).unwrap_err();
         assert!(format!("{error:#}").contains("1000000x8"), "{error:#}");
     }
 }

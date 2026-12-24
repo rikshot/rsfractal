@@ -1,55 +1,13 @@
-//! The f32 arithmetic the CPU renderers share with the shaders, written so that
-//! both sides compute it operation for operation.
+//! f32 arithmetic that must match the shaders (`common.wgsl`) bit for bit.
 //!
-//! wgpu compiles shaders under Metal's fast math, which fuses some `a·b + c`
-//! into one fma and leaves others, at the compiler's whim, and evaluates `log`,
-//! `pow` and division to within a few ulps rather than correctly rounded. Plain
-//! arithmetic therefore drifts apart between the two: by an ulp at a time,
-//! which near the boundary is enough to tip an escape by hundreds of
-//! iterations. What the compiler honours is an explicit `fma`, so every
-//! multiply that feeds an add is written as one, here and in the shaders alike,
-//! and the transcendentals are built from those rather than taken from either
-//! side's library. `common.wgsl` holds the shader half of each function.
-//!
-//! # The invariant, for anyone editing a loop or a shader
-//!
-//! The CPU loops (`Mandelbrot::iterate_inner`, `iterate_carrying`, the
-//! colouring) and their shader twins (`mandelbrot.wgsl`, `perturbation.wgsl`,
-//! `common.wgsl`, `colour.wgsl`) are one computation written twice, and must stay so:
-//!
-//! - Every multiply whose result is added or subtracted goes into an explicit
-//!   [`fma`] / `fma()`, nested the same way on both sides. A plain `a * b + c`
-//!   in a shader is fused or not as the compiler likes; `a*b ± c*d` always is.
-//! - A plain product may feed a multiply, a comparison, a function argument or
-//!   an fma's addend; a plain sum may combine values that are not products.
-//! - No plain sum may take another plain sum as an operand: fast math regroups
-//!   such a chain as it likes — `(x - e) + bias` came out as `x + (bias - e)`
-//!   on the GPU. Fold whole numbers into an exponent ([`log2_offset`]) or an
-//!   fma's addend instead.
-//! - Nor may a plain product take as an operand a plain product used nowhere
-//!   else: `a·(y·f)`, with `y·f` the last step of a Newton reciprocal, came
-//!   out as `(a·y)·f`, an ulp apart on a tenth of the inputs. End such a value
-//!   with an fma, `y + y·e` rather than `y·(1 + e)`, as the stripes'
-//!   reciprocals do ([`crate::stripes`]); a power of two may be multiplied in
-//!   anywhere, exactly. Nor take `fma(a, b, -(a·b))`, the rounding error of a
-//!   product, for anything but what it is: the compiler may make it zero.
-//! - No division, `sqrt`, `log`, `exp` or `pow` from either side's library on
-//!   anything that reaches a pixel: the GPU rounds them loosely. Use the
-//!   functions here, or hand the shader a value the CPU computed.
-//! - Subnormals are zero on the GPU: [`flush`] where the CPU could make one
-//!   that matters.
-//!
-//! `the_gpu_draws_what_the_cpu_draws` in the `gpu` crate's renderer tests holds the two
-//! to the bit, and `the_gpu_iterates_what_the_cpu_iterates` the escapes under
-//! the colours; `tools/src/bin/accuracy.rs` measures the loops against the
-//! truth.
+//! Metal's fast math fuses and regroups plain expressions and flushes subnormals.
+//! So in the loops and the colouring, on both sides: put every product that is
+//! added to something in an explicit [`fma`], don't chain plain sums or products,
+//! use the functions here instead of division, `sqrt`, `log`, `exp` or `pow`, and
+//! [`flush`] results that may be subnormal.
 
-/// `a·b + c`, rounded once, as the shaders' `fma`.
-///
-/// Fused only where the target has the instruction. wasm32 has no scalar fma,
-/// and neither does x86-64 short of the `fma` feature: there `mul_add` is a
-/// software routine costing several times the whole iteration, and no GPU
-/// renders beside the web build to be matched. Those builds round twice.
+/// Rounds twice on targets without an fma instruction, wasm32 included, where
+/// `mul_add` is a slow software routine. Those don't match the GPU exactly.
 #[inline(always)]
 pub fn fma(a: f32, b: f32, c: f32) -> f32 {
     #[cfg(any(target_arch = "aarch64", target_feature = "fma"))]
@@ -62,51 +20,58 @@ pub fn fma(a: f32, b: f32, c: f32) -> f32 {
     }
 }
 
-/// `|z|²`, in the one order both renderers evaluate it.
 #[inline(always)]
-pub fn norm_sq(re: f32, im: f32) -> f32 {
+pub(crate) fn norm_sq(re: f32, im: f32) -> f32 {
     fma(re, re, im * im)
 }
 
-/// A subnormal result as the GPU leaves it: flushed to zero, which Metal does
-/// to every subnormal an f32 operation produces.
+/// Zeroes subnormals, as Metal does.
 #[inline(always)]
-pub fn flush(v: f32) -> f32 {
+pub(crate) fn flush(v: f32) -> f32 {
     if v.abs() < f32::MIN_POSITIVE { 0.0 } else { v }
 }
 
-/// `2^exponent` for `-1022..=1023`. Multiplying by it is exact in f64, so an
-/// f32 value rounds once, on the way back — where the shaders' `ldexp` rounds.
+/// `2^exponent`, for `-1022..=1023`.
 #[inline(always)]
 pub(crate) fn pow2(exponent: i32) -> f64 {
     f64::from_bits(((exponent + 1023) as u64) << 52)
 }
 
-/// `v·2^e` for `e` in `-1022..=1023`, as the shaders' `ldexp` gives it: exact,
-/// and a subnormal result flushed.
+/// `floor(log2 |v|)`; -1023 for zero and subnormals.
+#[inline(always)]
+pub(crate) fn exponent_f64(v: f64) -> i32 {
+    ((v.to_bits() >> 52) & 0x7FF) as i32 - 1023
+}
+
+/// `v·2^e` for `e` in `-1022..=1023`, with a subnormal result flushed.
 #[inline(always)]
 pub(crate) fn ldexp(v: f32, e: i32) -> f32 {
     flush((v as f64 * pow2(e)) as f32)
 }
 
-/// `frexp(v).exp`: the `e` with `v = f·2^e`, `f` in `[½, 1)`, for a positive
-/// normal `v`; -126 for zero and for a subnormal, which the GPU holds as zero.
-/// Read from the bits, as the shaders read it, rather than through a `log2`
-/// the GPU does not round the same way.
+/// The `e` in `v = f·2^e`, `f` in `[½, 1)`, for positive `v`; -126 for zero and subnormals.
 #[inline(always)]
 pub(crate) fn frexp_exponent(v: f32) -> i32 {
     ((v.to_bits() >> 23) & 0xFF) as i32 - 126
 }
 
-/// The larger magnitude of the two parts, for deciding a scale: exact, on
-/// both sides, where `|w|²` rounds.
 #[inline(always)]
 pub(crate) fn chebyshev(re: f32, im: f32) -> f32 {
     re.abs().max(im.abs())
 }
 
-/// `a·b` for complex f32, nested as the shaders nest it, with every result
-/// flushed as the GPU would.
+/// The [`frexp_exponent`] of the larger part of `v·2^e`; `None` for zero.
+#[inline(always)]
+pub(crate) fn scale_of(v: [f32; 2], e: i32) -> Option<i32> {
+    let largest = chebyshev(v[0], v[1]);
+    (largest > 0.0).then(|| frexp_exponent(largest) + e)
+}
+
+#[inline(always)]
+pub(crate) fn cmul(a: [f32; 2], b: [f32; 2]) -> [f32; 2] {
+    [fma(a[0], b[0], -(a[1] * b[1])), fma(a[0], b[1], a[1] * b[0])]
+}
+
 #[inline(always)]
 pub(crate) fn cmul_flushed(a: [f32; 2], b: [f32; 2]) -> [f32; 2] {
     [
@@ -115,18 +80,25 @@ pub(crate) fn cmul_flushed(a: [f32; 2], b: [f32; 2]) -> [f32; 2] {
     ]
 }
 
-/// `log2(x)` for positive `x`, within an ulp or two: the exponent from the
-/// bits, and the mantissa, brought into `[√½, √2)`, through Cephes' `logf`
-/// polynomial. Anything below the smallest normal counts as it, and so does
-/// zero, so the result is always finite.
+/// `1/x` for a positive normal `x`, to about 1e-7, by Newton's method. Ends in an
+/// fma so that the shader compiler can't regroup it with a product the caller
+/// takes. `stripe_recip` in `common.wgsl`.
+pub(crate) fn recip(x: f32) -> f32 {
+    let mut y = f32::from_bits(0x7EF3_11C7 - x.to_bits());
+    for _ in 0..3 {
+        y = fma(y, fma(-x, y, 1.0), y);
+    }
+    y
+}
+
+/// From Cephes' `logf`. Zero and subnormals give -126.
 pub fn log2(x: f32) -> f32 {
     log2_offset(x, 0)
 }
 
-/// `log2(x) + offset`, the whole number added to the exponent before its one
-/// rounding: a sum the shader compiler cannot regroup, where a plain `+`
-/// after the logarithm it can.
-pub fn log2_offset(x: f32, offset: i32) -> f32 {
+/// `log2(x) + offset`, with the offset added to the exponent so that the shader
+/// compiler can't regroup the sum.
+pub(crate) fn log2_offset(x: f32, offset: i32) -> f32 {
     let bits = x.max(f32::MIN_POSITIVE).to_bits();
     let mut exponent = (bits >> 23) as i32 - 127;
     let mut m = f32::from_bits((bits & 0x007F_FFFF) | 0x3F80_0000);
@@ -145,7 +117,7 @@ pub fn log2_offset(x: f32, offset: i32) -> f32 {
     fma(ln, std::f32::consts::LOG2_E, (exponent + offset) as f32)
 }
 
-/// Cephes `logf`'s coefficients after the leading one, highest first.
+/// Cephes `logf`, highest first, without the leading coefficient.
 const LOG_POLYNOMIAL: [f32; 8] = [
     -1.151_461e-1,
     1.167_699_9e-1,
@@ -157,11 +129,8 @@ const LOG_POLYNOMIAL: [f32; 8] = [
     3.333_333e-1,
 ];
 
-/// `2^y`, within an ulp or two, for any `y`: the integer part into the
-/// exponent, the fraction through Cephes' `exp2f` polynomial on `[-½, ½]`.
-/// Saturates at zero and at `2^127` rather than reaching infinity or the
-/// subnormals the GPU would flush.
-pub fn exp2(y: f32) -> f32 {
+/// From Cephes' `exp2f`. Clamps `y` to `-126..=127`.
+pub(crate) fn exp2(y: f32) -> f32 {
     let y = y.clamp(-126.0, 127.0);
     let whole = y.round_ties_even();
     let f = y - whole;
@@ -173,8 +142,7 @@ pub fn exp2(y: f32) -> f32 {
     flush(fma(p, f, 1.0) * scale)
 }
 
-/// Cephes `exp2f`'s coefficients after the leading one, highest first: `2^f`
-/// is `1 + f·p(f)`.
+/// Cephes `exp2f`, highest first, without the leading coefficient: `2^f = 1 + f·p(f)`.
 const EXP2_POLYNOMIAL: [f32; 5] = [
     1.339_887_4e-3,
     9.618_437e-3,
@@ -183,9 +151,8 @@ const EXP2_POLYNOMIAL: [f32; 5] = [
     6.931_472e-1,
 ];
 
-/// `x^e` for `x ≥ 0`, as `2^(e·log2 x)`; exactly `x` for `e = 1`, the usual
-/// case, and zero for a zero `x`.
-pub fn pow(x: f32, e: f32) -> f32 {
+/// `x^e` for `x ≥ 0`.
+pub(crate) fn pow(x: f32, e: f32) -> f32 {
     if e == 1.0 {
         x
     } else if x <= 0.0 {
@@ -195,8 +162,7 @@ pub fn pow(x: f32, e: f32) -> f32 {
     }
 }
 
-/// `log2(log2 |z|)` of an escape at `|z|² = norm_sq`: what a smoothed count
-/// takes off `n + 1`.
+/// `log2(log2 |z|)`, from `|z|²`.
 pub(crate) fn escape_fraction(norm_sq: f32) -> f32 {
     log2(0.5 * log2(norm_sq))
 }
@@ -206,7 +172,6 @@ mod tests {
     use super::*;
     use crate::testing::Random;
 
-    /// Distance in ulps of `got` from the exact `want`.
     fn ulps(got: f32, want: f64) -> f64 {
         let rounded = want as f32;
         let ulp = (f32::from_bits(rounded.abs().to_bits() + 1) - rounded.abs()) as f64;
@@ -227,13 +192,12 @@ mod tests {
             .map(|x| ulps(log2(x), (x as f64).log2()))
             .fold(0.0, f64::max);
         assert!(worst < 2.0, "{worst} ulps");
-        // Near 1 the answer is tiny, and the error is measured against it.
+        // Near 1 the result is tiny, so check the absolute error.
         for x in [1.0f32, 1.0 + f32::EPSILON, 1.0 - f32::EPSILON / 2.0, 1.0001, 0.9999] {
             assert!((log2(x) as f64 - (x as f64).log2()).abs() < 1e-7, "{x}");
         }
         assert_eq!(log2(1.0), 0.0);
         assert_eq!(log2(8.0), 3.0);
-        // Below the normals, and at zero, it holds at the smallest normal.
         assert_eq!(log2(0.0), -126.0);
         assert_eq!(log2(1e-40), -126.0);
     }
@@ -261,6 +225,15 @@ mod tests {
         }
         assert_eq!(pow(0.37, 1.0), 0.37);
         assert_eq!(pow(0.0, 0.7), 0.0);
+    }
+
+    #[test]
+    fn recip_is_close_across_its_range() {
+        let worst = samples()
+            .filter(|x| (1e-33..1e36).contains(x))
+            .map(|x| (recip(x) as f64 * x as f64 - 1.0).abs())
+            .fold(0.0, f64::max);
+        assert!(worst < 5e-7, "{worst}");
     }
 
     #[test]

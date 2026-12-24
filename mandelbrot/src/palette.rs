@@ -1,15 +1,5 @@
-//! The palettes [`Coloring::Palette`](crate::mandelbrot::Coloring::Palette)
-//! picks from, by index into [`all`].
-//!
-//! The first three are the originals, colorgrad's Catmull-Rom gradients
-//! through html colours, and draw what they always drew. The rest are
-//! designed in Oklch, mostly at the most chroma sRGB can show at each stop's
-//! lightness and hue, and run through a Catmull-Rom spline in Oklab. A cyclic
-//! one is a closed loop, its end meeting its start in colour and in slope, so a
-//! cyclic mapping goes round and round it without a seam; any other is a ramp,
-//! which a cyclic mapping runs there and back.
-//!
-//! Appended to, never reordered: dumps and links name a palette by its index.
+//! The palettes of [`Coloring::Palette`](crate::mandelbrot::Coloring::Palette).
+//! Saved states and links refer to them by index into [`all`], so only append.
 
 use std::sync::LazyLock;
 
@@ -17,16 +7,14 @@ use colorgrad::{CatmullRomGradient, Color, Gradient, GradientBuilder};
 
 use crate::gamut;
 
-/// Colours in each palette's [`Palette::preview`].
-pub const PREVIEW_SIZE: usize = 64;
+pub(crate) const PREVIEW_SIZE: usize = 64;
 
-/// The palette a new view is drawn in: Ultra.
-pub const DEFAULT: usize = 3;
+/// Ultra.
+pub(crate) const DEFAULT: usize = 3;
 
 pub struct Palette {
     pub name: &'static str,
-    /// Its end meets its start, in colour and in slope: a cyclic mapping goes
-    /// round it rather than there and back.
+    /// Ends where it starts, so a cyclic mapping loops instead of going there and back.
     pub cyclic: bool,
     ramp: Ramp,
     preview: Vec<[u8; 4]>,
@@ -35,17 +23,22 @@ pub struct Palette {
 enum Ramp {
     Gradient(CatmullRomGradient),
     Spline(Spline),
+    Lch,
 }
 
-/// Every palette, in the order dumps and links number them.
 pub fn all() -> &'static [Palette] {
     static PALETTES: LazyLock<Vec<Palette>> = LazyLock::new(build);
     &PALETTES
 }
 
+/// The palette of [`Coloring::LCH`](crate::mandelbrot::Coloring::LCH), not in [`all`].
+pub fn lch() -> &'static Palette {
+    static LCH: LazyLock<Palette> = LazyLock::new(|| palette("LCH", false, Ramp::Lch));
+    &LCH
+}
+
 impl Palette {
-    /// The palette's own colour at `t` in [0, 1], which sRGB need not be able
-    /// to show.
+    /// May be outside the sRGB gamut.
     pub fn at(&self, t: f32) -> Color {
         match &self.ramp {
             Ramp::Gradient(gradient) => gradient.at(t),
@@ -53,31 +46,30 @@ impl Palette {
                 let [r, g, b] = gamut::linear_srgb(spline.at(t as f64));
                 Color::from_linear_rgba(r as f32, g as f32, b as f32, 1.0)
             }
+            Ramp::Lch => {
+                let hue = (t * 360.0 * 15.0).to_radians();
+                Color::from_lcha(65.0 - 25.0 * t, 55.0, hue, 1.0)
+            }
         }
     }
 
-    /// [`Self::at`] as sRGB shows it, gamut-mapped where it cannot.
+    /// [`Self::at`], gamut-mapped into sRGB.
     pub fn color(&self, t: f32) -> Color {
         gamut::into_srgb(self.at(t))
     }
 
-    /// The palette at [`PREVIEW_SIZE`] evenly spaced points from start to end,
-    /// as sRGB bytes: enough for a swatch.
     pub fn preview(&self) -> &[[u8; 4]] {
         &self.preview
     }
 }
 
-/// A stop's colour.
 #[derive(Clone, Copy)]
 enum Stop {
-    /// Oklch: lightness, chroma and hue in degrees.
+    /// Oklch: lightness, chroma, hue in degrees.
     Lch(f64, f64, f64),
-    /// Oklch at a share of the most chroma sRGB can show at this lightness
-    /// and hue.
+    /// Lightness, share of the most chroma sRGB can show, hue in degrees.
     Vivid(f64, f64, f64),
-    /// The most chroma sRGB can show at this hue in degrees, at whatever
-    /// lightness that is: its most vivid colour.
+    /// The most vivid sRGB colour at this hue in degrees.
     Cusp(f64),
 }
 
@@ -98,8 +90,8 @@ impl Stop {
     }
 }
 
-/// The most Oklch chroma sRGB can show at lightness `l` and hue `h` degrees.
-pub fn max_chroma(l: f64, h: f64) -> f64 {
+/// The most Oklch chroma sRGB can show; `h` is in degrees.
+fn max_chroma(l: f64, h: f64) -> f64 {
     let (sin, cos) = h.to_radians().sin_cos();
     let (mut inside, mut outside) = (0.0, 0.5);
     for _ in 0..40 {
@@ -113,10 +105,8 @@ pub fn max_chroma(l: f64, h: f64) -> f64 {
     inside
 }
 
-/// The lightness at which sRGB shows the most chroma at hue `h` degrees: the
-/// tip of the gamut's slice at that hue, found by golden-section search, the
-/// most chroma rising and then falling with lightness.
-pub fn cusp(h: f64) -> f64 {
+/// The lightness with the most chroma at hue `h` degrees, by golden-section search.
+fn cusp(h: f64) -> f64 {
     let ratio = (5f64.sqrt() - 1.0) / 2.0;
     let (mut low, mut high) = (0.0, 1.0);
     while high - low > 1e-9 {
@@ -130,12 +120,9 @@ pub fn cusp(h: f64) -> f64 {
     0.5 * (low + high)
 }
 
-/// A cubic Hermite spline through Oklab knots, its tangents the slope of the
-/// parabola through each knot and its neighbours: Catmull-Rom, for knots
-/// unevenly spaced. Closed for a cyclic palette, whose last knot runs on into
-/// its first; for a ramp the end tangents are the end segments' slopes.
+/// Catmull-Rom for unevenly spaced knots.
 struct Spline {
-    /// Position in [0, 1], increasing, and the colour there.
+    /// Position in [0, 1], increasing, and Oklab colour.
     knots: Vec<(f64, [f64; 3])>,
     tangents: Vec<[f64; 3]>,
     cyclic: bool,
@@ -173,7 +160,7 @@ impl Spline {
             let t = t.rem_euclid(1.0);
             match self.knots.iter().rposition(|knot| knot.0 <= t) {
                 Some(i) => (i, t),
-                // Before the first knot is the end of the loop's last segment.
+                // Before the first knot is the last segment, which wraps round.
                 None => (n - 1, t + 1.0),
             }
         } else {
@@ -196,16 +183,15 @@ impl Spline {
     }
 }
 
-/// Knot `k` of a closed loop, indices past either end running on round it
-/// with their positions a whole turn on.
+/// Knot `k` of a closed loop, with its position shifted by whole turns past the ends.
 fn wrapped(knots: &[(f64, [f64; 3])], k: isize) -> (f64, [f64; 3]) {
     let n = knots.len() as isize;
     let (p, v) = knots[k.rem_euclid(n) as usize];
     (p + k.div_euclid(n) as f64, v)
 }
 
-/// A palette whose stops are evenly spaced from 0 to 1 for a ramp, or round
-/// the loop from 0 for a cyclic one, whose last runs back into the first.
+/// Spaces the stops evenly from 0 to 1. A cyclic palette's last stop leads back to
+/// the first.
 fn evenly(name: &'static str, cyclic: bool, stops: &[Stop]) -> Palette {
     let gaps = if cyclic { stops.len() } else { stops.len() - 1 };
     let placed = stops.iter().enumerate().map(|(i, &s)| (i as f64 / gaps as f64, s));
@@ -244,8 +230,7 @@ fn build() -> Vec<Palette> {
         gradient("Rust", &["#3e0000", "#6b1d09", "#9a542e", "#bf935c", "#d0c8a8"]),
         gradient("Cold Teal", &["#1B3A4B", "#3D6B7E", "#71C9CE", "#A6E3E9", "#E3FDFD"]),
         gradient("Sunset", &["#F9ED69", "#F08A5D", "#B83B5E", "#6A2C70"]),
-        // Ultra Fractal's default gradient, the classic: deep blue through
-        // white to orange and into black, and round again.
+        // Ultra Fractal's default gradient.
         spline(
             "Ultra",
             true,
@@ -342,8 +327,7 @@ fn build() -> Vec<Palette> {
                 Lch(0.98, 0.05, 100.0),
             ],
         ),
-        // Every colour at its most vivid, each nearly the opposite of the
-        // last: five turns of the hue wheel in a cycle.
+        // Five turns of the hue wheel, each stop nearly opposite the last.
         evenly(
             "Psychedelic",
             true,
@@ -367,7 +351,6 @@ fn build() -> Vec<Palette> {
 mod tests {
     use super::*;
 
-    /// Dumps and links name a palette by its index, so the list only grows.
     #[test]
     fn the_list_keeps_its_order() {
         let names: Vec<_> = all().iter().map(|p| p.name).collect();
@@ -394,8 +377,7 @@ mod tests {
         assert_eq!(all()[DEFAULT].name, "Ultra");
     }
 
-    /// The first three draw what they drew before there were more: colorgrad's
-    /// gradients through the same colours, to the bit.
+    /// The first three must stay colorgrad's gradients, to the bit.
     #[test]
     fn the_originals_are_unchanged() {
         for (palette, colours) in all().iter().zip([
@@ -417,14 +399,11 @@ mod tests {
         }
     }
 
-    /// A cyclic palette's end is its start, and it leaves the join as steeply
-    /// as it arrives: no seam, in colour or in slope, however often a cyclic
-    /// mapping goes round. A ramp's ends differ: it runs there and back.
     #[test]
     fn a_cyclic_palette_has_no_seam() {
         let oklab = |palette: &Palette, t: f64| match &palette.ramp {
             Ramp::Spline(spline) => spline.at(t),
-            Ramp::Gradient(_) => unreachable!("the gradients are ramps"),
+            Ramp::Gradient(_) | Ramp::Lch => unreachable!("not splines"),
         };
         let mut cyclic = 0;
         for palette in all().iter().filter(|p| matches!(p.ramp, Ramp::Spline(_))) {
@@ -446,8 +425,7 @@ mod tests {
                     palette.name
                 );
             }
-            // And the table built from it, sampled across the join, moves by
-            // no more there than anywhere else.
+            // The sRGB table must not jump at the join either.
             let colours: Vec<_> = (0..=512)
                 .map(|i| palette.color(i as f32 / 512.0).to_linear_rgba())
                 .collect();
@@ -459,7 +437,6 @@ mod tests {
         assert!(cyclic >= 6, "{cyclic} cyclic palettes");
     }
 
-    /// The spline passes through every stop, wherever the stops are.
     #[test]
     fn the_spline_passes_through_its_stops() {
         let stops = [
@@ -477,7 +454,6 @@ mod tests {
                 let got = spline.at(at);
                 assert!((0..3).all(|c| (got[c] - colour[c]).abs() < 1e-12), "{at}: {got:?}");
             }
-            // Past the ends a ramp holds its end colours; a loop goes round.
             if cyclic {
                 let (a, b, c) = (spline.at(1.3), spline.at(-0.7), spline.at(0.3));
                 assert!((0..3).all(|k| (a[k] - c[k]).abs() < 1e-12 && (b[k] - c[k]).abs() < 1e-12));
@@ -488,8 +464,6 @@ mod tests {
         }
     }
 
-    /// A vivid stop sits on the edge of what sRGB shows: inside it, and only
-    /// just. At black and white there is no chroma to have.
     #[test]
     fn the_most_chroma_is_on_the_gamut_edge() {
         for (l, h) in [(0.5, 29.0), (0.72, 140.0), (0.45, 264.0), (0.9, 100.0), (0.3, 330.0)] {
@@ -503,17 +477,13 @@ mod tests {
         assert!(max_chroma(0.0, 30.0) < 1e-9 && max_chroma(1.0, 30.0) < 1e-6);
     }
 
-    /// Every stop is a colour sRGB shows, so the palette draws what was
-    /// designed rather than what the gamut mapping makes of it; and each
-    /// preview runs from the palette's start to its end.
     #[test]
     fn stops_are_in_gamut_and_previews_span_the_palette() {
         for (l, h) in [(0.27, 264.0), (0.79, 68.0), (0.88, 195.0)] {
             let [r, g, b] = gamut::linear_srgb(Stop::Vivid(l, 1.0, h).oklab());
             assert!(gamut::in_gamut([r, g, b]));
         }
-        // The cusps of the primaries are the primaries: red at full, the rest
-        // off.
+        // The most vivid colour at red's hue is pure red.
         let red = gamut::linear_srgb(Stop::Cusp(29.23).oklab());
         assert!((red[0] - 1.0).abs() < 1e-3 && red[1] < 1e-3 && red[2] < 1e-3, "{red:?}");
         for palette in all() {

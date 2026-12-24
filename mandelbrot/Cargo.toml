@@ -11,27 +11,21 @@ license.workspace = true
 
 [dependencies]
 num-complex = "*"
-rayon = "*"
+rayon.workspace = true
 colorgrad = "*"
 serde = { version = "*", features = ["derive"] }
 strum = { version = "*", features = ["derive"] }
-dashu = { version = "*", default-features = false, features = ["std", "serde"] }
-# Without it a parsed float can be an ulp off what was written: three in ten
-# don't survive a dump and reload, so a re-rendered dump was a different view.
+dashu = { workspace = true, features = ["serde"] }
+# Without float_roundtrip, a saved state can load an ulp off.
 serde_json = { version = "*", features = ["float_roundtrip"] }
-# Fast draws through the frame as one word a pixel; this checks the alignment.
-bytemuck = "*"
+bytemuck.workspace = true
+
+[features]
+# Test helpers for the crates that depend on this one.
+testing = []
 
 [dev-dependencies]
 divan = "*"
-
-[[bench]]
-name = "parameters"
-harness = false
-
-[[bench]]
-name = "rendering"
-harness = false
 
 [[bench]]
 name = "perturbation"

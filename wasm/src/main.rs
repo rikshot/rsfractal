@@ -1,11 +1,6 @@
-//! The web app: the native viewer ([`rsfractal_viewer`]) on a page, drawn by
-//! the browser's GPU where it offers one and by the CPU where it does not. What
-//! takes longer than a frame runs on a pool of web workers ([`pool`]).
-//!
-//! [`page`] is all there is around it, and runs in a browser alone. The rest is
-//! plain logic, tested natively: [`state`], for links and saved views.
+//! The web app: the native viewer on a page. Only [`page`] needs a browser; the rest is tested natively.
 
-// Natively there is no page to use it all: the tests do.
+// Natively, only the tests use this code.
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 
 #[cfg(target_arch = "wasm32")]

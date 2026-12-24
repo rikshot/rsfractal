@@ -1,56 +1,40 @@
-//! Shading from each escaped pixel's derivative `u = ∂z/∂c`, on top of the
-//! palette: the exterior distance estimate, which darkens the colour toward the
-//! boundary and draws the filaments a pixel can't resolve, and the normal of
-//! the escape-time landscape, which lights it as a relief.
-//!
-//! Both loops carry `u` beside `z` when shading is on: `u ← 2·z·u + 1` a step,
-//! with the whole `z = Z + δ`, and `u ← a·u + b` across a BLA run, whose `a` and
-//! `b` are the run's own coefficients — `δ` after it is `a·δ + b·δc`, and `Z`
-//! does not depend on `c`. A rebase leaves `u` alone, since it leaves `z`
-//! alone. Near the boundary `|u|` outgrows f32 within a few hundred
-//! iterations, and at depth it runs to `1/pixel`, past 1e300: so [`Dzdc`]
-//! carries it as an f32 mantissa and an exponent of its own.
-//!
-//! Like the loops, this is one computation written twice: `common.wgsl` holds
-//! its shader half, fused the same way, under the rules at the top of
-//! [`crate::float`]. Each loop runs it only when a frame shades, chosen once
-//! per frame: the GPU through entry points of their own, the CPU through a
-//! copy of each loop generic over what it carries, [`Track`].
+//! Shading from an escaped pixel's `u = ∂z/∂c`: darkening by the exterior distance estimate, and a relief lit along
+//! the slope of the escape-time potential. The shaders must compute the same values bit for bit.
 
 use serde::{Deserialize, Serialize};
 
-use crate::float::{self, cmul_flushed, flush, fma, frexp_exponent, ldexp, norm_sq};
+use crate::float::{self, chebyshev, cmul, cmul_flushed, flush, fma, frexp_exponent, ldexp, norm_sq, scale_of};
 use crate::mandelbrot::{held, turned};
 
-/// [`Dzdc`]'s mantissa is brought back to an exponent of zero once its larger
-/// part leaves `[2^-30, 2^30]`. A step multiplies it by `2·z`, at most `2^31`
-/// under the largest bailout, and a run by `a`, at most `2^40` (`PLAIN` in
-/// `perturbation.rs`), so it never leaves f32's range between two checks, and
-/// its square, which the distance takes, stays finite.
+/// [`Dzdc`]'s mantissa is renormalised outside `[2^-30, 2^30]`. A step multiplies it by at most `2^31` and a BLA
+/// run by at most `2^40`, so it can't overflow between checks.
 const SPAN: f32 = (1u64 << 30) as f32;
 
-/// `2^-e` for `e ≥ 0`, zero once it would be subnormal.
+/// `2^-e` for `e ≥ 0`, or zero where that is subnormal.
 #[inline(always)]
 fn unit(e: i32) -> f32 {
     if e > 126 { 0.0 } else { ldexp(1.0, -e) }
 }
 
-/// A pixel's `u = ∂z/∂c` as `v·2^e`, kept with `e ≥ 0` so that the `+1` of a
-/// step is `2^-e` on the mantissa's scale — `one`, worked out only when `e`
-/// changes. Also holds the `2·z` the next step multiplies by, as a value and an
-/// exponent of its own: `z` itself where it is in f32's range, `z/S` where the
-/// perturbation loop's `z` is too small for that.
+/// `v·2^e` for `e ≤ 2`, or zero where `e` may be too low for [`ldexp`].
+#[inline(always)]
+fn lowered(v: f32, e: i32) -> f32 {
+    if e < -149 { 0.0 } else { ldexp(v, e) }
+}
+
+/// `u = ∂z/∂c` as `v·2^e` with `e ≥ 0`, since `|u|` outgrows f32.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Dzdc {
     v: [f32; 2],
     e: i32,
+    /// `2^-e`, the `+1` of a step on `v`'s scale.
     one: f32,
+    /// Over `2^twice_e`.
     twice_z: [f32; 2],
     twice_e: i32,
 }
 
 impl Default for Dzdc {
-    /// `u₀ = 0` at `z₀ = 0`.
     fn default() -> Self {
         Self {
             v: [0.0; 2],
@@ -63,14 +47,12 @@ impl Default for Dzdc {
 }
 
 impl Dzdc {
-    /// The `z` last recorded: the escaped value, once a loop has returned.
+    /// The last `z` recorded.
     pub fn z(&self) -> [f32; 2] {
         [0.5 * self.twice_z[0], 0.5 * self.twice_z[1]]
     }
 
-    /// `u·2^exponent`, kept with `e ≥ 0`: what `e` cannot take below zero
-    /// goes into the mantissa. Out of line, as only runs over an exponent
-    /// reach it.
+    /// Multiplies `u` by `2^exponent`.
     #[inline(never)]
     fn rescale_by(&mut self, exponent: i32) {
         let e = self.e + exponent;
@@ -87,13 +69,12 @@ impl Dzdc {
 
     #[inline(always)]
     fn normalise(&mut self) {
-        let size = self.v[0].abs().max(self.v[1].abs());
+        let size = chebyshev(self.v[0], self.v[1]);
         if size > SPAN || (size < 1.0 / SPAN && self.e > 0) {
             self.rescale(size);
         }
     }
 
-    /// Out of line: the loops reach it once in tens of iterations.
     #[inline(never)]
     fn rescale(&mut self, size: f32) {
         let shift = frexp_exponent(size).clamp(-60, 60).max(-self.e);
@@ -102,14 +83,9 @@ impl Dzdc {
         self.one = unit(self.e);
     }
 
-    /// `log2` of the distance estimate `2·|z|·ln|z| / |u|` in pixels, for the
-    /// escaped `|z|² = norm_sq_z` and a frame's [`ShadingParams`]:
-    /// `½·(log2|z|² - log2|v|²) + log2 log2|z| - e`, plus the constant terms.
+    /// `log2` of the distance estimate `2·|z|·ln|z| / |u|`, in pixels.
     ///
-    /// Summed so that no plain addition has another as an operand: Metal's
-    /// fast math regroups such chains as it likes — `(x - e) + bias` came out
-    /// as `x + (bias - e)` — so the whole part of the bias, less `e`, goes
-    /// into the logarithm's exponent, exactly, and only the fraction is added.
+    /// `e` goes into the logarithm's exponent, not the sum, because Metal's fast math regroups chained additions.
     pub fn log2_distance(&self, norm_sq_z: f32, params: &ShadingParams) -> f32 {
         let l = float::log2(norm_sq_z);
         let nu = float::log2(0.5 * l);
@@ -118,18 +94,16 @@ impl Dzdc {
         fma(0.5, l - lv, nu + params.bias)
     }
 
-    /// The unit vector along `z·conj(v)`, the escape-time potential's slope,
-    /// which the relief lights: exactly onto `[½, 1)` by its larger part, so
-    /// its square cannot overflow, then normalised. Zero where the product
-    /// is. `relief_normal` in `common.wgsl`.
+    /// The unit vector along `z·conj(v)`, the potential's slope, or zero. Must match `relief_normal` in `common.wgsl`.
     pub fn normal(&self) -> [f32; 2] {
         let (z, v) = (self.z(), self.v);
         let p = [
             flush(fma(z[0], v[0], z[1] * v[1])),
             flush(fma(z[1], v[0], -(z[0] * v[1]))),
         ];
-        let size = p[0].abs().max(p[1].abs());
+        let size = chebyshev(p[0], p[1]);
         if size > 0.0 {
+            // Scaled so that the square can't overflow.
             let e = -frexp_exponent(size);
             let q = [ldexp(p[0], e), ldexp(p[1], e)];
             let r = rsqrt(norm_sq(q[0], q[1]));
@@ -139,36 +113,27 @@ impl Dzdc {
         }
     }
 
-    /// `u` itself, in f64: for checking it against a high-precision one. Zero
-    /// or infinite where `2^e` is past f64's range.
-    pub fn value(&self) -> [f64; 2] {
+    #[cfg(test)]
+    pub(crate) fn value(&self) -> [f64; 2] {
         let scale = 2f64.powi(self.e);
         [self.v[0] as f64 * scale, self.v[1] as f64 * scale]
     }
 
-    /// `log2|u|`, which stays finite at any depth.
-    pub fn log2_magnitude(&self) -> f64 {
+    #[cfg(test)]
+    pub(crate) fn log2_magnitude(&self) -> f64 {
         0.5 * (norm_sq(self.v[0], self.v[1]) as f64).log2() + self.e as f64
     }
 }
 
-/// What a loop carries beside `z`, chosen by type once a frame: `()`, nothing,
-/// for a frame without shading — zero-sized, so that copy of each loop is the
-/// plain one and returns what it always did — or [`Dzdc`].
+/// `∂z/∂c` as a loop carries it, or `()` in a frame without shading, so that its loops compile to plain code.
 pub(crate) trait Track: Copy + Default {
-    /// Whether this carries anything: the loops skip what would feed it.
     const ON: bool;
-    /// Starts it at `v·2^e`, `e` not below zero: where a frame's
-    /// [`crate::series::Series`] lands.
     fn start(&mut self, v: [f32; 2], e: i32);
     fn at(&mut self, z: [f32; 2]);
     fn at_scaled(&mut self, twice_z: [f32; 2], exponent: i32);
     fn step(&mut self);
     fn run(&mut self, a: [f32; 2], b: [f32; 2], exponent: i32);
-    /// Across a row of the LA table ([`crate::la`]): `A` over `2^a_exp`,
-    /// `B` over `2^b_exp`.
     fn row(&mut self, a: [f32; 2], a_exp: i32, b: [f32; 2], b_exp: i32);
-    /// `∂z/∂c`, where it is carried.
     fn dzdc(&self) -> Option<&Dzdc>;
 }
 
@@ -194,30 +159,28 @@ impl Track for Dzdc {
         self.normalise();
     }
 
-    /// Records `z` for the next step.
     #[inline(always)]
     fn at(&mut self, z: [f32; 2]) {
         self.twice_z = [2.0 * z[0], 2.0 * z[1]];
         self.twice_e = 0;
     }
 
-    /// Records `2·z` as `twice_z·2^exponent`, for a `z` past f32's range.
+    /// Records `2·z` as `twice_z·2^exponent`, for a `z` outside f32's range.
     #[inline(always)]
     fn at_scaled(&mut self, twice_z: [f32; 2], exponent: i32) {
         self.twice_z = twice_z;
         self.twice_e = exponent;
     }
 
-    /// `u ← 2·z·u + 1`, with the `z` last recorded.
+    /// `u ← 2·z·u + 1`
     #[inline(always)]
     fn step(&mut self) {
-        let ([t0, t1], [v0, v1]) = (self.twice_z, self.v);
         if self.twice_e == 0 {
+            let ([t0, t1], [v0, v1]) = (self.twice_z, self.v);
             self.v = [fma(t0, v0, fma(-t1, v1, self.one)), fma(t0, v1, t1 * v0)];
         } else {
-            // The product on a scale of its own, and the 1 added on whichever
-            // of the two scales is the larger, so `e` stays non-negative.
-            let p = [fma(t0, v0, -(t1 * v1)), fma(t0, v1, t1 * v0)];
+            // Add the 1 on the larger scale, so that `e` stays non-negative.
+            let p = cmul(self.twice_z, self.v);
             let e = self.twice_e + self.e;
             if e >= 0 {
                 self.one = unit(e);
@@ -233,14 +196,11 @@ impl Track for Dzdc {
         self.normalise();
     }
 
-    /// `u ← a·u + b` across a BLA run whose coefficients are stored as `a` and
-    /// `b` over `2^exponent`: `2^exponent·(a·u + b)`, the power of two moved
-    /// onto `u`'s own, as the loops move it onto the correction's scale.
+    /// `u ← 2^exponent·(a·u + b)`
     #[inline(always)]
     fn run(&mut self, a: [f32; 2], b: [f32; 2], exponent: i32) {
         let [v0, v1] = self.v;
-        // `one` is a power of two, so the products are exact but where they
-        // fall below the normals, which the GPU flushes.
+        // The GPU flushes subnormals.
         let (b0, b1) = (flush(b[0] * self.one), flush(b[1] * self.one));
         self.v = [fma(a[0], v0, fma(-a[1], v1, b0)), fma(a[0], v1, fma(a[1], v0, b1))];
         if exponent != 0 {
@@ -249,37 +209,21 @@ impl Track for Dzdc {
         self.normalise();
     }
 
-    /// `u ← A·2·z·u + B` across an LA row ([`crate::la`]), with the `2·z`
-    /// last recorded: the row's map is `δ ↦ A·δ·(2·Z + δ) + B·δc`, whose
-    /// derivative in `δ` is `A·2·z`. `A` is over `2^a_exp` and `B` over
-    /// `2^b_exp`, which beside a return differ by hundreds of orders, so the
-    /// two terms are summed on the larger one's scale, as `rescaled_step`
-    /// sums its own. Out of line: a row covers dozens of iterations.
+    /// `u ← A·2·z·u + B`, summed on the larger term's scale: `A` and `B` can be hundreds of orders of magnitude apart.
     #[inline(never)]
     fn row(&mut self, a: [f32; 2], a_exp: i32, b: [f32; 2], b_exp: i32) {
         let term = cmul_flushed(cmul_flushed(a, self.twice_z), self.v);
         let term_exp = a_exp + self.twice_e + self.e;
-        let size = |v: [f32; 2], e: i32| {
-            let largest = v[0].abs().max(v[1].abs());
-            (largest > 0.0).then(|| frexp_exponent(largest) + e)
-        };
-        let Some(top) = size(term, term_exp).max(size(b, b_exp)) else {
+        let Some(top) = scale_of(term, term_exp).max(scale_of(b, b_exp)) else {
             (self.v, self.e, self.one) = ([0.0; 2], 0, 1.0);
             return;
         };
-        let v = [
-            ldexp(term[0], term_exp - top) + ldexp(b[0], b_exp - top),
-            ldexp(term[1], term_exp - top) + ldexp(b[1], b_exp - top),
+        self.v = [
+            lowered(term[0], term_exp - top) + lowered(b[0], b_exp - top),
+            lowered(term[1], term_exp - top) + lowered(b[1], b_exp - top),
         ];
-        if top >= 0 {
-            self.v = v;
-            self.e = top;
-            self.one = unit(top);
-        } else {
-            self.v = [ldexp(v[0], top.max(-149)), ldexp(v[1], top.max(-149))];
-            self.e = 0;
-            self.one = 1.0;
-        }
+        self.e = 0;
+        self.rescale_by(top);
         self.normalise();
     }
 
@@ -288,17 +232,12 @@ impl Track for Dzdc {
     }
 }
 
-/// The distance shading's factor on the colour, from [`Dzdc::log2_distance`]:
-/// `1 - 2^(-2·d)` for a distance of `d` pixels, which is about `tanh d` — black
-/// on the boundary, half a pixel out halfway, and two pixels out within a
-/// twentieth of the plain palette.
+/// `1 - 2^(-2·d)` at `d` pixels from the set.
 pub fn distance_shade(log2_distance: f32) -> f32 {
     1.0 - float::exp2(-2.0 * float::exp2(log2_distance.min(8.0)))
 }
 
-/// `1/√x` for `x` in `[¼, 2)`: a first guess from the bits, within 3.5%, and
-/// three Newton steps, each fused as `rsqrt_` in `common.wgsl` fuses it. Within a few ulps,
-/// which is all a normal needs, and the same bits on both sides.
+/// `1/√x` for `x` in `[¼, 2)`, to a few ulps. Must match `rsqrt_` in `common.wgsl`.
 fn rsqrt(x: f32) -> f32 {
     let mut y = f32::from_bits(0x5F37_5A86 - (x.to_bits() >> 1));
     let half = 0.5 * x;
@@ -308,29 +247,15 @@ fn rsqrt(x: f32) -> f32 {
     y
 }
 
-/// How a frame shades on top of the palette, in the panel and in a dump. Both
-/// are off unless asked for, and a dump from before shading existed loads with
-/// both off.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Shading {
-    /// Darken toward the boundary by the exterior distance estimate, so the
-    /// set's filaments show as dark lines however much finer than a pixel
-    /// they are.
     pub distance: bool,
-    /// Light the escape-time landscape as a relief, from the direction of
-    /// `z/u`, its downhill slope.
     pub relief: bool,
-    /// Where the light comes from, in degrees counter-clockwise from the
-    /// screen's right: it stays put on the screen as the view turns.
+    /// Degrees counter-clockwise from the screen's right, regardless of the view's rotation.
     pub light_angle: f32,
-    /// The light's height above the plane: low rakes across the relief and
-    /// darkens its far side, high lights it nearly flat.
     pub light_height: f32,
-    /// How much of the palette's colour the relief's light and shadow replace,
-    /// from 0 to 1.
     pub relief_strength: f32,
-    /// The highlight's brightness where a slope faces the light, 0 for none.
     pub specular: f32,
 }
 
@@ -347,17 +272,14 @@ impl Default for Shading {
     }
 }
 
-/// The ranges the panel and a loaded state hold the shading to.
 pub const LIGHT_HEIGHT_RANGE: std::ops::RangeInclusive<f32> = 0.0..=8.0;
 pub const SPECULAR_RANGE: std::ops::RangeInclusive<f32> = 0.0..=2.0;
 
 impl Shading {
-    /// Whether a frame shades at all, and so needs `u` from the loops.
     pub fn active(&self) -> bool {
         self.distance || self.relief
     }
 
-    /// Into range, NaN to the default's.
     pub(crate) fn sanitize(&mut self) {
         let defaults = Self::default();
         self.light_angle = if self.light_angle.is_finite() {
@@ -370,16 +292,13 @@ impl Shading {
         self.specular = held(self.specular, SPECULAR_RANGE, defaults.specular);
     }
 
-    /// What both renderers shade a frame with, for a view turned by
-    /// `rotation` with pixels `pixel_spacing` apart.
+    /// `rotation` is in radians, and `pixel_spacing` in the complex plane.
     pub fn params(&self, rotation: f64, pixel_spacing: f64) -> ShadingParams {
-        // On the screen y runs down, so the light's (cos, -sin) there, turned
-        // by the view into the plane, is at `rotation - angle`.
+        // Screen y runs down, so before the rotation the light is at `(cos, -sin)`.
         let angle = (self.light_angle as f64).to_radians();
         let (sin, cos) = (rotation - angle).sin_cos();
         let height = self.light_height;
-        // log2 of 2·ln 2 over the pixel spacing: what turns |z|·log2|z| / |u|
-        // into the distance in pixels. Split into its whole part and the rest.
+        // Turns `|z|·log2|z| / |u|` into a distance in pixels.
         let bias = (1.0 + std::f64::consts::LN_2.log2() - pixel_spacing.log2()).clamp(-4096.0, 4096.0);
         let scale = bias.floor();
         ShadingParams {
@@ -395,20 +314,14 @@ impl Shading {
     }
 }
 
-/// [`Shading`] worked out for one frame: what the shaders' `Shading` uniform
-/// holds, field for field, and what the CPU shades with.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ShadingParams {
-    /// [`Self::DISTANCE`] and [`Self::RELIEF`], or neither.
     pub mode: u32,
-    /// `log2(2·ln 2 / pixel spacing)`: its whole part, and the rest in
-    /// `[0, 1)`.
+    /// Whole part of `log2(2·ln 2 / pixel_spacing)`; `bias` is the rest.
     pub scale: i32,
     pub bias: f32,
-    /// The light's direction in the plane, a unit vector.
     pub light: [f32; 2],
     pub height: f32,
-    /// `1 / (1 + height)`, so the lighting is at most one.
     pub inverse_height: f32,
     pub strength: f32,
     pub specular: f32,
@@ -418,29 +331,21 @@ impl ShadingParams {
     pub const DISTANCE: u32 = 1;
     pub const RELIEF: u32 = 2;
 
-    /// The uniform's bytes, as WGSL lays the struct out: its size is a
-    /// multiple of its `vec2f`'s alignment, so a word of padding ends it.
-    pub fn bits(&self) -> [u32; 10] {
+    /// The colour pass's `Shading` uniform, padded to `vec2f`'s alignment.
+    pub fn bits(&self) -> [u32; 8] {
         [
             self.mode,
-            self.scale as u32,
+            self.height.to_bits(),
             self.light[0].to_bits(),
             self.light[1].to_bits(),
-            self.height.to_bits(),
             self.inverse_height.to_bits(),
             self.strength.to_bits(),
             self.specular.to_bits(),
-            self.bias.to_bits(),
             0,
         ]
     }
 
-    /// The relief's factor on the colour and the highlight it adds, from the
-    /// slope's unit vector, [`Dzdc::normal`]. The landscape is the escape-time
-    /// potential, whose slope runs along `z/u`, here `z·conj(v)`: the same
-    /// direction, without the division or the scale. Lit from [`Self::light`]
-    /// at [`Self::height`], it is the classic normal-map shading, `(n·l + h) /
-    /// (1 + h)`; the highlight is that to the 32nd.
+    /// The relief's factor on the colour, and the highlight to add.
     fn lit(&self, normal: [f32; 2]) -> (f32, f32) {
         let towards = if normal != [0.0; 2] {
             fma(normal[0], self.light[0], fma(normal[1], self.light[1], self.height))
@@ -454,22 +359,16 @@ impl ShadingParams {
         (fma(self.strength, lit, 1.0 - self.strength), self.specular * lit32)
     }
 
-    /// An escaped pixel's palette colour, in linear light, shaded: lit as a
-    /// relief, then darkened by its distance from the set. `shade_colour` in
-    /// `colour.wgsl`, whose loops worked out the distance and the normal.
+    /// Shades a palette colour in linear light. Must match `shade_colour` in `colour.wgsl`.
     pub fn apply(&self, colour: [f32; 4], norm_sq: f32, dz: &Dzdc) -> [f32; 4] {
         self.shade(colour, || dz.log2_distance(norm_sq, self), || dz.normal())
     }
 
-    /// [`Self::apply`] from what the loops leave of `∂z/∂c`:
-    /// [`Dzdc::log2_distance`] and [`Dzdc::normal`], as a frame's planes hold
-    /// them.
+    /// [`Self::apply`] from a stored [`Dzdc::log2_distance`] and [`Dzdc::normal`].
     pub fn apply_escape(&self, colour: [f32; 4], log2_distance: f32, normal: [f32; 2]) -> [f32; 4] {
         self.shade(colour, || log2_distance, || normal)
     }
 
-    /// Asks for the distance and the normal only where the frame shades by
-    /// them.
     #[inline]
     fn shade(
         &self,
@@ -497,8 +396,7 @@ impl ShadingParams {
 mod tests {
     use super::*;
 
-    /// A light angle a hair below zero wraps to 0, not to 360, so a second
-    /// sanitize leaves it where the first put it.
+    /// A tiny negative angle must wrap to 0, not 360.
     #[test]
     fn sanitizing_a_tiny_negative_angle_is_idempotent() {
         let mut shading = Shading {
@@ -512,10 +410,6 @@ mod tests {
         assert!((0.0..360.0).contains(&once));
     }
 
-    /// Along an orbit beside the boundary, where `|u|` passes the `2^30` at
-    /// which it is renormalised, the f32 mantissa and its exponent keep `u` to
-    /// f32's precision: against the same recurrence in f64, driven by the same
-    /// `z`, to its escape two hundred iterations on.
     #[test]
     fn the_derivative_follows_the_orbit_past_f32s_range() {
         let c = [-0.743_64f32, 0.131_82];
@@ -541,8 +435,6 @@ mod tests {
         assert!((dz.log2_magnitude() - want[0].hypot(want[1]).log2()).abs() < 1e-3);
     }
 
-    /// A frame without shading carries `()`, which takes every update and
-    /// holds nothing.
     #[test]
     fn nothing_carried_is_nothing() {
         let mut nothing = ();
@@ -559,8 +451,7 @@ mod tests {
 
     #[test]
     fn a_scaled_step_adds_the_one_on_the_larger_scale() {
-        // 2z = 2^-100 against u = 2^90: their product is 2^-10, and the one
-        // dominates.
+        // The product is `2^-10`, so the 1 dominates.
         let mut dz = Dzdc {
             v: [1.0, 0.0],
             e: 90,
@@ -570,8 +461,7 @@ mod tests {
         dz.at_scaled([1.0, 0.0], -100);
         dz.step();
         assert_eq!((dz.v, dz.e, dz.one), ([1.0 + 2f32.powi(-10), 0.0], 0, 1.0));
-        // 2z = 0.75·2^-10 against u = 2^20: the product, 0.75·2^10, is u's
-        // new scale, and the one is added on it.
+        // The product dominates.
         let mut dz = Dzdc {
             v: [1.0, 1.0],
             e: 20,
@@ -581,18 +471,34 @@ mod tests {
         dz.at_scaled([0.75, 0.0], -10);
         dz.step();
         assert_eq!((dz.value(), dz.e), ([769.0, 768.0], 10));
-        // A run: u ← a·u + b, b on u's scale.
         let mut dz = Dzdc::default();
         dz.run([0.0, 0.0], [3.0, -2.0], 0);
         assert_eq!(dz.value(), [3.0, -2.0]);
         dz.run([2.0, 1.0], [1.0, 0.0], 0);
         assert_eq!(dz.value(), [9.0, -1.0]);
-        // Over 2^exponent: the power moves onto u's scale, and below zero into
-        // its mantissa.
         dz.run([1.0, 0.0], [0.5, 0.0], 40);
         assert_eq!((dz.value(), dz.e), ([9.5 * 2f64.powi(40), -2f64.powi(40)], 40));
         dz.run([1.0, 0.0], [0.0, 0.0], -42);
         assert_eq!((dz.value(), dz.e), ([9.5 / 4.0, -0.25], 0));
+    }
+
+    #[test]
+    fn a_rows_terms_can_be_any_distance_apart() {
+        let row = |a_exp: i32, b_exp: i32| {
+            let mut dz = Dzdc {
+                v: [1.0, 0.0],
+                twice_z: [1.0, 0.0],
+                ..Default::default()
+            };
+            dz.row([1.0, 0.0], a_exp, [0.0, 1.0], b_exp);
+            dz
+        };
+        for apart in [140, 149, 150, 1000, 1022, 1023, 1024, 1100, 2000] {
+            let (large, small) = (row(apart, 0), row(0, apart));
+            assert_eq!((large.v[0], large.e), (0.5, apart + 1), "{apart}");
+            assert_eq!((small.v[1], small.e), (0.5, apart + 1), "{apart}");
+            assert!(large.v[1].abs() < 1e-37 && small.v[0].abs() < 1e-37, "{apart}");
+        }
     }
 
     #[test]
@@ -609,7 +515,6 @@ mod tests {
             dz.normalise();
         }
         assert_eq!((dz.v, dz.one), ([0.0, 0.0], 1.0));
-        // A subnormal is the GPU's zero.
         assert_eq!(frexp_exponent(1e-40), frexp_exponent(0.0));
         assert_eq!(unit(127), 0.0);
         assert_eq!(unit(126), 2f32.powi(-126));
@@ -672,20 +577,19 @@ mod tests {
             dz.at(z);
             params.lit(dz.normal())
         };
-        // z/u along +re, toward the light: fully lit, with the highlight.
+        // Toward the light.
         let (factor, highlight) = lit([3.0, 0.0], [2.0, 0.0]);
         assert!((factor - 1.0).abs() < 1e-6 && (highlight - 1.0).abs() < 1e-5);
-        // Away from it: in shadow, no highlight.
+        // Away from the light.
         let (factor, highlight) = lit([-3.0, 0.0], [2.0, 0.0]);
         assert!(factor < 1e-6 && highlight < 1e-30);
-        // Across it, and with no slope at all: halfway.
+        // Across it, and without a slope.
         let (across, _) = lit([0.0, 1.0], [1.0, 0.0]);
         assert!((across - 0.5).abs() < 1e-6);
         assert_eq!(lit([0.0, 0.0], [1.0, 0.0]).0, 0.5);
-        // Huge and tiny values give the same direction.
+        // Only the direction matters.
         assert_eq!(lit([3e18, 0.0], [1e9, 0.0]), lit([3.0, 0.0], [2.0, 0.0]));
-        // A turned view turns the light with it: up on the screen is -im
-        // before the turn.
+        // Up on the screen is `-im` before the rotation.
         let turned = Shading {
             light_angle: 90.0,
             ..shading
@@ -725,14 +629,7 @@ mod tests {
             assert_eq!(shaded[channel], fma(colour[channel], factor, highlight) * shade);
         }
         assert_eq!(shaded[3], 1.0);
-        assert_eq!(
-            [both.bits()[0], both.bits()[1], both.bits()[8]],
-            [
-                ShadingParams::DISTANCE | ShadingParams::RELIEF,
-                both.scale as u32,
-                both.bias.to_bits()
-            ]
-        );
+        assert_eq!(both.mode, ShadingParams::DISTANCE | ShadingParams::RELIEF);
     }
 
     #[test]

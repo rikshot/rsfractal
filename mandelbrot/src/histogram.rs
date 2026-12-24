@@ -1,90 +1,56 @@
-//! Histogram colouring: each escaped pixel coloured by its rank among the
-//! frame's escapes, so that the palette is spread evenly over the pixels
-//! whatever the spread of their counts — the classic equalisation, over the
-//! smoothed count `μ` rather than the whole one, so that it has no steps.
+//! Histogram colouring: colours each escaped pixel by its rank among the frame's
+//! smoothed escape counts `μ`, which spreads the palette evenly over the pixels.
 //!
-//! It takes the frame in three passes, which both renderers run alike:
-//!
-//! 1. The range of `μ` over the escaped pixels: as bits, which for a
-//!    non-negative f32 order as the values do, so the GPU's atomics find the
-//!    same two the CPU does in any order.
-//! 2. Integer counts in [`BINS`] bins, spaced by `log2(μ - lo + 1)`, which
-//!    spreads a frame's bulk over most of them even where a few deep pixels
-//!    stretch the range a hundredfold, and at depth, where `μ` is in the
-//!    millions and spans a few hundred, keeps the bins that narrow. Counted
-//!    by atomics on the GPU, exact in any order; the key is the same fma-free
-//!    arithmetic on both sides (`histogram.wgsl`).
-//! 3. A table of [`QUANTILES`] + 1 values of `μ`, at ranks `j / QUANTILES`,
-//!    worked out here, on the CPU, from the counts, in f64 — the GPU's are
-//!    read back — and handed to both colourings as f32, so they agree to the
-//!    bit. A pixel's rank is where its `μ` falls in the table, interpolated:
-//!    [`Quantiles::rank`], `histogram_rank` in `colour.wgsl`.
-//!
-//! Because the table is in units of `μ`, it means the same in every frame:
-//! the GUI can blend it from frame to frame ([`HistogramMode::Smoothed`]) or
-//! keep one ([`HistogramMode::Frozen`]), as the benchmark flight does, where
-//! a live one would recolour the whole frame as each zoom moves the ranks.
+//! The CPU and the GPU (`histogram.wgsl`) both find the range of `μ` and count it
+//! in bins spaced by `log2(μ - lo + 1)`. The table of ranks is always built from
+//! those counts on the CPU, so both colour alike.
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use strum::{Display, EnumIter, EnumString};
+use strum::Display;
 
 use crate::float;
 use crate::mandelbrot::{EscapeFrame, Mandelbrot, NOT_ESCAPED};
 
-/// The counts' resolution.
 pub const BINS: usize = 4096;
 
-/// The table's: ranks a 1024th apart.
 pub const QUANTILES: usize = 1024;
 
-/// How the table follows the frames, in the GUI. A still image, and every
-/// image the CPU draws on its own, is its own table: Live.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Display, EnumString, EnumIter, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Display, Serialize, Deserialize)]
 pub enum HistogramMode {
-    /// Each frame its own table.
     #[default]
     Live,
-    /// Each frame's table blended into the last, [`SMOOTHING`] of the way: a
-    /// zoom's colours drift rather than flicker.
+    /// Blended into the last table, so that a zoom's colours don't flicker.
     Smoothed,
-    /// The table kept as it was, so colour follows `μ` alone: as stable as a
-    /// cyclic mapping.
+    /// The first table is kept.
     Frozen,
 }
 
-/// How far a smoothed table moves toward each new frame's: a half-life of
-/// eight frames.
+/// The weight of each new table: a half-life of eight frames.
 const SMOOTHING: f64 = 0.083_010_906_028_522_5;
 
-/// `v` as the bits a frame's planes hold, and the range of `μ` is taken over:
-/// a zero of either sign as +0, which the GPU's fast math does not tell apart,
-/// nor does any colour. `plane_bits` in `common.wgsl`.
+/// Maps -0 to +0, because the GPU's fast math can't tell them apart. Must match
+/// `plane_bits` in `common.wgsl`.
 pub(crate) fn plane_bits(v: f32) -> u32 {
     if v == 0.0 { 0 } else { v.to_bits() }
 }
 
-/// The bins' scale for a range `lo..=hi` of `μ`: bins a key apart, for a key
-/// of `log2(max(μ - lo, 0) + 1)`. Zero where the range is empty, so that
-/// every pixel lands in the first bin. `histogram_scale` in `histogram.wgsl`.
+/// Zero for an empty range. Must match `histogram_scale` in `histogram.wgsl`.
 fn bin_scale(lo: f32, hi: f32) -> f32 {
     let top = float::log2(f32::max(hi - lo, 0.0) + 1.0);
     if top > 0.0 {
-        BINS as f32 * crate::stripes::recip(top)
+        BINS as f32 * float::recip(top)
     } else {
         0.0
     }
 }
 
-/// The bin `μ` counts in, for a range from `lo` at `scale`: `histogram_bin`
-/// in `histogram.wgsl`.
+/// Must match `histogram_bin` in `histogram.wgsl`.
 fn bin(mu: f32, lo: f32, scale: f32) -> usize {
     let key = float::log2(f32::max(mu - lo, 0.0) + 1.0);
     ((key * scale) as usize).min(BINS - 1)
 }
 
-/// A frame's counts: its range of `μ` and how many escaped pixels fall in
-/// each bin over it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Bins {
     pub lo: f32,
@@ -93,8 +59,7 @@ pub struct Bins {
 }
 
 impl Bins {
-    /// The counts of a frame's escapes. Taken in two parallel passes over it,
-    /// as the GPU takes them: the range and the counts are exact in any order.
+    /// Compares `μ` as bits, like the GPU's atomics; non-negative floats sort the same.
     pub fn of(frame: &EscapeFrame) -> Self {
         let mus = || {
             frame
@@ -122,8 +87,8 @@ impl Bins {
         Self { lo, hi, counts }
     }
 
-    /// The counts as the GPU reads them back: `!lo` and `hi` as bits, which
-    /// its atomics find as maxima from a zeroed buffer, then the bins.
+    /// Reads the GPU's buffer: `!lo` and `hi` as bits (both maxima, so that they can
+    /// start from zero), then the bins.
     pub fn from_words(words: &[u32]) -> Self {
         let counts = words[2..2 + BINS].to_vec();
         let any = counts.iter().any(|&c| c != 0);
@@ -135,8 +100,7 @@ impl Bins {
     }
 }
 
-/// The table a frame's ranks are read from: `μ` at each rank `j /
-/// QUANTILES`, and the reciprocal of each gap, zero where there is none.
+/// `μ` at each rank `j / QUANTILES`, and the reciprocal of each gap, or 0 for no gap.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Quantiles {
     pub q: Vec<f32>,
@@ -144,9 +108,7 @@ pub struct Quantiles {
 }
 
 impl Quantiles {
-    /// The table of `bins`, or `None` where nothing escaped. The rank `j /
-    /// QUANTILES` falls in the bin where the running count passes it, and
-    /// within the bin linearly; its key turned back into `μ`.
+    /// `None` if nothing escaped.
     pub fn of(bins: &Bins) -> Option<Self> {
         let total: u64 = bins.counts.iter().map(|&c| c as u64).sum();
         if total == 0 {
@@ -158,8 +120,7 @@ impl Quantiles {
         let (mut bin, mut below) = (0usize, 0u64);
         for j in 0..=QUANTILES {
             let target = total as f64 * j as f64 / QUANTILES as f64;
-            // The bin the target falls in: the first one counting anything
-            // whose top reaches it.
+            // The first non-empty bin whose top reaches the target.
             while bin + 1 < BINS && (bins.counts[bin] == 0 || ((below + bins.counts[bin] as u64) as f64) < target) {
                 below += bins.counts[bin] as u64;
                 bin += 1;
@@ -168,12 +129,11 @@ impl Quantiles {
             let key = (bin as f64 + within) * key_per_bin;
             q.push((lo + (key.exp2() - 1.0)).clamp(lo, hi) as f32);
         }
-        // The ends exactly the range, which the rank's tests are against.
+        // `rank` compares against the ends, so they must be exact.
         (q[0], q[QUANTILES]) = (bins.lo, bins.hi);
         Some(Self::from_values(q))
     }
 
-    /// A table of these values, put in order, with their gaps' reciprocals.
     fn from_values(mut q: Vec<f32>) -> Self {
         for j in 1..q.len() {
             q[j] = q[j].max(q[j - 1]);
@@ -192,7 +152,6 @@ impl Quantiles {
         Self { q, r }
     }
 
-    /// This table moved `alpha` of the way to `new`'s, in `μ`.
     pub fn blend(&self, new: &Self, alpha: f64) -> Self {
         let q = self
             .q
@@ -203,9 +162,7 @@ impl Quantiles {
         Self::from_values(q)
     }
 
-    /// The rank of `μ`, from 0 to 1: the table searched for the last value
-    /// not above it, and the gap to the next interpolated. Below the first
-    /// value 0, past the last 1. `histogram_rank` in `colour.wgsl`.
+    /// From 0 to 1. Must match `histogram_rank` in `colour.wgsl`.
     pub fn rank(&self, mu: f32) -> f32 {
         if mu <= self.q[0] {
             return 0.0;
@@ -226,22 +183,19 @@ impl Quantiles {
         float::fma(along, STEP, j as f32 * STEP)
     }
 
-    /// The table as the colour pass reads it: the values, then the gaps.
+    /// The layout the colour pass reads.
     pub fn words(&self) -> Vec<f32> {
         self.q.iter().chain(&self.r).copied().collect()
     }
 }
 
-/// The table a run of frames is coloured with, as [`HistogramMode`] keeps it.
 #[derive(Clone, Debug, Default)]
 pub struct HistogramState {
     table: Option<Quantiles>,
 }
 
 impl HistogramState {
-    /// Takes a new frame's table, as `mode` says, and the table to colour it
-    /// with: the frame's own, Live; blended into the last, Smoothed; the
-    /// last, Frozen, or the frame's own where there is none yet.
+    /// Takes a new frame's table and returns the one to colour it with.
     pub fn update(&mut self, new: Option<Quantiles>, mode: HistogramMode) -> Option<&Quantiles> {
         self.table = match (mode, self.table.take(), new) {
             (HistogramMode::Live, _, new) => new,
@@ -261,35 +215,30 @@ impl HistogramState {
 mod tests {
     use super::*;
 
-    /// A frame of these smoothed counts, escaping at `|z|² = 16`, where the
-    /// fraction `log2(log2 |z|)` is exactly one, so `μ` is the count itself.
-    fn frame(counts: &[u32]) -> EscapeFrame {
+    fn row(escape: Vec<[u32; 2]>) -> EscapeFrame {
         EscapeFrame {
-            width: counts.len(),
+            width: escape.len(),
             height: 1,
-            escape: counts.iter().map(|&n| [n, 16f32.to_bits()]).collect(),
+            escape,
             extra: None,
         }
     }
 
-    /// The ranks of a frame's own escapes are spread evenly from 0 to 1,
-    /// however unevenly their counts are: a heavy tail of a few deep pixels
-    /// stretches the range a thousandfold, and the bulk still fills it.
+    /// Escapes at `|z|² = 16`, where `log2(log2 |z|)` is 1, so `μ` is the count itself.
+    fn frame(counts: &[u32]) -> EscapeFrame {
+        row(counts.iter().map(|&n| [n, 16f32.to_bits()]).collect())
+    }
+
     #[test]
     fn a_frames_own_escapes_rank_evenly() {
-        // Counts and fractions both spread, as a frame's are.
+        // A long tail of deep pixels.
         let escape = (0..20_000u32)
             .map(|i| {
                 let v = 10.0 / (1.0 - (i as f64 + 0.5) / 20_000.0).powf(0.7);
                 [v as u32, (16f64.powf(1.0 + v.fract()) as f32).to_bits()]
             })
-            .collect::<Vec<_>>();
-        let frame = EscapeFrame {
-            width: escape.len(),
-            height: 1,
-            escape,
-            extra: None,
-        };
+            .collect();
+        let frame = row(escape);
         let bins = Bins::of(&frame);
         assert_eq!(bins.counts.iter().sum::<u32>(), 20_000);
         assert!(bins.hi > 100.0 * bins.lo);
@@ -311,18 +260,9 @@ mod tests {
         assert_eq!(table.rank(bins.hi * 2.0), 1.0);
     }
 
-    /// A frame with nothing escaped has no table; one escaping at a single
-    /// count has a range of nothing, every pixel in the first bin and a
-    /// table with no gap to interpolate across.
     #[test]
     fn frames_of_nothing_and_of_one_count_rank_without_dividing() {
-        let none = EscapeFrame {
-            width: 2,
-            height: 1,
-            escape: vec![[NOT_ESCAPED, 0]; 2],
-            extra: None,
-        };
-        let bins = Bins::of(&none);
+        let bins = Bins::of(&row(vec![[NOT_ESCAPED, 0]; 2]));
         assert_eq!((bins.lo, bins.hi), (0.0, 0.0));
         assert!(Quantiles::of(&bins).is_none());
         assert_eq!(bin_scale(5.0, 5.0), 0.0);
@@ -331,7 +271,6 @@ mod tests {
         let table = Quantiles::of(&one).unwrap();
         assert!(table.q.iter().all(|&q| q == 7.0) && table.r.iter().all(|&r| r == 0.0));
         assert_eq!(table.rank(7.0), 0.0);
-        // As the GPU leaves them: !lo, hi, the bins; and none counted.
         let mut words = vec![!7f32.to_bits(), 9f32.to_bits()];
         words.extend((0..BINS).map(|i| (i == 3) as u32));
         let read = Bins::from_words(&words);
@@ -342,9 +281,6 @@ mod tests {
         assert_eq!(bin(1e9, 0.0, bin_scale(0.0, 10.0)), BINS - 1);
     }
 
-    /// Live takes each frame's table; Smoothed moves part of the way to it,
-    /// in order still; Frozen keeps the first it was given. Each takes the
-    /// first table there is, and a frame with none leaves Live with none.
     #[test]
     fn the_modes_keep_the_table_as_they_say() {
         let a = Quantiles::of(&Bins::of(&frame(&[1, 2, 3, 4, 100]))).unwrap();

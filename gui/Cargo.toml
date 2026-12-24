@@ -10,19 +10,18 @@ repository.workspace = true
 license.workspace = true
 
 [dependencies]
-rsfractal-mandelbrot = { path = "../mandelbrot" }
-rsfractal-gpu = { path = "../gpu" }
-rsfractal-viewer = { path = "../viewer" }
+rsfractal-mandelbrot.workspace = true
+rsfractal-gpu.workspace = true
+rsfractal-viewer.workspace = true
 winit = "*"
-egui = "*"
-# Its wgpu and rsfractal-gpu's have to be the same version: see gpu/Cargo.toml.
-egui-wgpu = "*"
+egui.workspace = true
+egui-wgpu = { workspace = true, default-features = true }
 egui-winit = "*"
 anyhow = "*"
-image = { version = "*", default-features = false, features = ["png"] }
-serde_json = "*"
+clap.workspace = true
+image.workspace = true
 
 [dev-dependencies]
-rsfractal-gpu = { path = "../gpu", features = ["testing"] }
-# Drives the panel in tests through its accessibility tree.
-egui_kittest = "*"
+rsfractal-mandelbrot = { workspace = true, features = ["testing"] }
+rsfractal-gpu = { workspace = true, features = ["testing"] }
+egui_kittest.workspace = true

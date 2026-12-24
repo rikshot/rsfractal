@@ -1,56 +1,38 @@
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::Instant;
 
 use clap::Parser;
 use rayon::prelude::*;
-use rsfractal_mandelbrot::la::model::{self, AtCandidate, Model, Tally};
+use rsfractal_mandelbrot::la::model::{self, Model, Tally};
 use rsfractal_mandelbrot::la::{LaOptions, LaTable};
-use rsfractal_mandelbrot::mandelbrot::{Mandelbrot, PerturbationBasis, pixel_centre};
-use rsfractal_mandelbrot::perturbation::{LoopTally, ReferenceOrbit, iterate_tallied, tally_perturbation_linear};
+use rsfractal_mandelbrot::mandelbrot::Mandelbrot;
+use rsfractal_mandelbrot::perturbation::{LoopTally, ReferenceOrbit, tally_perturbation};
 use rsfractal_mandelbrot::wide::Cx;
-use rsfractal_tools::state;
+use rsfractal_tools::state::SizedStates;
+use rsfractal_tools::sweep::deltas;
 use rsfractal_tools::timing::time;
 use rsfractal_tools::truth::{Errors, Escape, Truth, rendered};
 
-/// Measures the LA prototype (`rsfractal_mandelbrot::la`) on saved views:
-/// its table, then per pixel the passes of its measurement loop under each
-/// variant, against the same loop with LA off — the production loop's
-/// structure, BLA runs and exact steps — and, with `--truth`, how far each
-/// variant's escape data strays from the truth.
+/// Measures the LA table on saved views: its size and build time, then the passes
+/// per pixel of each variant of the loop, relative to the first.
 ///
-/// Variants:
-/// - `loop`, `loop0`: the production loop itself, with the orbit's table (as a
-///   view with `linear_approximation` on draws) and without;
-/// - `bla`: the model with LA off: what `iterate_carrying` does, pass for
-///   pass;
-/// - `la`: the production loop's: the longer of the row and the BLA run, latched
-///   off at the first failure until the next rebase;
-/// - `nolatch`: no latch, rows of any length;
-/// - `first`: the row wherever one passes, rather than the longer of the two;
-/// - `laonly`: no BLA, exact steps where no row passes;
-/// - `la64`: `la` in f64, so its errors are the approximation's alone;
-/// - `exact`, `exact64`: neither, only exact steps, in f32 and f64;
-/// - a `+at` suffix runs the Approximation Transform first where the view has
-///   one under the f32 gate alone; `+atX` also asks its `w`-space copy of the
-///   view to be at least `X` wide (`la::model::select_transform`).
+/// - `loop`, `loop0`: the production loop with and without LA rows
+/// - `la`, `bla`: models of those two; after a row fails, `la` tries no more until
+///   the next rebase
+/// - `nolatch`: `la`, but always trying rows, of any length
+/// - `first`: `la`, but taking a row even where a BLA run is longer
+/// - `laonly`: `la` without BLA runs
+/// - `la64`: `la` in f64
+/// - `exact`, `exact64`: exact steps only, in f32 and f64
 ///
-/// All but `la64` round every operation to f32's 24 bits at f64's exponent
-/// range: scaled f32, without its range edge cases. `bla` against truth next
-/// to the `cpu` row (the CPU renderer itself) shows how well that stands in
-/// for the real loop.
-///
-/// `--root`, `--scale` and `--drop-tc` change how the table is cut. Heavy: run it
-/// under `tools/perf_lock.py shared`.
+/// Slow: run it under `tools/perf_lock.py shared`.
 #[derive(Parser)]
 #[command(verbatim_doc_comment)]
 struct Args {
-    /// Draw at this size instead of the state's, keeping the zoom's width.
-    #[arg(long, value_name = "WxH", value_parser = state::parse_size)]
-    size: Option<(usize, usize)>,
     /// Override the state's budget.
-    #[arg(long, value_name = "N")]
-    iterations: Option<usize>,
-    /// Measure how far each variant strays from `ground_truth`'s truth, of each
-    /// exact pixel centre (`rsfractal_tools::truth`).
+    #[arg(long, alias = "iterations", value_name = "N")]
+    budget: Option<usize>,
+    /// Also compare each variant with the truth.
     #[arg(long)]
     truth: bool,
     /// Keep the truth here between runs.
@@ -59,93 +41,74 @@ struct Args {
     #[arg(long, value_name = "NAME,...", value_delimiter = ',', value_parser = variant,
         default_value = "loop0,loop,bla,la,exact")]
     variants: Vec<Variant>,
-    /// Stop at the table, for its size and build time on a long orbit.
+    /// Only build the table.
     #[arg(long, conflicts_with = "variants")]
     table_only: bool,
-    /// The root a block length is taken as.
+    /// Larger roots give longer blocks.
     #[arg(long, value_name = "R", default_value_t = LaOptions::default().root)]
     root: f64,
-    /// `log2` of the scale on both thresholds.
+    /// log2 of the scale on both validity thresholds.
     #[arg(long, value_name = "S", allow_negative_numbers = true, default_value_t = LaOptions::default().scale_log2)]
     scale: i32,
-    /// Drop a composite's second half's own `T_c`, as both sources do.
+    /// Leave the second half's `T_c` out of a merged row's threshold.
     #[arg(long)]
     drop_tc: bool,
-    /// Saved views: a `state.json`, or the directory holding one.
-    #[arg(required = true, value_name = "STATE")]
-    states: Vec<String>,
+    #[command(flatten)]
+    views: SizedStates,
 }
-
-/// A model, and the least `w`-space extent its transform may have, if it runs
-/// one.
-type Modelled = (Model, Option<f64>);
 
 #[derive(Clone)]
 struct Variant {
     name: String,
-    /// `None` for the production loop itself.
-    model: Option<Modelled>,
+    /// `None` is the production loop.
+    model: Option<Model>,
 }
 
-/// The variant of this name.
 fn variant(name: &str) -> Result<Variant, String> {
-    let (base, at) = match name.split_once("+at") {
-        Some((base, "")) => (base, Some(0.0)),
-        Some((base, extent)) => (base, Some(extent.parse().map_err(|_| "+atX takes a number")?)),
-        None => (name, None),
-    };
-    let model = match base {
-        "loop" | "loop0" if at.is_none() => {
-            return Ok(Variant {
-                name: name.into(),
-                model: None,
-            });
-        }
-        "bla" => Model::BLA,
-        "la" => Model::LA,
-        "nolatch" => Model {
+    let model = match name {
+        "loop" | "loop0" => None,
+        "bla" => Some(Model::BLA),
+        "la" => Some(Model::LA),
+        "nolatch" => Some(Model {
             latch: false,
             min_len: 1,
             ..Model::LA
-        },
-        "first" => Model {
+        }),
+        "first" => Some(Model {
             longest: false,
             ..Model::LA
-        },
-        "laonly" => Model {
+        }),
+        "laonly" => Some(Model {
             bla: false,
             ..Model::LA
-        },
-        "la64" => Model {
+        }),
+        "la64" => Some(Model {
             f32: false,
             ..Model::LA
-        },
-        "exact" => Model {
+        }),
+        "exact" => Some(Model {
             la: false,
             bla: false,
             ..Model::LA
-        },
-        "exact64" => Model {
+        }),
+        "exact64" => Some(Model {
             la: false,
             bla: false,
             f32: false,
             ..Model::LA
-        },
+        }),
         _ => return Err("no such variant, see --help".into()),
-    };
-    let model = Model {
-        at: at.is_some(),
-        ..model
     };
     Ok(Variant {
         name: name.into(),
-        model: Some((model, at)),
+        model,
     })
 }
 
-/// The truth at every exact pixel centre of `m`'s view, kept in `cache`.
 fn cached_truth(m: &Mandelbrot, cache: Option<&str>, name: &str) -> Vec<Escape> {
-    let path = cache.map(|dir| format!("{dir}/{name}_{}x{}.truth", m.width, m.height));
+    let mut view = DefaultHasher::new();
+    m.save_state().hash(&mut view);
+    let path = cache.map(|dir| format!("{dir}/{name}_{:016x}.truth", view.finish()));
     if let Some(bytes) = path.as_ref().and_then(|p| std::fs::read(p).ok())
         && bytes.len() == m.width * m.height * 16
     {
@@ -176,22 +139,18 @@ fn cached_truth(m: &Mandelbrot, cache: Option<&str>, name: &str) -> Vec<Escape> 
 
 fn main() {
     let options = Args::parse();
-    for state in &options.states {
-        let name = state::name(state);
-        let mut m = state::load(state, options.size);
-        if let Some(iterations) = options.iterations {
-            m.max_iterations = iterations;
+    for (name, mut m) in options.views.load() {
+        if let Some(budget) = options.budget {
+            m.max_iterations = budget;
         }
         let (search, ()) = time(|| m.update_perturbation_state());
-        let Some(orbit) = m.active_orbit().cloned() else {
+        let Some(orbit) = m.active_orbit() else {
             println!("{name}: drawn directly, no table");
             continue;
         };
-        let (width, height, max_iterations, bailout) = (m.width, m.height, m.max_iterations, m.bailout);
+        let (width, height, max_iterations) = (m.width, m.height, m.max_iterations);
         let pixels = width * height;
 
-        // The orbit's own table, as the loop takes rows from, unless the
-        // table is cut another way.
         let defaults = LaOptions::default();
         let cut = LaOptions {
             root: options.root,
@@ -200,16 +159,13 @@ fn main() {
         };
         let cut_as_the_loops =
             cut.scale_log2 == defaults.scale_log2 && cut.root == defaults.root && cut.restore_tc == defaults.restore_tc;
-        let own;
-        let (build, table) = if cut_as_the_loops {
-            time(|| orbit.la_table())
+        // Rebuilt to time it, except for an orbit with a short cycle, which has none (`ReferenceOrbit::la_table`).
+        let (build, table) = if cut_as_the_loops && orbit.la_table().rows.is_empty() {
+            (0.0, LaTable::default())
         } else {
-            let (build, table) = time(|| LaTable::build(&orbit.values, &cut));
-            own = table;
-            (build, &own)
+            time(|| LaTable::build(&orbit.values, &cut))
         };
-        let z = model::orbit_values(&orbit);
-        let transforms = model::transforms(&z, &cut);
+        let z = model::orbit_values(orbit);
         let bytes = table.bytes();
         println!(
             "{name}: {width}x{height}, zoom {:.3e}, {max_iterations} iterations, orbit {} (escapes at {}), watched {}; \
@@ -222,43 +178,23 @@ fn main() {
             table.stages.len(),
             bytes as f64 / 1e6,
         );
-        for (s, (rows, mean)) in table.stage_summary().into_iter().enumerate() {
-            let range = table.stages[s].clone();
-            let open = table.rows[range.clone()].iter().filter(|r| r.t != 0.0).count();
-            let Some(first) = table.rows.get(range.start).filter(|_| !range.is_empty()) else {
+        for (s, range) in table.stages.iter().enumerate() {
+            let rows = &table.rows[range.clone()];
+            let Some(first) = rows.first() else {
                 println!("    stage {s}: no row kept");
                 continue;
             };
+            let covered: u64 = rows.iter().map(|row| row.len as u64).sum();
             println!(
-                "    stage {s}: {rows} rows of {mean:.1} on average, {open} open; first row {} long, log2 T {:.1}, log2 T_c {:.1}",
+                "    stage {s}: {} rows of {:.1} on average, {} open; first row {} long, log2 T {:.1}, log2 T_c {:.1}",
+                rows.len(),
+                covered as f64 / rows.len() as f64,
+                rows.iter().filter(|row| row.t != 0.0).count(),
                 first.len,
                 first.t().log2(),
                 first.tc().log2()
             );
         }
-        // The view's centre from the reference, which sits `reference_offset`
-        // from it.
-        let (re, im) = m.reference_offset();
-        let offset = [-re, -im];
-        let selected = model::select_transform(&transforms, offset, (m.zoom.x, m.zoom.y), width, 0.0);
-        for candidate in &transforms {
-            println!(
-                "    AT stage {}: {} long, log2|AB| {:.1}, w extent {:.3e}, log2 R² {:.1}, log2 T_c {:.1}, |RefC| {:.3e}{}",
-                candidate.stage,
-                candidate.len,
-                candidate.ab.cheb().log2(),
-                (candidate.ab.cheb().log2() + m.zoom.x.min(m.zoom.y).log2()).exp2(),
-                candidate.sqr_escape.log2(),
-                candidate.tc.log2(),
-                candidate.ref_c.cheb().to_f64(),
-                if selected.is_some_and(|a| a.stage == candidate.stage) {
-                    "  <- selected"
-                } else {
-                    ""
-                }
-            );
-        }
-
         let truth = options.truth.then(|| {
             let started = Instant::now();
             let truth = cached_truth(&m, options.cache.as_deref(), &name);
@@ -272,20 +208,14 @@ fn main() {
             truth
         });
 
-        let basis = m.perturbation_basis(width as f64, height as f64);
         let mut base_passes = None;
         let variants = if options.table_only { &[][..] } else { &options.variants };
         for Variant { name, model } in variants {
             let started = Instant::now();
-            let (data, tally) = match *model {
-                None => production(&orbit, &basis, width, pixels, max_iterations, bailout, name == "loop"),
-                Some(model) => modelled(model, &orbit, &z, table, &transforms, offset, &m, &basis, pixels),
+            let (escapes, tally) = match model {
+                None => production(&m, orbit, name == "loop"),
+                Some(model) => modelled(&m, orbit, &z, &table, model),
             };
-
-            let mut escapes = vec![(0.0, 0); pixels];
-            for (index, result) in data {
-                escapes[index] = result;
-            }
             let per = |v: u64| v as f64 / pixels as f64;
             let passes = per(tally.passes);
             let base = *base_passes.get_or_insert(passes);
@@ -298,7 +228,7 @@ fn main() {
                 .collect();
             println!(
                 "  {name:<11} {:7.1} passes ({:5.2}x): rows {:.2} covering {:.0} [{}], runs {:.1}, steps {:.1}; \
-                 prepares {:.1}, tests {:.1}, disarms {:.2}, short {:.2}; AT {:.1}% of pixels, {:.1} iterations; \
+                 prepares {:.1}, tests {:.1}, disarms {:.2}, short {:.2}; \
                  rebases {:.2}, settled {:.1}%; {:.1} iterations ({:.1}s)",
                 passes,
                 base / passes,
@@ -311,8 +241,6 @@ fn main() {
                 per(tally.la_tests),
                 per(tally.disarms),
                 per(tally.short),
-                100.0 * per(tally.at_pixels),
-                per(tally.at_iterations),
                 per(tally.rebases),
                 100.0 * per(tally.settled),
                 per(tally.iterations),
@@ -325,107 +253,47 @@ fn main() {
     }
 }
 
-/// Each pixel's index and `(|z|², iterations)`.
-type Escapes = Vec<(usize, Escape)>;
-
-/// The production loop itself over every pixel, with the orbit's LA table or
-/// without, its tally in the model's terms.
-#[allow(clippy::too_many_arguments)]
-fn production(
-    orbit: &ReferenceOrbit,
-    basis: &PerturbationBasis,
-    width: usize,
-    pixels: usize,
-    max_iterations: usize,
-    bailout: f32,
-    linear: bool,
-) -> (Escapes, Tally) {
-    let (data, tally) = (0..pixels)
-        .into_par_iter()
-        .map(|index| {
-            let (x, y) = pixel_centre(index, width);
-            let (d, k) = (basis.at(x, y), basis.scale_exponent);
-            let (norm_sq, n, tally) = if linear {
-                tally_perturbation_linear(orbit, d, k, max_iterations, bailout, None)
-            } else {
-                let mut tally = LoopTally {
-                    pixels: 1,
-                    ..LoopTally::default()
-                };
-                let (norm_sq, n) = iterate_tallied(orbit, d, k, max_iterations, bailout, &mut tally, None);
-                tally.iterations = n as u64;
-                (norm_sq, n, tally)
-            };
-            (vec![(index, (norm_sq as f64, n))], tally)
+fn production(m: &Mandelbrot, orbit: &ReferenceOrbit, rows: bool) -> (Vec<Escape>, Tally) {
+    let basis = m.perturbation_basis();
+    let mut escapes = vec![(0.0, 0); m.width * m.height];
+    let tally = escapes
+        .par_iter_mut()
+        .zip(deltas(m, basis))
+        .map(|(escape, d)| {
+            let k = basis.scale_exponent;
+            let (norm_sq, tally) = tally_perturbation(orbit, d, k, m.max_iterations, m.bailout, None, rows);
+            *escape = (norm_sq as f64, tally.iterations as usize);
+            tally
         })
-        .reduce(
-            || (Vec::new(), LoopTally::default()),
-            |(mut a, ta), (b, tb)| {
-                a.extend(b);
-                (a, ta.merge(&tb))
-            },
-        );
-    let runs: u64 = tally.runs.iter().sum();
-    let covered: u64 = tally.runs.iter().enumerate().map(|(j, &n)| n << j).sum();
+        .reduce(LoopTally::default, |a, b| a.merge(&b));
+    let runs = tally.runs_taken();
     let tally = Tally {
-        pixels: tally.pixels,
         iterations: tally.iterations,
         passes: tally.passes,
         la_rows: tally.rows,
         la_iterations: tally.row_iterations,
         bla_runs: runs,
-        bla_iterations: covered,
         steps: tally.passes - tally.rows - runs,
         rebases: tally.rebases,
         ..Tally::default()
     };
-    (data, tally)
+    (escapes, tally)
 }
 
-/// The measurement model of a variant over every pixel.
-#[allow(clippy::too_many_arguments)]
-fn modelled(
-    (model, extent): Modelled,
-    orbit: &ReferenceOrbit,
-    z: &[Cx],
-    table: &LaTable,
-    transforms: &[AtCandidate],
-    offset: [f64; 2],
-    m: &Mandelbrot,
-    basis: &PerturbationBasis,
-    pixels: usize,
-) -> (Escapes, Tally) {
-    let at =
-        extent.and_then(|extent| model::select_transform(transforms, offset, (m.zoom.x, m.zoom.y), m.width, extent));
-    let (width, max_iterations, bailout) = (m.width, m.max_iterations, m.bailout);
-    (0..pixels)
-        .into_par_iter()
-        .fold(
-            || (Vec::new(), Tally::default()),
-            |(mut data, mut tally), index| {
-                let (x, y) = pixel_centre(index, width);
-                let result = model::iterate(
-                    orbit,
-                    z,
-                    table,
-                    at,
-                    &model,
-                    basis.at(x, y),
-                    basis.scale_exponent,
-                    max_iterations,
-                    bailout,
-                    &mut tally,
-                );
-                data.push((index, result));
-                (data, tally)
-            },
-        )
-        .reduce(
-            || (Vec::new(), Tally::default()),
-            |(mut a, mut ta), (b, tb)| {
-                a.extend(b);
-                ta.add(&tb);
-                (a, ta)
-            },
-        )
+fn modelled(m: &Mandelbrot, orbit: &ReferenceOrbit, z: &[Cx], table: &LaTable, model: &Model) -> (Vec<Escape>, Tally) {
+    let basis = m.perturbation_basis();
+    let mut escapes = vec![(0.0, 0); m.width * m.height];
+    let tally = escapes
+        .par_iter_mut()
+        .zip(deltas(m, basis))
+        .fold(Tally::default, |mut tally, (escape, d)| {
+            let k = basis.scale_exponent;
+            *escape = model::iterate(orbit, z, table, model, d, k, m.max_iterations, m.bailout, &mut tally);
+            tally
+        })
+        .reduce(Tally::default, |mut a, b| {
+            a.add(&b);
+            a
+        });
+    (escapes, tally)
 }

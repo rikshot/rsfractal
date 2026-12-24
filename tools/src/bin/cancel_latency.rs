@@ -4,63 +4,45 @@ use std::time::{Duration, Instant};
 use clap::Parser;
 use rsfractal_mandelbrot::cancel::Cancel;
 use rsfractal_mandelbrot::mandelbrot::{Mandelbrot, PIXEL_CENTRE, ReferenceJob};
-use rsfractal_tools::state;
-use rsfractal_tools::timing::{median, median_of, time};
+use rsfractal_tools::state::States;
+use rsfractal_tools::timing::{median, median_time, time};
 
-/// How soon reference work and a render stop once cancelled, and what reference
-/// work left running costs the frames rendered beside it.
+/// Measures how soon reference jobs and renders stop once cancelled, how much a
+/// job slows the renders beside it, and what `render_cancellable` costs.
 ///
-/// For each state:
-///
-/// - `job`: the reference job a GUI frame starts for the freshly loaded view, at
-///   the state's budget or `--budget`, run to the end, then again cancelled after
-///   each delay of `--after` shorter than that: how long it ran on past the
-///   cancel, and that it returned nothing.
-/// - `beside`: the frame the flight starts from, the default view at the state's
-///   size, rendered 11 times from `--lead` ms into that job left running, as
-///   starting the flight used to leave it, and 11 times once it is cancelled:
-///   medians, against the frame alone.
-/// - `render`: the state at its own budget, its reference in place, the medians
-///   of 11 renders through `render` and 11 through `render_cancellable` with a
-///   token nothing sets, interleaved: what being cancellable costs. Then
-///   cancelled after each delay shorter.
-///
-/// Every time is wall time on a shared thread pool: run it under
-/// `tools/perf_lock.py exclusive`.
+/// Run it under `tools/perf_lock.py exclusive`: it measures wall time.
 #[derive(Parser)]
 #[command(verbatim_doc_comment)]
 struct Args {
-    /// Do the reference work at this budget instead of the state's.
+    /// Budget for the reference job, instead of the state's.
     #[arg(long, value_name = "N")]
     budget: Option<usize>,
-    /// How far into the work to cancel it.
+    /// Delays before cancelling.
     #[arg(long, value_name = "MS,...", value_delimiter = ',', default_value = "10,100,1000")]
     after: Vec<f64>,
-    /// How far into the job the frames beside it start.
+    /// How long the job runs before the renders beside it start.
     #[arg(long, value_name = "MS", default_value_t = 50.0)]
     lead: f64,
-    /// Saved views: a `state.json`, or the directory holding one.
-    #[arg(required = true, value_name = "STATE")]
-    states: Vec<String>,
+    #[command(flatten)]
+    states: States,
 }
 
 fn sleep(ms: f64) {
     thread::sleep(Duration::from_secs_f64(ms / 1000.0));
 }
 
-/// Runs `job` on a thread of its own, cancelling it after `after` ms: how many
-/// it ran on past the cancel, and whether it returned a reference anyway.
+/// Returns the ms until it stopped, and whether it still gave a reference.
 fn cancelled_after(job: ReferenceJob, after: f64) -> (f64, bool) {
-    let cancel = job.cancel_token();
-    let running = thread::spawn(move || job.run());
+    let cancel = Cancel::new();
+    let stop = cancel.clone();
+    let running = thread::spawn(move || job.run(Some(&stop)));
     sleep(after);
     cancel.cancel();
     let (late, answer) = time(|| running.join().expect("the job panicked"));
     (late, answer.is_some())
 }
 
-/// The render, cancelled from another thread `after` ms in: how many it ran on
-/// past the cancel, and whether it finished all the same.
+/// Returns the ms until it stopped, and whether it still finished.
 fn render_cancelled(m: &Mandelbrot, after: f64) -> (f64, bool) {
     let mut pixels = vec![0u8; m.width * m.height * 4];
     let cancel = Cancel::new();
@@ -77,8 +59,6 @@ fn render_cancelled(m: &Mandelbrot, after: f64) -> (f64, bool) {
     })
 }
 
-/// The medians of 11 renders through `render` and 11 through
-/// `render_cancellable` with a token nothing sets, interleaved.
 fn render_medians(m: &Mandelbrot) -> (f64, f64) {
     let mut pixels = vec![0u8; m.width * m.height * 4];
     let cancel = Cancel::new();
@@ -101,20 +81,18 @@ fn main() {
         states,
     } = Args::parse();
 
-    for state in &states {
-        let mut cold = state::load(state, None);
+    for (name, loaded) in states.load() {
+        let mut cold = loaded.clone();
         if let Some(budget) = budget {
             cold.max_iterations = budget;
         }
-        println!("{state} at a budget of {}:", cold.max_iterations);
-        // The view as the GUI hands it to a job: its centre brought up to
-        // date, the reference work outstanding.
+        println!("{name} at a budget of {}:", cold.max_iterations);
         if !cold.update_perturbation_state_deferred() {
             println!("  no reference work: the view is too shallow, or served");
             continue;
         }
 
-        let (alone, answer) = time(|| cold.reference_job().run());
+        let (alone, answer) = time(|| cold.reference_job().run(None));
         answer.expect("an uncancelled job answers");
         println!("  job alone: {alone:.1} ms");
         for &after in afters.iter().filter(|&&after| after < alone) {
@@ -127,22 +105,22 @@ fn main() {
             println!("  job cancelled at {after:.1} ms: stopped {late:.1} ms later, {answered}");
         }
 
-        // What the flight draws first, on the pool the job runs on.
         let mut reset = Mandelbrot::default();
         reset.set_resolution(cold.width, cold.height);
         reset.update_perturbation_state();
         let mut pixels = vec![0u8; reset.width * reset.height * 4];
-        let alone_frame = median_of(11, || time(|| reset.render(&mut pixels)).0);
+        let alone_frame = median_time(11, || reset.render(&mut pixels));
         if lead < alone {
             for cancel in [false, true] {
                 let job = cold.reference_job();
-                let token = job.cancel_token();
-                let running = thread::spawn(move || job.run());
+                let token = Cancel::new();
+                let stop = token.clone();
+                let running = thread::spawn(move || job.run(Some(&stop)));
                 sleep(lead);
                 if cancel {
                     token.cancel();
                 }
-                let beside = median_of(11, || time(|| reset.render(&mut pixels)).0);
+                let beside = median_time(11, || reset.render(&mut pixels));
                 let answered = running.join().expect("the job panicked").is_some();
                 let left = if cancel { "cancelled" } else { "left running" };
                 let answered = if answered { "it answered" } else { "it returned nothing" };
@@ -150,7 +128,8 @@ fn main() {
             }
         }
 
-        let warm = state::ready(state, None);
+        let mut warm = loaded;
+        warm.update_perturbation_state();
         let (plain, cancellable) = render_medians(&warm);
         println!(
             "  render at budget {}: {plain:.1} ms through render, {cancellable:.1} ms cancellable (medians of 11)",

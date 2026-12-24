@@ -1,39 +1,12 @@
-//! Fast quality's shortcut: the pixels that never escape are found by tracing
-//! the outline of their region and filling it, rather than by iterating each
-//! one to the cap.
+//! Fast rendering: traces the outline of the pixels that reach the iteration cap
+//! and fills it, instead of iterating each of them.
 //!
-//! Only that region is filled. An escaped pixel's colour comes from its own
-//! `|z|`, which no neighbour can stand in for, so every escaped pixel is
-//! iterated and Fast draws Smooth's image. What it saves is the capped pixels,
-//! which are the expensive ones: each costs the whole iteration budget.
+//! The capped region has no holes: each `z_k` is a polynomial in `c`, so by the
+//! maximum modulus principle nothing escapes inside a closed curve of capped
+//! points. Only an escaping channel thinner than a pixel can be missed.
 //!
-//! Filling is sound because the capped region has no holes. A point is capped
-//! where `|z_k| <= R` for every `k` below the cap, and each `z_k = P_k(c)` is a
-//! polynomial in `c`: by the maximum modulus principle, no `|P_k|` can exceed
-//! `R` anywhere inside a curve on which none of them does. A closed outline of
-//! capped pixels therefore holds only capped pixels, and the fill is wrong only
-//! where an escaping channel narrower than a pixel slips between two samples
-//! of the outline.
-//!
-//! The reverse does not hold: a capped region can sit inside an escaped one, as
-//! a minibrot does whenever the filaments joining it to the rest are finer than
-//! a pixel. Those are found when the escaped pixels around them are iterated,
-//! and traced from there.
-//!
-//! The tracing keeps its state in the frame it draws, each pixel's RGBA viewed
-//! as one atomic word: [`UNSET`] until the pixel is worked out, then
-//! [`CAPPED`], or for an escaped pixel the bits of its palette position, which
-//! is all its colour depends on. A pass over the whole frame turns those into
-//! colours once the tracing is done. Fast needs no memory beyond the frame,
-//! where a separate result per pixel cost twice the frame again: two gigabytes
-//! at the largest size a state may ask for.
-//!
-//! Neither the position nor the colour is worked out the moment a pixel
-//! escapes. Each is a short chain of dependent arithmetic, and squeezed in
-//! between two orbits they cost a deep Fast render a tenth of its time; in a
-//! run of their own, each starts before the last is done. So the positions are
-//! worked out a batch at a time within a tile, and the colours row by row once
-//! the tracing is over.
+//! The frame holds the working state, one word per pixel: a marker, then the
+//! palette position's f32 bits, or the colour if the frame is shaded.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -66,25 +39,20 @@ impl BitVec {
     }
 }
 
-/// A pixel not yet worked out. No marker is a palette position: a position
-/// is never below zero, and the markers are NaNs with the sign set, which
-/// arithmetic does not produce and [`position_bits`] takes out.
+/// Not computed yet. The markers are NaNs that [`position_bits`] never returns.
 pub(crate) const UNSET: u32 = u32::MAX;
 
-/// A pixel that reached the cap.
 pub(crate) const CAPPED: u32 = u32::MAX - 1;
 
-/// A pixel that escaped, until its palette position is worked out.
+/// Escaped, with its palette position still to be computed.
 pub(crate) const ESCAPED: u32 = u32::MAX - 2;
 
-/// Escaped pixels a tile gathers before it works out their palette positions.
+/// Palette positions are computed in batches, because doing it between orbits is slower.
 const POSITION_BATCH: usize = 64;
 
-/// What an escaped pixel holds until it is coloured: its palette position,
-/// with every NaN made the one NaN, so none is mistaken for a marker. The
-/// palette reads every NaN alike.
+/// Makes all NaNs the same one, so that none is mistaken for a marker.
 #[inline]
-pub(crate) fn position_bits(position: f32) -> u32 {
+fn position_bits(position: f32) -> u32 {
     if position.is_nan() { f32::NAN } else { position }.to_bits()
 }
 
@@ -93,31 +61,27 @@ fn capped(pixel: u32) -> bool {
     pixel == CAPPED
 }
 
-/// What a shaded frame's tracing shades each escaped pixel with: the
-/// `∂z/∂c` the shading reads exists only while the pixel is iterated, so it is
-/// shaded in the tracing, not in the colour pass after it.
+/// Shading happens during tracing because it needs `∂z/∂c`, which isn't stored.
 pub(crate) struct Shaded<'a> {
     pub lut: &'a [[f32; 4]],
     pub params: ShadingParams,
 }
 
-/// A shaded pixel's colour as the tracing leaves it: its alpha byte zero, so
-/// that no colour is mistaken for a marker, all of which have that byte at
-/// 0xFF or within three of it. [`opaque`] puts it back.
+/// Zeroes alpha so that no colour is mistaken for a marker; [`opaque`] restores
+/// it.
 #[inline]
 fn shaded_bits([r, g, b, a]: [u8; 4]) -> u32 {
     debug_assert_eq!(a, 0xFF, "the palette is opaque");
     u32::from_ne_bytes([r, g, b, 0])
 }
 
-/// A pixel [`shaded_bits`] left, made opaque again.
 #[inline]
 pub(crate) fn opaque(bits: u32) -> u32 {
     let [r, g, b, _] = bits.to_ne_bytes();
     u32::from_ne_bytes([r, g, b, 0xFF])
 }
 
-/// A rectangle of pixels, half-open: `x0..x1` by `y0..y1`.
+/// Half-open: `x0..x1` by `y0..y1`.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Tile {
     pub x0: usize,
@@ -127,9 +91,7 @@ pub(crate) struct Tile {
 }
 
 impl Tile {
-    /// The tile's edge in a frame `width` pixels wide, clockwise from its
-    /// top-left corner, each pixel once: a tile one pixel high or wide has no
-    /// bottom row or left column apart from its top row or right column.
+    /// Clockwise from the top-left corner, each pixel once.
     pub(crate) fn edge(&self, width: usize) -> impl Iterator<Item = usize> {
         let Tile { x0, x1, y0, y1 } = *self;
         let bottom = if y1 - y0 > 1 { x0..x1 - 1 } else { x0..x0 };
@@ -141,47 +103,37 @@ impl Tile {
             .chain(left.rev().map(move |y| y * width + x0))
     }
 
-    /// The pixels inside the edge, which no other tile touches.
     fn interior(&self, width: usize) -> impl Iterator<Item = usize> {
         let Tile { x0, x1, y0, y1 } = *self;
         (y0 + 1..y1 - 1).flat_map(move |y| (x0 + 1..x1 - 1).map(move |x| y * width + x))
     }
 }
 
-/// Works out every pixel of one tile into `frame`, which the tiles beside it
-/// share: a pixel on a common edge is iterated by whichever tile gets to it
-/// first, and read by the other. A race only means both iterate it, to the
-/// same answer.
-///
-/// The edge has to be [`UNSET`] before any tile sharing it starts, so it is
-/// left to the caller; the interior is the tile's alone, and the tile clears
-/// it as it starts, while it is about to be used.
-///
-/// Where `D` carries `∂z/∂c`, an escaped pixel is shaded by `shaded` where it
-/// would be placed on the palette, and left as its colour.
-pub(crate) struct BoundaryScanner<'a, D: Track, S: Stripe, F: Fn() -> S> {
+/// Computes one tile of `frame`. Neighbouring tiles share their edge pixels; a race
+/// only means that both compute the same value. The caller must set the edges to
+/// [`UNSET`] before any tile starts.
+pub(crate) struct BoundaryScanner<'a, D: Track, S: Stripe> {
     mandelbrot: &'a Mandelbrot,
     sampler: &'a Sampler<'a>,
     frame: &'a [AtomicU32],
     shaded: &'a Shaded<'a>,
-    /// A pixel's stripe sum before its first iteration: `()` for none.
-    start: &'a F,
+    /// Every pixel's stripe sum before its first iteration.
+    start: S,
     tile: Tile,
     queued: BitVec,
     queue: VecDeque<usize>,
-    /// Escaped pixels this tile has iterated and not yet placed on the
-    /// palette, as `(index, |z|², iterations, ∂z/∂c, stripe sum)`.
+    /// `(index, |z|², iterations, ∂z/∂c, stripe sum)` of [`ESCAPED`] pixels.
     escaped: Vec<(usize, f32, usize, D, S)>,
-    /// Pixels this tile iterated rather than filled or read from a neighbour.
     iterated: usize,
 }
 
-impl<'a, D: Track, S: Stripe, F: Fn() -> S> BoundaryScanner<'a, D, S, F> {
+impl<'a, D: Track, S: Stripe> BoundaryScanner<'a, D, S> {
     pub(crate) fn new(
         mandelbrot: &'a Mandelbrot,
         sampler: &'a Sampler<'a>,
         frame: &'a [AtomicU32],
-        (shaded, start): (&'a Shaded<'a>, &'a F),
+        shaded: &'a Shaded<'a>,
+        start: S,
         tile: Tile,
     ) -> Self {
         let (width, height) = (tile.x1 - tile.x0, tile.y1 - tile.y0);
@@ -225,7 +177,7 @@ impl<'a, D: Track, S: Stripe, F: Fn() -> S> BoundaryScanner<'a, D, S, F> {
         self.frame[index].store(pixel, Ordering::Relaxed);
     }
 
-    /// The pixel, iterated if no tile has yet.
+    /// Iterates the pixel unless a tile already has.
     fn load(&mut self, index: usize) -> u32 {
         let known = self.peek(index);
         if known != UNSET {
@@ -233,7 +185,7 @@ impl<'a, D: Track, S: Stripe, F: Fn() -> S> BoundaryScanner<'a, D, S, F> {
         }
         self.iterated += 1;
         let (x, y) = pixel_centre(index, self.mandelbrot.width);
-        let mut stripes = (self.start)();
+        let mut stripes = self.start;
         let pixel = match self
             .mandelbrot
             .sample_carrying::<D, S>(self.sampler, x, y, &mut stripes)
@@ -251,9 +203,7 @@ impl<'a, D: Track, S: Stripe, F: Fn() -> S> BoundaryScanner<'a, D, S, F> {
         pixel
     }
 
-    /// Loads the pixel and its four neighbours, and queues every neighbour on
-    /// the other side of the capped region's outline: so the queue walks along
-    /// that outline, keeping to pixels beside it.
+    /// Queues the neighbours across the outline, so that the queue walks along it.
     fn scan(&mut self, index: usize) {
         let width = self.mandelbrot.width;
         let Tile { x0, x1, y0, y1 } = self.tile;
@@ -294,8 +244,6 @@ impl<'a, D: Track, S: Stripe, F: Fn() -> S> BoundaryScanner<'a, D, S, F> {
         }
     }
 
-    /// Replaces each escaped pixel waiting in [`Self::escaped`] with its
-    /// palette position, or where it is shaded with its colour.
     fn place_escaped(&mut self) {
         for (index, norm_sq, iterations, dz, stripes) in &self.escaped {
             let bits = match dz.dzdc() {
@@ -303,7 +251,7 @@ impl<'a, D: Track, S: Stripe, F: Fn() -> S> BoundaryScanner<'a, D, S, F> {
                     let Shaded { lut, params } = self.shaded;
                     shaded_bits(
                         self.mandelbrot
-                            .shade_with(lut, params, *norm_sq, *iterations, dz, stripes),
+                            .shade(lut, params, *norm_sq, *iterations, Some(dz), stripes),
                     )
                 }
                 None => position_bits(self.mandelbrot.position(*norm_sq, *iterations, stripes)),
@@ -319,7 +267,7 @@ impl<'a, D: Track, S: Stripe, F: Fn() -> S> BoundaryScanner<'a, D, S, F> {
         }
     }
 
-    /// Fills in every pixel of the tile, and returns how many it iterated.
+    /// Returns how many pixels it iterated.
     pub(crate) fn run(mut self) -> usize {
         let width = self.mandelbrot.width;
         let Tile { x0, x1, y0, y1 } = self.tile;
@@ -327,9 +275,8 @@ impl<'a, D: Track, S: Stripe, F: Fn() -> S> BoundaryScanner<'a, D, S, F> {
             self.store(index, UNSET);
         }
 
-        // Every outline that enters the tile crosses its edge, so tracing starts
-        // where the edge changes sides. An edge that never does is a tile wholly
-        // inside one region, or around an island that the fill below finds.
+        // Every outline that enters the tile crosses its edge, so start where the edge
+        // changes sides.
         let edge: Vec<usize> = self.tile.edge(width).collect();
         for &index in &edge {
             self.load(index);
@@ -343,9 +290,8 @@ impl<'a, D: Track, S: Stripe, F: Fn() -> S> BoundaryScanner<'a, D, S, F> {
         }
         self.drain();
 
-        // In reading order, a pixel not yet known lies on the same side of every
-        // traced outline as its left neighbour, which is always known: the left
-        // column is part of the edge, and this pass has been through the rest.
+        // A pixel still unset is on the same side of every traced outline as its left
+        // neighbour, which is always known by now.
         for y in y0..y1 {
             for x in x0 + 1..x1 {
                 let index = y * width + x;
@@ -355,7 +301,7 @@ impl<'a, D: Track, S: Stripe, F: Fn() -> S> BoundaryScanner<'a, D, S, F> {
                 if capped(self.peek(index - 1)) {
                     self.store(index, CAPPED);
                 } else if capped(self.load(index)) {
-                    // An island: trace its outline, so its inside is filled.
+                    // An island in an escaped region, such as a minibrot.
                     self.add_queue(index);
                     self.drain();
                 }
@@ -370,8 +316,6 @@ impl<'a, D: Track, S: Stripe, F: Fn() -> S> BoundaryScanner<'a, D, S, F> {
 mod tests {
     use super::*;
 
-    /// No palette position, not even a NaN or a negative zero, is taken for
-    /// a marker, and the markers are told apart.
     #[test]
     fn no_position_is_a_marker() {
         let nans = [

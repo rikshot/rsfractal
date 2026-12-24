@@ -57,13 +57,13 @@ and its fields are:
 
 A field a link leaves out takes a new view's default, and one the page does not
 know is passed over. Save View downloads the view as `state.json` — the native
-viewer's debug dump format, which holds everything — and Load View opens one from either, after bringing it into
-range.
+viewer's debug dump format, which holds everything — and Load View opens one
+from either, after bringing it into range.
 
 It builds with [trunk](https://trunkrs.dev) (0.22) on nightly Rust: threads on
 wasm32 need `+atomics` and `-Z build-std`, which only nightly has, and
 `wasm/rust-toolchain` selects it inside `wasm/`. Trunk fetches wasm-bindgen
-and wasm-opt (134, pinned in `wasm/Trunk.toml`) itself; the release build's
+and wasm-opt (pinned in `wasm/Trunk.toml`) itself; the release build's
 post-build hook also writes gzip and brotli copies, so it needs `brotli` on the
 path.
 
@@ -84,9 +84,9 @@ cross-origin isolated page. `trunk serve` isolates it with the two headers in
 `Trunk.toml` (`Cross-Origin-Opener-Policy: same-origin` and
 `Cross-Origin-Embedder-Policy: require-corp`). A host that cannot send them,
 such as a plain static file server, has `coi-serviceworker.js` add them: it
-installs itself as a service worker and reloads the page once. Service workers run only on https
-or localhost and not in private windows; there the page says why it cannot
-start.
+installs itself as a service worker and reloads the page once. Service workers
+run only on https or localhost and not in private windows; there the page says
+why it cannot start.
 
 ## The native viewer
 
@@ -123,7 +123,7 @@ its route depends on the frame number alone.
 
 ### Headless modes
 
-Given arguments, the viewer runs without a window:
+Given arguments, the viewer runs without a window; `--help` explains each:
 
 ```sh
 target/release/rsfractal-gui <state_dir | state.json> [--samples N] [--idle MS]
@@ -161,8 +161,7 @@ target/release/rsfractal-gui --bench [--frames N] [--size WxH] [--out DIR] [--ac
 
 An escaped pixel takes its colour from its smoothed escape count `μ`, through
 a table of the colouring that the CPU builds and both renderers sample alike;
-a pixel inside the set is black. Both apps share everything here but colour
-cycling, which only the native viewer's panel has.
+a pixel inside the set is black. Both apps share everything here.
 
 **Palettes.** LCH is a ramp of fifteen hue turns; Palette picks one of fifteen,
 numbered as dumps and links name them: 0 Rust, 1 Cold Teal, 2 Sunset, 3 Ultra,
@@ -190,19 +189,19 @@ its start.
   the classic equalisation, over `μ` rather than the whole count, so it has no
   steps. `density` is the cycles from the frame's earliest escape to its latest
   (Cycles in the panel). Both renderers count the frame alike and rank by one
-  table, to the bit. In the native viewer the table follows the frames as the
-  mode says: **Live**, each frame ranked by its own escapes, as every image
-  the CPU draws and every re-render is; **Smoothed**, each frame's table
-  blended into the last's, so a zoom's colours drift rather than flicker (a
-  frame late on the GPU, so that no frame waits for its counts to come back);
+  table, to the bit. On the GPU the table follows the frames as the mode says:
+  **Live**, each frame ranked by its own escapes, as every image the CPU draws
+  and every re-render is; **Smoothed**, each frame's table blended into the
+  last's, so a zoom's colours drift rather than flicker (a frame late, so that
+  no frame waits for its counts to come back);
   **Frozen**, the table kept as it is, so each colour stays with its count, as
   stable as Cyclic. The benchmark flight freezes it, whatever the mode, so its
   zoom does not rank the whole frame anew each frame.
 
 The cyclic mappings and the histogram start `phase` (0 to 1) of the way into
-a cycle. In the native viewer, Cycle turns the phase round at Speed palette
-cycles a second (0.01 to 4, default 0.1), and the colours flow. A dump from
-before there were mappings loads as Budget.
+a cycle. Cycle turns the phase round at Speed palette cycles a second (0.01 to
+4, default 0.1), and the colours flow. A dump from before there were mappings
+loads as Budget.
 
 **Gamut.** Where a ramp asks for a colour sRGB cannot show, as a third of LCH's
 does, the table holds the colour CSS Color 4's gamut mapping gives: its chroma
@@ -379,13 +378,12 @@ image (see [CPU/GPU parity](#cpugpu-parity)). The figures are rounded, so
 `0.00%` is fewer than one pixel in 20,000. Smooth states match to the bit; a
 Fast state may differ in a stray pixel where Fast filled a capped region black
 over an escaping channel finer than a pixel, which the GPU, iterating every
-pixel, draws. `closer`, given the CPU render as its reference, counts the
-pixels exactly.
+pixel, draws. `compare --counts` counts the pixels exactly.
 
-Against an earlier run, every pixel that moved needs a reason. `diff_histogram`
-tells rounding apart from escape counts that changed, `closer` says which of two
-renders is nearer a reference, and `ground_truth` and `accuracy` say how far
-the CPU's is from the truth.
+Against an earlier run, every pixel that moved needs a reason.
+`compare --histogram` tells rounding apart from escape counts that changed,
+`compare` given several images says which is nearer the first, and
+`ground_truth` and `accuracy` say how far the CPU's is from the truth.
 
 ## Benchmarks
 
@@ -397,13 +395,13 @@ the queue:
 cargo build --release -p rsfractal-gui
 target/release/rsfractal-gui --bench tools/states/*/                # GPU ms per frame of each state (gui/src/bench.rs)
 target/release/rsfractal-gui --flight 300 1280 720 --skip 900       # the benchmark zoom: frame rate, CPU and GPU ms (gui/src/headless.rs)
-tools/ab_gpu.py old-binary new-binary tools/states/*/               # two builds' --bench, interleaved, medians
+tools/ab_rotate.py 11 old-binary new-binary -- --bench --frames 5 tools/states/*/    # two builds' --bench, interleaved, medians
 ```
 
-For the CPU, `bench` gives each state's median render time, and `cpu_phases`
-the time of each phase of a frame, with `tools/ab_rotate.py` to alternate
-builds of it (see [docs/tools.md](docs/tools.md#performance)). One run says
-little: compare builds by alternating them, and by medians.
+For the CPU, `cpu_phases` gives the median time of each phase of a frame, its
+render among them (`--only render`). `tools/ab_rotate.py` alternates builds of
+either (see [docs/tools.md](docs/tools.md#performance)). One run says little:
+compare builds by alternating them, and by medians.
 
 ### The machine lock
 
@@ -414,7 +412,7 @@ share a machine, `tools/perf_lock.py` keeps timing runs apart from everything
 else and caps the rest:
 
 ```sh
-tools/perf_lock.py exclusive -- tools/ab_gpu.py old-binary new-binary tools/states/*/   # alone
+tools/perf_lock.py exclusive -- tools/ab_rotate.py 11 old-binary new-binary -- --bench --frames 5 tools/states/*/   # alone
 tools/perf_lock.py shared -- cargo build --release -p rsfractal-gui                    # in one of the shared slots
 tools/perf_lock.py status                                                             # who holds or waits for an exclusive run
 ```

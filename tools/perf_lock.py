@@ -1,34 +1,19 @@
 #!/usr/bin/env python3
-"""Keep timing runs from sharing the machine with other heavy work.
-
-Several processes (people, CI jobs, agents) may build and benchmark this
-project on one machine at the same time, and a benchmark that runs beside a
-fat-LTO link or another benchmark measures the neighbour as much as the code.
-This is a machine-wide reader-writer lock:
+"""A machine-wide lock that keeps timing runs apart from other heavy work.
 
     tools/perf_lock.py exclusive -- <timing command...>
-        Waits until no other holder is left, then runs the command alone.
-        Keep each exclusive run short (a few minutes at most): time a batch
-        of interleaved A/B runs, not a whole investigation.
+        Waits for every other holder to finish, then runs the command alone.
 
     tools/perf_lock.py shared -- <heavy command...>
-        For builds, checks, clippy, test runs, renders and long tools: any
-        command that keeps cores busy. At most $RSFRACTAL_PERF_SLOTS (default
-        3) shared holders run at once, each niced and held to
-        $RSFRACTAL_PERF_THREADS (default 3) threads through CARGO_BUILD_JOBS
-        and RAYON_NUM_THREADS, so the machine stays usable for its owner.
-        Further holders wait for a slot. A waiting exclusive run goes first:
-        new shared holders queue behind it. Keep each shared run short (a
-        few minutes): a long one holds up every timing run queued behind it.
+        For builds, tests and renders. At most $RSFRACTAL_PERF_SLOTS (default
+        3) run at once, niced, with $RSFRACTAL_PERF_THREADS (default 3) threads
+        each. A waiting exclusive run goes first.
 
     tools/perf_lock.py status
-        Says who holds or waits for an exclusive run, if anyone.
+        Says who holds or waits for an exclusive run.
 
-The command's exit status is passed through. The locks are flock(2) locks,
-released by the kernel when the process exits, so a killed holder never
-leaves a stale lock behind. The lock files live in $RSFRACTAL_PERF_LOCK_DIR,
-or else in the system temp directory, so every process that is to take part
-must see the same one.
+Keep each run to a few minutes, as others wait for it. The lock files are in
+$RSFRACTAL_PERF_LOCK_DIR, or else the system temp directory.
 """
 
 import fcntl
@@ -39,10 +24,8 @@ import tempfile
 import time
 
 LOCK_DIR = os.environ.get("RSFRACTAL_PERF_LOCK_DIR", tempfile.gettempdir())
-# Held by an exclusive run from the moment it starts waiting, so that new
-# shared holders queue behind it rather than starve it.
+# An exclusive run holds this while waiting, so that new shared runs queue behind it.
 GATE = os.path.join(LOCK_DIR, "rsfractal-perf.gate")
-# Shared by every shared holder, exclusive for a timing run.
 RW = os.path.join(LOCK_DIR, "rsfractal-perf.rw")
 HOLDER = os.path.join(LOCK_DIR, "rsfractal-perf.holder")
 SLOTS = int(os.environ.get("RSFRACTAL_PERF_SLOTS", "3"))
@@ -62,7 +45,7 @@ def run(command, env=None, nice=0):
 
 
 def try_slot():
-    """One of the shared slots, if any is free, as its locked descriptor."""
+    """The locked descriptor of a free slot, or None."""
     for i in range(SLOTS):
         fd = open_lock(os.path.join(LOCK_DIR, f"rsfractal-perf.slot{i}"))
         try:
@@ -73,29 +56,29 @@ def try_slot():
     return None
 
 
+def note(holder):
+    """Records the exclusive run, for `status`."""
+    with open(HOLDER, "w") as f:
+        f.write(holder)
+
+
 def exclusive(command):
     gate, rw = open_lock(GATE), open_lock(RW)
     fcntl.flock(gate, fcntl.LOCK_EX)
-    with open(HOLDER, "w") as f:
-        f.write("waiting, " + describe(command))
+    note("waiting, " + describe(command))
     fcntl.flock(rw, fcntl.LOCK_EX)
-    with open(HOLDER, "w") as f:
-        f.write("running, " + describe(command))
+    note("running, " + describe(command))
     try:
         return run(command)
     finally:
-        with open(HOLDER, "w") as f:
-            f.write("")
+        note("")
         fcntl.flock(rw, fcntl.LOCK_UN)
         fcntl.flock(gate, fcntl.LOCK_UN)
 
 
 def shared(command):
     gate, rw = open_lock(GATE), open_lock(RW)
-    # Through the gate, which waits out any exclusive run that holds it or
-    # waits for it, then a slot: a holder takes a slot only once it may run,
-    # so no slot sits idle behind a waiting timing run, and it lets the gate
-    # go while it waits for one.
+    # Holding the gate, so that no slot sits idle behind a waiting exclusive run.
     while True:
         fcntl.flock(gate, fcntl.LOCK_EX)
         slot = try_slot()

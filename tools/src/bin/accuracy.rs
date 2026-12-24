@@ -1,57 +1,43 @@
 use clap::Parser;
 use rayon::prelude::*;
-use rsfractal_mandelbrot::mandelbrot::{Mandelbrot, Mapping, Rendering, pixel_centre};
+use rsfractal_mandelbrot::mandelbrot::{INSIDE, Mandelbrot, Mapping, NOT_ESCAPED, Rendering, pixel_centre};
 use rsfractal_mandelbrot::shading::Shading;
-use rsfractal_tools::timing::quantile;
-use rsfractal_tools::truth::{Escape, Truth, rendered, smooth};
-use rsfractal_tools::{png, state};
+use rsfractal_tools::png::{self, Difference};
+use rsfractal_tools::state::States;
+use rsfractal_tools::timing::{quantile, sorted};
+use rsfractal_tools::truth::{Escape, Truth, smooth};
 
-/// Measures a Smooth CPU render against the truth, pixel by pixel: its escape
-/// counts, its smoothed counts, and the colours they come to. It stands for the
-/// GPU's too, which the `gpu` crate's renderer tests hold to the CPU's, bit for bit.
+/// Measures a Smooth CPU render against the truth, pixel by pixel: escape counts,
+/// smoothed counts and colours (in the budget mapping, without stripes or shading).
 ///
-/// The truth is `ground_truth`'s (`rsfractal_tools::truth`), but settled: f64
-/// gets a chaotic pixel wrong now and then, so each one whose count the render
-/// disputes is iterated again from scratch in high precision (`--no-refine` skips
-/// that). A view on the direct path is also set against the truth at the f32 `c`
-/// the renderer iterates, the floor f32 sets, which separates rounding in the
-/// pixel → `c` map from rounding in the loop.
-///
-/// The colours are the budget mapping's, plain, whatever the state's own: the
-/// truth's are worked out from its position on the palette in f64, through the
-/// palette table and from the palette itself.
+/// Views drawn directly are also compared at the renderer's f32 `c`, to separate
+/// rounding in `c` from rounding in the loop.
 #[derive(Parser)]
 #[command(verbatim_doc_comment)]
 struct Args {
-    /// Render at this width instead of the state's, keeping its aspect and its
-    /// zoom.
+    /// Render at this width, keeping the aspect ratio.
     #[arg(long, value_name = "W")]
     width: Option<usize>,
-    /// Iterate N pixels spread over the frame again from scratch in high
-    /// precision, to check the truth by.
+    /// Check the truth on N pixels by plain high-precision iteration.
     #[arg(long, value_name = "N", default_value_t = 0)]
     verify: usize,
-    /// Leave the truth of a disputed pixel as f64 has it.
+    /// Trust f64 where the render disagrees, instead of redoing those pixels in
+    /// high precision.
     #[arg(long)]
     no_refine: bool,
-    /// Draw a view the direct path would draw by perturbation instead, around
-    /// its centre, to compare the two paths' accuracy.
+    /// Draw views by perturbation that would be drawn directly.
     #[arg(long)]
     perturb: bool,
-    /// Write `<state>_errors.png` here, white where the render misses the
-    /// truth's iteration count, and the truth as `<state>_truth.png`.
+    /// Write the truth, and a map with wrong iteration counts in white.
     #[arg(long, value_name = "DIR")]
     maps: Option<String>,
-    /// Saved views: a `state.json`, or the directory holding one.
-    #[arg(required = true, value_name = "STATE")]
-    states: Vec<String>,
+    #[command(flatten)]
+    states: States,
 }
 
-/// The direct path as it was before the shaders were pinned to explicit fmas:
-/// every operation rounded on its own, the map summed left to right. Kept as
-/// the reference the fused loop is measured against.
+/// The direct path without fused multiply-adds, as a baseline.
 fn plain_direct(m: &Mandelbrot, index: usize) -> Escape {
-    let basis = m.view_basis(m.width as f64, m.height as f64);
+    let basis = m.view_basis();
     let (x, y) = pixel_centre(index, m.width);
     let c = [
         x * basis.step_x[0] + y * basis.step_y[0] + basis.origin[0],
@@ -68,9 +54,8 @@ fn plain_direct(m: &Mandelbrot, index: usize) -> Escape {
     (0.0, m.max_iterations)
 }
 
-/// Where `render` disputes the f64 truth the pixel is chaotic, which is also
-/// where f64 itself can be wrong, so those are settled by plain iteration in
-/// high precision. Returns how many were, and how many counts that changed.
+/// Iterates the pixels where `render` disagrees in high precision, as f64 can be wrong there. Returns how many there
+/// were, and how many counts changed.
 fn settle<'a>(
     truth: &Truth<'a>,
     at: fn(&Truth<'a>, usize) -> [f64; 2],
@@ -90,7 +75,6 @@ fn settle<'a>(
     (disputed.len(), changed)
 }
 
-/// How many pixels two sets of escapes count differently.
 fn miscounted(a: &[Escape], b: &[Escape]) -> usize {
     a.iter().zip(b).filter(|(p, q)| p.1 != q.1).count()
 }
@@ -101,8 +85,7 @@ fn pct(n: usize, of: usize) -> String {
 
 fn main() {
     let options = Args::parse();
-    for state in &options.states {
-        let mut m = state::load(state, None);
+    for (name, mut m) in options.states.load() {
         m.rendering = Rendering::Smooth;
         m.mapping = Mapping::Budget;
         m.stripes.enabled = false;
@@ -112,20 +95,24 @@ fn main() {
         }
         m.update_perturbation_state();
         if options.perturb && !m.perturbation_active() {
-            // A view the direct path would draw, drawn instead around its own
-            // centre as a reference, to compare the two paths' accuracy.
             m.perturb_about_centre();
         }
-        report(&state::name(state), &m, &options);
+        report(&name, &m, &options);
     }
 }
 
 fn report(name: &str, m: &Mandelbrot, options: &Args) {
     let max = m.max_iterations;
     let pixels = m.width * m.height;
-    let cpu = rendered(m);
+    let frame = m.escape_frame();
     let mut colours = vec![0u8; pixels * 4];
-    m.render(&mut colours);
+    m.colour_escapes(&frame, &mut colours);
+    let cpu: Vec<Escape> = (frame.escape.iter())
+        .map(|&[n, norm_sq]| match n {
+            NOT_ESCAPED => (0.0, max),
+            n => (f32::from_bits(norm_sq) as f64, n as usize),
+        })
+        .collect();
 
     let truth = Truth::new(m);
     let mut exact = truth.escapes(Truth::exact);
@@ -152,11 +139,8 @@ fn report(name: &str, m: &Mandelbrot, options: &Args) {
         );
     }
     if options.verify > 0 {
-        let picked = truth.scatter(options.verify);
-        let (checks, truths): (Vec<Escape>, Vec<Escape>) = picked
-            .par_iter()
-            .map(|&i| (truth.direct_hp(truth.exact(i), |_| ()), exact[i]))
-            .unzip();
+        let checked = truth.verify(options.verify);
+        let (checks, truths): (Vec<Escape>, Vec<Escape>) = checked.into_iter().map(|(i, hp)| (hp, exact[i])).unzip();
         let worst = checks
             .iter()
             .zip(&truths)
@@ -165,39 +149,26 @@ fn report(name: &str, m: &Mandelbrot, options: &Args) {
             .fold(0.0, f64::max);
         println!(
             "  truth vs plain high-precision iteration, {} pixels: {} iteration counts differ, worst |Δsmooth| {worst:.2e}",
-            picked.len(),
+            checks.len(),
             miscounted(&checks, &truths)
         );
     }
 
     let lut = m.build_smooth_lut();
-    // The truth's colour through the palette table, and from the palette itself.
     let coloured = |&e: &Escape| {
         if e.1 >= max {
-            return ([0, 0, 0, 0xFF], [0, 0, 0, 0xFF]);
+            return (INSIDE, INSIDE);
         }
         let t = (smooth(e) / max as f64).powf(m.exponent as f64 / 3.0) as f32;
         (Mandelbrot::sample_lut(&lut, t), m.palette_color(t).to_rgba8())
     };
     let (table, palette): (Vec<[u8; 4]>, Vec<[u8; 4]>) = exact.iter().map(coloured).unzip();
-    // The pixels off by more than `limit` from `truth` in some channel.
-    let off = |truth: &[[u8; 4]], limit: u8| {
-        let colours = colours.as_chunks::<4>().0.iter();
-        pct(
-            colours
-                .zip(truth)
-                .filter(|(p, q)| png::worst_channel(p, q) > limit)
-                .count(),
-            pixels,
-        )
-    };
+    let from_table = Difference::of(&colours, table.as_flattened());
+    let from_palette = Difference::of(&colours, palette.as_flattened());
     let pairs = || cpu.iter().zip(&exact);
     let share = |f: &dyn Fn(usize, usize) -> bool| pct(pairs().filter(|(p, q)| f(p.1, q.1)).count(), pixels);
-    let mut errors: Vec<f64> = pairs()
-        .filter(|(p, q)| p.1 < max && q.1 < max)
-        .map(|(&p, &q)| (smooth(p) - smooth(q)).abs())
-        .collect();
-    errors.sort_by(f64::total_cmp);
+    let escaped = pairs().filter(|(p, q)| p.1 < max && q.1 < max);
+    let errors = sorted(escaped.map(|(&p, &q)| (smooth(p) - smooth(q)).abs()).collect());
     println!("  against the truth at each pixel's exact centre:");
     for (row, value) in [
         ("interior/exterior wrong", share(&|p, q| (p >= max) != (q >= max))),
@@ -206,10 +177,10 @@ fn report(name: &str, m: &Mandelbrot, options: &Args) {
         ("|Δsmooth| p50", format!("{:8.2e}", quantile(&errors, 0.5))),
         ("|Δsmooth| p99", format!("{:8.2e}", quantile(&errors, 0.99))),
         ("|Δsmooth| p99.9", format!("{:8.2e}", quantile(&errors, 0.999))),
-        ("colour differs", off(&table, 0)),
-        ("colour >16/255", off(&table, 16)),
-        ("colour vs exact palette >1/255", off(&palette, 1)),
-        ("colour vs exact palette >16/255", off(&palette, 16)),
+        ("colour differs", pct(from_table.past(0), pixels)),
+        ("colour >16/255", pct(from_table.past(16), pixels)),
+        ("colour vs exact palette >1/255", pct(from_palette.past(1), pixels)),
+        ("colour vs exact palette >16/255", pct(from_palette.past(16), pixels)),
     ] {
         println!("    {row:<32} {value}");
     }
@@ -220,8 +191,6 @@ fn report(name: &str, m: &Mandelbrot, options: &Args) {
             pct(miscounted(at_c, &exact), pixels),
             pct(miscounted(&cpu, at_c), pixels),
         );
-        // Interior pixels never reach the loop, so only the escapes are
-        // compared.
         let escaped: Vec<usize> = (0..pixels).filter(|&i| exact[i].1 < max).collect();
         let plain = escaped
             .par_iter()
@@ -236,7 +205,6 @@ fn report(name: &str, m: &Mandelbrot, options: &Args) {
     }
 
     if let Some(dir) = &options.maps {
-        std::fs::create_dir_all(dir).unwrap();
         let errors: Vec<u8> = pairs()
             .flat_map(|(p, q)| if p.1 == q.1 { [40, 40, 40, 255] } else { [255; 4] })
             .collect();

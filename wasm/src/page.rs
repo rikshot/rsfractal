@@ -1,5 +1,4 @@
-//! The page around the viewer: its canvas and GPU, the link in its address, the
-//! files it saves and loads, and what it says when something fails.
+//! The page around the viewer: canvas, GPU, address, files and error messages.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,36 +18,29 @@ use web_time::Instant;
 use crate::pool::{self, describe};
 use crate::state::{self, Address};
 
-/// How often the page looks to its address and its GPU, in milliseconds. Every
-/// pointer move changes the view, and Safari refuses a page that replaces its
-/// address more than a hundred times in thirty seconds.
+/// Safari refuses more than 100 `replaceState` calls in 30 s.
 const TICK_MS: i32 = 400;
 
-/// Below this many CSS pixels across, the page opens with its panel put away:
-/// beside it there would be little left of the fractal.
+/// In CSS pixels. The panel starts hidden on a page narrower than this.
 const NARROW: f64 = 700.0;
 
 thread_local! {
-    /// What runs the app. It hears of panics too, from whichever thread.
     static RUNNER: WebRunner = WebRunner::new();
 }
 
-/// Opens the page: the app on its canvas, and beside it the workers it draws
-/// with, whose jobs wait for them.
 pub fn open() {
     let _ = eframe::WebLogger::init(log::LevelFilter::Warn);
-    // Before anything can panic.
-    let runner = RUNNER.with(WebRunner::clone);
+    // First, because this installs the panic hook.
+    RUNNER.with(|_| ());
     if !Reflect::get(&window(), &"crossOriginIsolated".into()).is_ok_and(|v| v.is_truthy()) {
-        // Which is what the page's message says until it is given another.
-        return say(None);
+        // initializer.js shows the reason, unless the page is about to reload isolated.
+        wasm_bindgen::throw_str("the page is not cross-origin isolated");
     }
     spawn_local(async move {
-        // The workers load while the GPU is found.
         let workers = pool::start(pool::thread_count(window().navigator().hardware_concurrency()));
         let gpu = Gpu::request().await;
-        if let Err(message) = run(&runner, Mandelbrot::default(), gpu, Vec::new()).await {
-            return say(Some(&message));
+        if let Err(message) = run(Mandelbrot::default(), gpu, Vec::new()).await {
+            return say(&message);
         }
         every(TICK_MS, tick);
         match workers.await.map(|started| started.shortfall()) {
@@ -59,13 +51,12 @@ pub fn open() {
                     app.context.request_repaint();
                 });
             }
-            Err(message) => say(Some(&message)),
+            Err(message) => say(&message),
         }
     });
 }
 
-/// Runs the app on the page's canvas, opened on `view`, with `standing` to say.
-async fn run(runner: &WebRunner, view: Mandelbrot, gpu: Option<Gpu>, standing: Vec<String>) -> Result<(), String> {
+async fn run(view: Mandelbrot, gpu: Option<Gpu>, standing: Vec<String>) -> Result<(), String> {
     let canvas = document()
         .get_element_by_id("view")
         .and_then(|element| element.dyn_into::<HtmlCanvasElement>().ok())
@@ -83,20 +74,19 @@ async fn run(runner: &WebRunner, view: Mandelbrot, gpu: Option<Gpu>, standing: V
     let app = move |context: &eframe::CreationContext| -> Result<Box<dyn eframe::App>, _> {
         Ok(Box::new(App::new(context, view, lost, standing)))
     };
-    runner
+    RUNNER
+        .with(WebRunner::clone)
         .start(canvas, options, Box::new(app))
         .await
         .map_err(|e| format!("The page could not start drawing: {}", describe(&e)))
 }
 
-/// The browser's GPU, and whether it has been lost since.
 struct Gpu {
     setup: egui_wgpu::WgpuSetupExisting,
     lost: Arc<AtomicBool>,
 }
 
 impl Gpu {
-    /// None where the browser has no WebGPU, or no GPU for it.
     async fn request() -> Option<Self> {
         let offered = Reflect::get(&window().navigator(), &"gpu".into());
         if offered.is_ok_and(|gpu| gpu.is_falsy()) {
@@ -126,30 +116,21 @@ impl Gpu {
 struct App {
     page: Page,
     address: Address,
-    /// The address's fragment when the page last looked, so that a bad one is
-    /// complained of once.
+    /// The fragment last looked at, so that a bad link is reported once.
     seen: String,
-    /// Whether the GPU drawing it has been lost, where one is.
     lost: Option<Arc<AtomicBool>>,
     context: egui::Context,
-    /// What holds for as long as the page is open: threads that did not start.
     standing: Vec<String>,
-    /// What went wrong last: a link or a file that did not load.
     notice: Option<String>,
 }
 
-/// Something asked for on the panel that is the page's to do.
 #[derive(Clone, Copy)]
 enum Wish {
-    /// Hand the visitor the view as a file.
     Save,
-    /// Ask the visitor for such a file, and show its view.
     Load,
 }
 
 impl App {
-    /// An app on `view`, or on the address's where that links to one, drawn by
-    /// the GPU of `context` if it has one.
     fn new(
         context: &eframe::CreationContext,
         view: Mandelbrot,
@@ -164,11 +145,6 @@ impl App {
             .and_then(|width| width.as_f64())
             .is_none_or(|width| width >= NARROW);
         page.viewer.show(view);
-        if let Some(state) = gpu {
-            let (device, queue) = (&state.device, &state.queue);
-            let renderer = MandelbrotRenderer::new(device, queue, &page.viewer.mandelbrot, state.target_format);
-            paint::install(&mut state.renderer.write(), FractalResources::in_pieces(renderer, now));
-        }
         let mut app = Self {
             page,
             address: Address::new(),
@@ -179,11 +155,15 @@ impl App {
             notice: None,
         };
         app.follow_link();
+        if let Some(state) = gpu {
+            let (device, queue) = (&state.device, &state.queue);
+            let renderer = MandelbrotRenderer::new(device, queue, state.target_format);
+            let resources = FractalResources::in_pieces(renderer, || eframe::web::now_sec() * 1e3);
+            paint::install(&mut state.renderer.write(), resources);
+        }
         app
     }
 
-    /// Says `message` in the panel, where it can be read even if that was put
-    /// away.
     fn notify(&mut self, message: String) {
         log::warn!("{message}");
         self.notice = Some(message);
@@ -197,16 +177,13 @@ impl App {
         self.context.request_repaint();
     }
 
-    /// Shows the view the address links to: as the page opens, and when the
-    /// visitor follows another link to the page.
     fn follow_link(&mut self) {
         let fragment = window().location().hash().unwrap_or_default();
         if fragment == self.seen {
             return;
         }
         self.seen.clone_from(&fragment);
-        // A link's own characters need no escaping, but whatever passed it on
-        // may have escaped them all the same.
+        // Whatever passed the link on may have percent-encoded it.
         let fragment = js_sys::decode_uri_component(&fragment).map_or(fragment, String::from);
         match self.address.follow(&fragment) {
             Ok(Some(view)) => self.show(view),
@@ -215,10 +192,8 @@ impl App {
         }
     }
 
-    /// Keeps the address a link to what is on the screen.
     fn write_link(&mut self) {
-        // Replaced rather than pushed: a history entry per move would bury the
-        // page the visitor came from.
+        // Replaced, not pushed, so that moving the view does not fill the history.
         if let Some(fragment) = self.address.write(state::to_link(&self.page.viewer.mandelbrot))
             && let Ok(history) = window().history()
         {
@@ -275,24 +250,19 @@ impl eframe::App for App {
     }
 }
 
-/// The running app, unless it panicked.
+/// `None` if the app has panicked.
 fn with_app<T>(with: impl FnOnce(&mut App) -> T) -> Option<T> {
     RUNNER.with(|runner| runner.app_mut::<App>().map(|mut app| with(&mut app)))
 }
 
-/// What the page looks to now and then.
 fn tick() {
     if let Some(panic) = RUNNER.with(WebRunner::panic_summary) {
-        // Panics abort on wasm32, taking a worker with them and whatever the
-        // page was waiting for from it, so the app is over either way.
+        // Panics abort on wasm32, so the app cannot continue.
         let message = panic.message();
-        return say(Some(&format!(
-            "rsfractal crashed: {message}. Reload the page to go on."
-        )));
+        return say(&format!("rsfractal crashed: {message}. Reload the page to go on."));
     }
     let lost = with_app(|app| {
-        // The visitor's own change of the address first, or it would be
-        // written over.
+        // Follow before writing, or a link the visitor just entered is overwritten.
         app.follow_link();
         app.write_link();
         let lost = app.lost.as_ref().is_some_and(|lost| lost.load(Ordering::Relaxed));
@@ -303,40 +273,32 @@ fn tick() {
     }
 }
 
-/// Starts the app over on `view`, drawn by the CPU: a browser takes the GPU from
-/// a page that kept it too long, or when its driver restarts.
+/// Browsers take the GPU from a page that keeps it busy too long, or when the driver restarts.
 async fn go_on_without_gpu(view: Mandelbrot) {
-    let runner = RUNNER.with(WebRunner::clone);
-    runner.destroy();
-    // A canvas keeps to the first kind of context it gave.
+    RUNNER.with(WebRunner::destroy);
+    // A canvas cannot change its context type, so replace it.
     let fresh = document().get_element_by_id("view").and_then(|old| {
         let fresh = old.clone_node().ok()?;
         old.replace_with_with_node_1(&fresh).ok()
     });
     let standing = "The browser took the GPU from this page, so the CPU draws. Reload to try the GPU again.";
     let gone_on = match fresh {
-        Some(()) => run(&runner, view, None, vec![standing.into()]).await,
+        Some(()) => run(view, None, vec![standing.into()]).await,
         None => Err("The browser took the GPU from this page. Reload to go on.".into()),
     };
     if let Err(message) = gone_on {
-        say(Some(&message));
+        say(&message);
     }
 }
 
-/// Puts `message` over the page, or the one it holds to begin with: nothing more
-/// is to come of it.
-fn say(message: Option<&str>) {
-    let Some(place) = document().get_element_by_id("message") else {
-        return;
-    };
-    if message.is_some() {
-        place.set_text_content(message);
+fn say(message: &str) {
+    log::error!("{message}");
+    if let Some(place) = document().get_element_by_id("message") {
+        place.set_text_content(Some(message));
+        let _ = place.remove_attribute("hidden");
     }
-    log::error!("{}", place.text_content().unwrap_or_default());
-    let _ = place.remove_attribute("hidden");
 }
 
-/// Offers `text` to the visitor as a file to save, named `name`.
 fn download(name: &str, text: &str) -> Result<(), JsValue> {
     let options = BlobPropertyBag::new();
     options.set_type("application/json");
@@ -346,14 +308,12 @@ fn download(name: &str, text: &str) -> Result<(), JsValue> {
     link.set_href(&url);
     link.set_download(name);
     link.click();
-    // Not at once: a browser may still be reading it as the click returns.
+    // Revoked later: the browser may still be reading it when the click returns.
     let revoke = Closure::once_into_js(move || drop(Url::revoke_object_url(&url)));
     window().set_timeout_with_callback_and_timeout_and_arguments_0(revoke.unchecked_ref(), 60_000)?;
     Ok(())
 }
 
-/// Has the visitor choose a `state.json` to load, saved here or by the native
-/// viewer.
 fn choose_file() -> Result<(), JsValue> {
     let input: HtmlInputElement = document().create_element("input")?.unchecked_into();
     input.set_type("file");
@@ -378,15 +338,9 @@ async fn load(file: web_sys::File) {
     });
 }
 
-/// Calls `then` every `ms` milliseconds, for good.
 fn every(ms: i32, then: fn()) {
     let then = Closure::<dyn Fn()>::new(then).into_js_value();
     let _ = window().set_interval_with_callback_and_timeout_and_arguments_0(then.unchecked_ref(), ms);
-}
-
-/// The time in milliseconds since the page opened.
-fn now() -> f64 {
-    window().performance().map_or(0.0, |performance| performance.now())
 }
 
 fn window() -> Window {

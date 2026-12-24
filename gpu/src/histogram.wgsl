@@ -1,22 +1,12 @@
-// The histogram mapping's counts, mandelbrot/src/histogram.rs on the GPU:
-// the range of each escaped pixel's smoothed count, then how many fall in
-// each bin over it, read from the escape plane the iteration left. Integers
-// and atomics throughout, so the order the GPU takes the pixels in cannot
-// matter; the key each pixel is counted under is the CPU's arithmetic
-// (bin_scale and bin there), under the rules of common.wgsl. The CPU reads
-// the counts back and works out the quantiles the colour pass ranks by.
-// Compiled as common.wgsl, no_stripes.wgsl and this, and checked: it has no
-// loop.
-
-const BINS: u32 = 4096u;
+// Bins the escapes' smoothed counts, `range` first and then `count`. Must match histogram.rs
+// bit for bit.
 
 struct Counts {
-    // !lo and hi, as bits: for a count that is never negative, the order of
-    // the bits is the order of the values, and each is found as a maximum
-    // from the zeroed buffer.
+    // !lo and hi as bits, which sort like the (non-negative) values, so both are an atomicMax
+    // from zero.
     not_lo: atomic<u32>,
     hi: atomic<u32>,
-    bins: array<atomic<u32>, 4096>,
+    bins: array<atomic<u32>, BINS>,
 }
 
 @group(0) @binding(0)
@@ -28,7 +18,7 @@ var<storage, read_write> counts: Counts;
 var<workgroup> group_not_lo: atomic<u32>;
 var<workgroup> group_hi: atomic<u32>;
 
-// histogram::bin_scale: bins a key apart over the range, zero for none.
+// `histogram::bin_scale`.
 fn histogram_scale(lo: f32, hi: f32) -> f32 {
     let top = log2_(max(hi - lo, 0.0) + 1.0);
     if top > 0.0 {
@@ -37,15 +27,14 @@ fn histogram_scale(lo: f32, hi: f32) -> f32 {
     return 0.0;
 }
 
-// histogram::bin.
+// `histogram::bin`.
 fn histogram_bin(mu: f32, lo: f32, scale: f32) -> u32 {
     let key = log2_(max(mu - lo, 0.0) + 1.0);
     return min(u32(key * scale), BINS - 1u);
 }
 
-// The range, a workgroup's first, so the global atomics see one value from
-// each rather than one from each pixel.
-@compute @workgroup_size(16, 16)
+// Reduced per workgroup first, for less contention.
+@compute @workgroup_size(COUNT_TILE, COUNT_TILE)
 fn range(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_index) local: u32) {
     let size = textureDimensions(escapes);
     if id.x < size.x && id.y < size.y {
@@ -64,7 +53,7 @@ fn range(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_ind
     }
 }
 
-@compute @workgroup_size(16, 16)
+@compute @workgroup_size(COUNT_TILE, COUNT_TILE)
 fn count(@builtin(global_invocation_id) id: vec3u) {
     let size = textureDimensions(escapes);
     if id.x >= size.x || id.y >= size.y {

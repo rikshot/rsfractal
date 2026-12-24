@@ -10,16 +10,14 @@ license.workspace = true
 description = "The Mandelbrot viewer: its panel and its frames, for a window or a web page"
 
 [dependencies]
-rsfractal-mandelbrot = { path = "../mandelbrot" }
-rsfractal-gpu = { path = "../gpu" }
-# egui 0.37 stopped bundling its fonts by default; the panel needs them.
-egui = { version = "*", features = ["default_fonts"] }
-# Its wgpu and rsfractal-gpu's have to be the same version: see gpu/Cargo.toml.
-egui-wgpu = { version = "*", default-features = false }
-# std's Instant panics in a browser; natively this is std's.
-web-time = "*"
+rsfractal-mandelbrot.workspace = true
+rsfractal-gpu.workspace = true
+# Not on by default since egui 0.37.
+egui = { workspace = true, features = ["default_fonts"] }
+egui-wgpu.workspace = true
+web-time.workspace = true
 
 [dev-dependencies]
-rsfractal-gpu = { path = "../gpu", features = ["testing"] }
-# Drives the panel in tests through its accessibility tree.
-egui_kittest = "*"
+rsfractal-mandelbrot = { workspace = true, features = ["testing"] }
+rsfractal-gpu = { workspace = true, features = ["testing"] }
+egui_kittest.workspace = true

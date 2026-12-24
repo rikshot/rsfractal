@@ -1,10 +1,11 @@
-//! The window: winit's event loop, the surface, and presenting. Everything a
-//! frame does short of that is the [`Shell`]'s, which runs without a window.
+//! The native window: winit's event loop, the surface and presenting. [`Shell`]
+//! does the rest of each frame.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use clap::{Parser, Subcommand};
 use rsfractal_gpu::{device::request_device, wgpu};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalSize};
@@ -24,7 +25,7 @@ const MIN_WIDTH: u32 = 1280;
 const MIN_HEIGHT: u32 = 720;
 
 struct GpuContext {
-    /// Kept to recreate the surface if it is lost.
+    /// Needed to recreate a lost surface.
     instance: wgpu::Instance,
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -32,54 +33,38 @@ struct GpuContext {
     surface_config: wgpu::SurfaceConfiguration,
 }
 
-/// What asking the surface for the next frame came to.
-enum Acquired {
-    /// A frame to draw into. `stale` when it no longer matches the surface, which
-    /// wants configuring again once it is presented.
-    Frame { texture: wgpu::SurfaceTexture, stale: bool },
-    /// No frame, but the surface is back in step: draw again straight away.
-    Retry,
-    /// No frame, and nothing to gain by asking again before something changes —
-    /// the window is hidden, say.
-    Skip,
-}
-
 impl GpuContext {
     fn configure(&self) {
         self.surface.configure(&self.device, &self.surface_config);
     }
 
-    /// The next frame to draw into. A surface that has fallen out of step is
-    /// brought back — configured again when outdated, recreated when lost — so
-    /// the frame after can draw, where silently skipping would leave the window
-    /// frozen until something else reconfigured it.
-    fn acquire(&mut self, window: &Arc<Window>) -> Acquired {
+    /// Returns the frame, and whether to redraw at once: a restored surface has no
+    /// frame yet. If there is a frame too, configure the surface after presenting it.
+    fn acquire(&mut self, window: &Arc<Window>) -> (Option<wgpu::SurfaceTexture>, bool) {
         match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(texture) => Acquired::Frame { texture, stale: false },
-            wgpu::CurrentSurfaceTexture::Suboptimal(texture) => Acquired::Frame { texture, stale: true },
+            wgpu::CurrentSurfaceTexture::Success(texture) => (Some(texture), false),
+            wgpu::CurrentSurfaceTexture::Suboptimal(texture) => (Some(texture), true),
             wgpu::CurrentSurfaceTexture::Outdated => {
                 self.configure();
-                Acquired::Retry
+                (None, true)
             }
             wgpu::CurrentSurfaceTexture::Lost => match self.instance.create_surface(window.clone()) {
                 Ok(surface) => {
                     self.surface = surface;
                     self.configure();
-                    Acquired::Retry
+                    (None, true)
                 }
                 Err(e) => {
                     eprintln!("Could not recreate the lost surface: {e}");
-                    Acquired::Skip
+                    (None, false)
                 }
             },
-            wgpu::CurrentSurfaceTexture::Timeout => Acquired::Retry,
-            _ => Acquired::Skip,
+            wgpu::CurrentSurfaceTexture::Timeout => (None, true),
+            _ => (None, false),
         }
     }
 }
 
-/// Everything that exists once there is a window, created together in
-/// `resumed` and so present or absent together.
 struct Graphics {
     window: Arc<Window>,
     gpu: GpuContext,
@@ -95,8 +80,7 @@ struct App {
 }
 
 impl ApplicationHandler for App {
-    /// `WaitUntil` deadlines set below are egui asking to repaint (animations,
-    /// tooltip delays, text cursor blink); turn them back into a redraw.
+    /// `WaitUntil` deadlines are repaints that egui asked for.
     fn new_events(&mut self, _event_loop: &winit::event_loop::ActiveEventLoop, cause: StartCause) {
         if matches!(cause, StartCause::ResumeTimeReached { .. })
             && let Some(graphics) = &self.graphics
@@ -106,7 +90,7 @@ impl ApplicationHandler for App {
     }
 
     fn resumed(&mut self, event_loop: &winit::event_loop::ActiveEventLoop) {
-        let size = LogicalSize::new(MIN_WIDTH as f64, MIN_HEIGHT as f64);
+        let size = LogicalSize::new(MIN_WIDTH, MIN_HEIGHT);
         let window = match event_loop.create_window(
             Window::default_attributes()
                 .with_title("rsfractal")
@@ -139,10 +123,9 @@ impl ApplicationHandler for App {
             None,
             None,
         );
-        let mut egui_renderer =
-            paint::egui_renderer(&device, &queue, &self.shell.viewer.mandelbrot, surface_config.format);
-        // Built while the window opens and the first views are looked at, so
-        // that turning on the shading or the stripes does not stall a frame.
+        let mut egui_renderer = paint::egui_renderer(&device, &queue, surface_config.format);
+        // In the background, so that turning on shading or stripes doesn't stall a
+        // frame.
         paint::resources(&mut egui_renderer).renderer.precompile();
 
         window.request_redraw();
@@ -170,7 +153,7 @@ impl ApplicationHandler for App {
             return;
         };
 
-        // Feed events to egui (skip RedrawRequested to avoid infinite repaint loop)
+        // Passing `RedrawRequested` to egui would cause endless repaints.
         let mut egui_consumed = false;
         if !matches!(event, WindowEvent::RedrawRequested) {
             let response = graphics.egui_state.on_window_event(&graphics.window, &event);
@@ -195,11 +178,10 @@ impl ApplicationHandler for App {
                 graphics.window.request_redraw();
             }
             WindowEvent::Occluded(false) => {
-                // Frames were skipped while hidden; draw one now it shows again.
+                // Frames are skipped while the window is hidden.
                 graphics.window.request_redraw();
             }
-            // Only keys egui left alone: Escape cancels an edit in a text field
-            // before it closes the window.
+            // Not if egui used the key: Escape can also cancel a text edit.
             WindowEvent::KeyboardInput {
                 event:
                     winit::event::KeyEvent {
@@ -234,32 +216,20 @@ impl ApplicationHandler for App {
                     .handle_platform_output(&graphics.window, std::mem::take(&mut frame.platform_output));
                 let repaint_delay = frame.repaint_delay;
 
-                // Acquired only now, after the frame's CPU work, so that work is
-                // not held up waiting for the surface.
-                let (surface_texture, stale, retry) = match graphics.gpu.acquire(&graphics.window) {
-                    Acquired::Frame { texture, stale } => (Some(texture), stale, false),
-                    Acquired::Retry => (None, false, true),
-                    Acquired::Skip => (None, false, false),
-                };
+                // Acquired last, so waiting for it doesn't hold up the CPU work.
+                let (surface_texture, again) = graphics.gpu.acquire(&graphics.window);
                 let view = surface_texture
                     .as_ref()
                     .map(|t| t.texture.create_view(&Default::default()));
                 frame.finish(&graphics.gpu.queue, &mut graphics.egui_renderer, view.as_ref());
                 if let Some(surface_texture) = surface_texture {
                     graphics.gpu.queue.present(surface_texture);
-                }
-                // A stale frame is still drawn; the surface is configured again
-                // after it is presented, and a frame is drawn again in either case.
-                if stale {
-                    graphics.gpu.configure();
+                    if again {
+                        graphics.gpu.configure();
+                    }
                 }
 
-                match after_frame(
-                    self.shell.viewer.flight.is_some(),
-                    repaint_delay,
-                    stale || retry,
-                    Instant::now(),
-                ) {
+                match after_frame(repaint_delay, again, Instant::now()) {
                     Some(control_flow) => event_loop.set_control_flow(control_flow),
                     None => graphics.window.request_redraw(),
                 }
@@ -269,8 +239,6 @@ impl ApplicationHandler for App {
     }
 }
 
-/// The surface's configuration, for a window of `size` on a surface that can
-/// do `caps`: presented in step with the display, at most two frames ahead.
 fn surface_config(
     caps: &wgpu::SurfaceCapabilities,
     size: PhysicalSize<u32>,
@@ -290,35 +258,25 @@ fn surface_config(
     }
 }
 
-/// A linear surface format, which is what egui draws into correctly; at an
-/// sRGB one it warns and blends its widgets in the wrong space. The blit
-/// encodes the fractal to sRGB on the way in. `formats` is the surface's, best
-/// first, and never empty for a surface the adapter can present to.
+/// egui blends wrongly on sRGB surfaces. The blit does its own sRGB encoding.
 fn surface_format(formats: &[wgpu::TextureFormat]) -> wgpu::TextureFormat {
     formats.iter().find(|f| !f.is_srgb()).copied().unwrap_or(formats[0])
 }
 
-/// The surface's size for a window of `size`. At least a pixel a side, which a
-/// minimised window is not, and no larger than the device can make a texture:
-/// a window past that shows the surface stretched, where configuring it at
-/// the window's size would fail validation and panic.
+/// Minimised windows have size 0 and large ones can exceed the texture limit;
+/// configuring either would panic.
 fn surface_size(size: PhysicalSize<u32>, max_side: u32) -> (u32, u32) {
     (size.width.clamp(1, max_side), size.height.clamp(1, max_side))
 }
 
-/// Whether an event egui asked to repaint for is worth a frame. A cursor moving
-/// over the fractal alone is not: egui asks on every move, and the frame would
-/// be the same. `on_egui` is asked only for a cursor move.
+/// egui asks for a repaint on every cursor move, even over the fractal.
 fn wants_redraw(repaint: bool, is_cursor_move: bool, on_egui: impl FnOnce() -> bool) -> bool {
     repaint && (!is_cursor_move || on_egui())
 }
 
-/// What the event loop does once a frame is drawn: `None` to draw the next one
-/// at once — for a flight, for egui asking for it, or for a surface that wants
-/// another try, configured again after a stale frame or with no frame to give —
-/// or else wait for egui's next repaint, or for an event if it wants none.
-fn after_frame(flying: bool, repaint_delay: Duration, retry: bool, now: Instant) -> Option<ControlFlow> {
-    if flying || repaint_delay.is_zero() || retry {
+/// `None` draws the next frame at once.
+fn after_frame(repaint_delay: Duration, again: bool, now: Instant) -> Option<ControlFlow> {
+    if repaint_delay.is_zero() || again {
         None
     } else {
         Some(
@@ -328,45 +286,58 @@ fn after_frame(flying: bool, repaint_delay: Duration, retry: bool, now: Instant)
     }
 }
 
-/// What the command line asks for.
-#[derive(Debug, PartialEq)]
-enum Mode<'a> {
-    Flight(&'a [String]),
-    Bench(&'a [String]),
-    Rerender(&'a [String]),
-    Window,
+/// Explores the Mandelbrot set in a window.
+///
+/// Given a saved view, renders it on the CPU and the GPU instead. `--flight` and
+/// `--bench` measure performance. None of these opens a window.
+#[derive(Parser)]
+#[command(args_conflicts_with_subcommands = true)]
+struct Args {
+    #[command(subcommand)]
+    mode: Option<Mode>,
+    #[command(flatten)]
+    rerender: headless::Rerender,
 }
 
-/// The headless modes, which run where no event loop can be created at all, or
-/// else the window.
-fn mode(args: &[String]) -> Mode<'_> {
-    match args.first().map(String::as_str) {
-        Some("--flight") => Mode::Flight(&args[1..]),
-        Some("--bench") => Mode::Bench(&args[1..]),
-        Some(_) => Mode::Rerender(args),
-        None => Mode::Window,
-    }
+/// Also accepted as flags, the only form older builds take, for `tools/ab_rotate.py`.
+#[derive(Subcommand)]
+enum Mode {
+    #[command(long_flag = "flight")]
+    Flight(headless::Flight),
+    #[command(long_flag = "bench")]
+    Bench(bench::Bench),
 }
 
-fn main() -> Result<()> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    match mode(&args) {
-        Mode::Flight(args) => headless::fly(args),
-        Mode::Bench(args) => bench::bench_states(args),
-        Mode::Rerender(args) => headless::rerender(args),
-        Mode::Window => {
-            let event_loop = EventLoop::new()?;
-            let mut app = App::default();
-            event_loop.run_app(&mut app)?;
-            Ok(())
+impl Args {
+    /// Only the window may create an event loop, which fails without a display.
+    fn run(self) -> Result<()> {
+        match (self.mode, self.rerender.state) {
+            (Some(Mode::Flight(flight)), _) => flight.run(),
+            (Some(Mode::Bench(bench)), _) => bench.run(),
+            (None, Some(state)) => headless::rerender(&state, self.rerender.samples, self.rerender.idle),
+            (None, None) => Ok(EventLoop::new()?.run_app(&mut App::default())?),
         }
     }
 }
 
+fn main() -> Result<()> {
+    Args::parse().run()
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use clap::CommandFactory;
     use wgpu::TextureFormat;
+
+    fn parse(args: &[&str]) -> Result<Args, clap::Error> {
+        Args::try_parse_from(std::iter::once(&"rsfractal-gui").chain(args))
+    }
+
+    pub(crate) fn run(args: &[&str]) -> Result<()> {
+        assert!(!args.is_empty(), "no arguments open the window");
+        parse(args)?.run()
+    }
 
     #[test]
     fn the_surface_is_linear_when_it_can_be() {
@@ -376,7 +347,6 @@ mod tests {
             TextureFormat::Rgba16Float,
         ];
         assert_eq!(surface_format(&formats), TextureFormat::Bgra8Unorm);
-        // A surface that offers only sRGB gets its first.
         let srgb = [TextureFormat::Rgba8UnormSrgb, TextureFormat::Bgra8UnormSrgb];
         assert_eq!(surface_format(&srgb), TextureFormat::Rgba8UnormSrgb);
     }
@@ -402,9 +372,7 @@ mod tests {
     #[test]
     fn the_surface_is_sized_within_what_the_device_takes() {
         assert_eq!(surface_size(PhysicalSize::new(2560, 1440), 8192), (2560, 1440));
-        // Minimised.
         assert_eq!(surface_size(PhysicalSize::new(0, 0), 8192), (1, 1));
-        // Across screens wider than a texture can be.
         assert_eq!(surface_size(PhysicalSize::new(10_240, 1440), 8192), (8192, 1440));
     }
 
@@ -422,26 +390,55 @@ mod tests {
     fn a_frame_is_followed_at_once_only_when_one_is_due() {
         let now = Instant::now();
         let idle = Duration::from_millis(500);
-        assert_eq!(
-            after_frame(false, idle, false, now),
-            Some(ControlFlow::WaitUntil(now + idle))
-        );
-        // egui wants no repaint at all: wait for an event.
-        assert_eq!(after_frame(false, Duration::MAX, false, now), Some(ControlFlow::Wait));
-        assert_eq!(after_frame(true, idle, false, now), None);
-        assert_eq!(after_frame(false, Duration::ZERO, false, now), None);
-        assert_eq!(after_frame(false, idle, true, now), None);
+        assert_eq!(after_frame(idle, false, now), Some(ControlFlow::WaitUntil(now + idle)));
+        assert_eq!(after_frame(Duration::MAX, false, now), Some(ControlFlow::Wait));
+        assert_eq!(after_frame(Duration::ZERO, false, now), None);
+        assert_eq!(after_frame(idle, true, now), None);
     }
 
     #[test]
     fn the_command_line_picks_the_mode() {
-        let args = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert_eq!(mode(&[]), Mode::Window);
-        let flight = args(&["--flight", "100"]);
-        assert_eq!(mode(&flight), Mode::Flight(&flight[1..]));
-        let bench = args(&["--bench"]);
-        assert_eq!(mode(&bench), Mode::Bench(&[]));
-        let dump = args(&["dumps/state.json", "--ignored"]);
-        assert_eq!(mode(&dump), Mode::Rerender(&dump));
+        Args::command().debug_assert();
+        let window = parse(&[]).unwrap();
+        assert!(window.mode.is_none() && window.rerender.state.is_none());
+        let dump = parse(&["dumps/state.json", "--samples", "4"]).unwrap();
+        assert!(dump.mode.is_none() && dump.rerender.state.as_deref() == Some("dumps/state.json"));
+        for flight in ["--flight", "flight"] {
+            assert!(matches!(
+                parse(&[flight, "100", "--skip", "3"]).unwrap().mode,
+                Some(Mode::Flight(_))
+            ));
+        }
+        assert!(matches!(
+            parse(&["--bench", "a", "b"]).unwrap().mode,
+            Some(Mode::Bench(_))
+        ));
+        for bad in [
+            &["--samples", "4"][..],
+            &["--idle", "5"],
+            &["a", "b"],
+            &["a", "--fast"],
+            &["a", "--flight"],
+            &["a", "--samples"],
+            &["a", "--samples", "x"],
+            &["a", "--samples", "0"],
+            &["a", "--samples", "1000000"],
+            &["a", "--idle"],
+            &["a", "--idle", "x"],
+            &["--flight", "many"],
+            &["--flight", "2", "--skip"],
+            &["--bench"],
+            &["--bench", "--frames", "5"],
+            &["--bench", "a", "--frames"],
+            &["--bench", "a", "--frames", "x"],
+            &["--bench", "a", "--frames", "0"],
+            &["--bench", "a", "--size", "64"],
+            &["--bench", "a", "--size", "0x4"],
+            &["--bench", "a", "--size", "ax4"],
+            &["--bench", "a", "--out"],
+            &["--bench", "a", "--fast"],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
     }
 }

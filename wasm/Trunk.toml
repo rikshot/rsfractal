@@ -1,18 +1,13 @@
 [build]
 target = "index.html"
-# Relative, so the build works wherever it is put: under a subpath as well
-# as at a server's root.
+# Relative, to work under a subpath too.
 public_url = "./"
-# Hashed names, so a cached older script can never meet a newer page: a
-# host may let browsers cache files, and the page's integrity checks would
-# refuse the mix.
+# Without hashed names, a cached old script fails a new page's integrity checks.
 filehash = true
 minify = "on_release"
 
 [tools]
-# Left out, trunk runs whichever one is installed. index.html asks it for -O4
-# alone: measured, the passes that used to follow took a minute more for nothing,
-# and -O3 and -Os draw deep views some 5% slower.
+# Pinned, or trunk runs whichever version is installed.
 wasm_opt = "version_134"
 
 [watch]

@@ -1,43 +1,32 @@
 use clap::Parser;
 use rayon::prelude::*;
-use rsfractal_mandelbrot::mandelbrot::pixel_centre;
 use rsfractal_mandelbrot::perturbation::{Pass, Tally, iterate_tallied, unsplit};
-use rsfractal_tools::state;
-use rsfractal_tools::truth::ldexp;
+use rsfractal_mandelbrot::wide::ldexp;
+use rsfractal_tools::at_least_one;
+use rsfractal_tools::state::States;
+use rsfractal_tools::sweep::deltas;
+use rsfractal_tools::truth::step;
 
-/// How much error each kind of pass of the CPU perturbation loop — which the
-/// GPU's runs operation for operation — adds on its own, measured pass by pass.
+/// Measures the relative error that each pass of the perturbation loop adds, by
+/// replaying it in f64 from the same starting value.
 ///
-/// Every pass of every pixel, or of every Nth, is replayed exactly, in f64, from
-/// the loop's own correction at the start of the pass and over the same stored
-/// reference values, and the loop's result at the pass's end is set against that:
-/// the pass's own error, apart from whatever the passes before it got wrong. An
-/// exact step loses an f32 rounding; a run of the BLA table loses the `δ²` terms
-/// its linearisation drops and the rounding of its coefficients to f32, which can
-/// be far more than its result's own rounding where its two terms cancel.
-///
-/// Prints, per state and per kind of pass (exact steps, rescaled steps, runs by
-/// length), how many there were per pixel, and the median, the 99th and the
-/// 99.9th percentile of their relative error in powers of two, with the share
-/// past 2^-16. Compare two builds' output to see what a change to the table costs
-/// in accuracy, pass by pass, before ground_truth's whole-frame counts.
+/// Prints a row per kind of pass: exact steps, rescaled steps, and BLA runs by
+/// length. Pixels run without the head start and LA rows.
 #[derive(Parser)]
 #[command(verbatim_doc_comment)]
 struct Args {
     /// Replay every Nth pixel.
-    #[arg(long, value_name = "N", default_value_t = 1)]
+    #[arg(long, value_name = "N", default_value_t = 1, value_parser = at_least_one())]
     every: usize,
-    /// Saved views: a `state.json`, or the directory holding one.
-    #[arg(required = true, value_name = "STATE")]
-    states: Vec<String>,
+    #[command(flatten)]
+    states: States,
 }
 
-/// Histogram buckets: `floor(log2(error))` from `LOWEST` up, the first and
-/// last catching everything beyond.
+/// Buckets are `floor(log2(error))` from `LOWEST` up; the end ones catch everything beyond.
 const LOWEST: i32 = -64;
 const BUCKETS: usize = 81;
 
-/// Exact steps, rescaled steps, then runs of `2^j` at `KINDS_RUNS + j - 1`.
+/// Exact steps, rescaled steps, then runs of `2^j` at `1 + j`.
 const KINDS: usize = 34;
 
 fn kind_name(kind: usize) -> String {
@@ -72,7 +61,6 @@ impl Histograms {
     }
 }
 
-/// Replays each pass in f64 and files its error.
 struct Recorder<'a> {
     values: &'a [[f64; 2]],
     histograms: Histograms,
@@ -80,18 +68,14 @@ struct Recorder<'a> {
 
 impl Tally for Recorder<'_> {
     fn pass(&mut self, pass: &Pass) {
-        // Everything in units of the scale the pass started at, 2^k.
+        // In units of the pass's starting scale, 2^k.
         let ([w_re, w_im], k) = pass.before;
         let ([d_re, d_im], k0) = pass.d;
         let s = ldexp(1.0, k);
         let d = [ldexp(d_re as f64, k0 - k), ldexp(d_im as f64, k0 - k)];
         let mut u = [w_re as f64, w_im as f64];
         for z in &self.values[pass.m..pass.m + pass.stride] {
-            let sq = [u[0] * u[0] - u[1] * u[1], 2.0 * u[0] * u[1]];
-            u = [
-                2.0 * (z[0] * u[0] - z[1] * u[1]) + s * sq[0] + d[0],
-                2.0 * (z[0] * u[1] + z[1] * u[0]) + s * sq[1] + d[1],
-            ];
+            u = step(*z, u, s, d);
         }
         let ([g_re, g_im], k_after) = pass.after;
         let got = [ldexp(g_re as f64, k_after - k), ldexp(g_im as f64, k_after - k)];
@@ -116,7 +100,7 @@ impl Tally for Recorder<'_> {
     }
 }
 
-/// The bucket below which `share` of `counts` lies, as a power of two.
+/// Returns log2 of the error.
 fn percentile(counts: &[u64; BUCKETS], share: f64) -> i32 {
     let total: u64 = counts.iter().sum();
     let mut seen = 0;
@@ -131,26 +115,21 @@ fn percentile(counts: &[u64; BUCKETS], share: f64) -> i32 {
 
 fn main() {
     let Args { every, states } = Args::parse();
-    for state in states {
-        let m = state::ready(&state, None);
-        let name = state::name(&state);
+    for (name, m) in states.ready() {
         let Some(orbit) = m.active_orbit() else {
             println!("{name}: drawn directly, no table");
             continue;
         };
         let values: Vec<[f64; 2]> = orbit.values.iter().map(|&v| unsplit(v)).collect();
-        let basis = m.perturbation_basis(m.width as f64, m.height as f64);
-        let histograms = (0..m.width * m.height)
-            .into_par_iter()
+        let basis = m.perturbation_basis();
+        let histograms = deltas(&m, basis)
             .step_by(every)
             .fold(
                 || Recorder {
                     values: &values,
                     histograms: Histograms::new(),
                 },
-                |mut recorder, index| {
-                    let (x, y) = pixel_centre(index, m.width);
-                    let d = basis.at(x, y);
+                |mut recorder, d| {
                     iterate_tallied(
                         orbit,
                         d,

@@ -1,20 +1,9 @@
-// Compiled into both fractal shaders, after common.wgsl and the stripes' file:
-// how their compute passes share a frame's pixels out, and where those go.
-//
-// A GPU runs its invocations in groups, 32 at a time on most, and a group runs
-// until its last one is done. Where a pixel was an invocation of its own, as a
-// fragment is, one that took ten thousand iterations among neighbours that took
-// four hundred held them all up: on the benchmark flight's deep frames a lane
-// spent two thirds of its time waiting. So an invocation here is a worker. It
-// takes the next pixel nobody has, iterates it, and takes another, until there
-// is none, and a group is idle only at the very end. Which worker draws a pixel
-// changes nothing about it.
+// Shares a frame's pixels among the invocations of either fractal shader. Each takes another
+// when it finishes one, since a slow pixel would otherwise hold up its whole SIMD group.
 
-// Whether the frame writes the extra plane, and carries dz/dc for it.
-override EXTRA: bool = false;
-override SHADED: bool = false;
+// Whether to track dz/dc.
+override SHADED: bool;
 
-// The part of the planes to draw.
 struct Region {
     origin: vec2u,
     size: vec2u,
@@ -23,26 +12,19 @@ struct Region {
 @group(2) @binding(0)
 var<uniform> region: Region;
 
-// How many of the region's pixels have been taken: zeroed before each pass.
+// Must be zeroed before each pass.
 @group(2) @binding(1)
 var<storage, read_write> taken: atomic<u32>;
 
 @group(2) @binding(2)
 var escapes_out: texture_storage_2d<rg32uint, write>;
 
-// One texel, never written, for a frame without the plane.
+// Unused if the frame has neither stripes nor shading.
 @group(2) @binding(3)
 var extra_out: texture_storage_2d<rgba32uint, write>;
 
-// A worker looks whether it needs a new pixel only every so many passes, PASSES
-// in each shader: taking one holds its whole group up, and one that is done
-// waits for the rest of the passes.
-
-// The number of the next pixel nobody has, past region_pixels() once they are
-// all taken: each worker takes one such and stops, so the count cannot wrap.
-// They are numbered by tiles of 8x8, so that a group's first pixels are
-// neighbours, which run alike. A region that is no whole number of tiles has
-// numbers past its edge, which in_region tells from its own.
+// Indices go through 8x8 tiles so that a group starts on neighbours. They end at
+// region_pixels(); those in partial tiles can fall outside the region (in_region).
 fn take_pixel() -> u32 {
     return atomicAdd(&taken, 1u);
 }
@@ -63,15 +45,39 @@ fn in_region(pixel: vec2u) -> bool {
     return all(pixel - region.origin < region.size);
 }
 
-// Where a pixel is sampled before any jitter, which the uniforms hold: its
-// centre, as a fragment's position is.
 fn centre_of(pixel: vec2u) -> vec2f {
     return vec2f(pixel) + 0.5;
 }
 
-fn keep(pixel: vec2u, planes: Planes) {
-    textureStore(escapes_out, pixel, vec4u(planes.escape, 0u, 0u));
-    if EXTRA {
-        textureStore(extra_out, pixel, planes.extra);
+// Stores (count, |z|^2) and (stripe average, log2 distance, relief normal) for the colour pass.
+// Must match `Mandelbrot::escape_frame`.
+fn keep(
+    pixel: vec2u,
+    escaped: bool,
+    iterations: u32,
+    norm_sq: f32,
+    z: vec2f,
+    stripes: Stripes,
+    sums: StripeSum,
+    d: Dzdc,
+    distance: Distance,
+) {
+    var escape = vec2u(NOT_ESCAPED, 0u);
+    var extra = vec4u(0u);
+    if escaped {
+        escape = vec2u(iterations, bitcast<u32>(norm_sq));
+        if STRIPED {
+            extra.x = plane_bits(stripe_average(stripes, sums, norm_sq));
+        }
+        if SHADED {
+            let normal = relief_normal(z, d);
+            extra.y = plane_bits(distance_log2(norm_sq, d, distance));
+            extra.z = plane_bits(normal.x);
+            extra.w = plane_bits(normal.y);
+        }
+    }
+    textureStore(escapes_out, pixel, vec4u(escape, 0u, 0u));
+    if SHADED || STRIPED {
+        textureStore(extra_out, pixel, extra);
     }
 }

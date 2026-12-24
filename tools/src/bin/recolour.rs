@@ -1,52 +1,41 @@
 use clap::Parser;
-use rsfractal_mandelbrot::antialias::srgb_decode_table;
-use rsfractal_mandelbrot::flight::Flight;
 use rsfractal_mandelbrot::gamut;
-use rsfractal_mandelbrot::mandelbrot::{EscapeFrame, Mandelbrot, Mapping};
-use rsfractal_tools::png;
+use rsfractal_mandelbrot::mandelbrot::{EscapeFrame, INSIDE, Mandelbrot, Mapping};
+use rsfractal_tools::at_least_one;
+use rsfractal_tools::colour::linear;
+use rsfractal_tools::flight::fly;
+use rsfractal_tools::png::{self, Difference};
 
-/// How much of the benchmark flight's frame each colour mapping repaints when the
-/// iteration budget moves.
+/// Measures how many pixels each colour mapping recolours when the iteration
+/// budget changes during the benchmark flight.
 ///
-/// Flies the benchmark route as `flight_route` does, with a small window
-/// following it. At every frame where the budget changed, the window's view is
-/// coloured under the previous budget and under the new one, by each mapping, on
-/// the CPU. A pixel that escaped under both is the same pixel of the same view:
-/// if its colour moved, the budget alone moved it. That is the recolouring
-/// counted, apart from the pixels the new budget lets escape, which are new
-/// detail.
-///
-/// Prints a line per budget change and a summary per mapping: the changes, the
-/// share of surviving pixels recoloured at all and by more than 16/255, and the
-/// mean hue turn among them in degrees (Oklch).
+/// Only pixels that escape under both the old and the new budget count. Prints a
+/// line per change, then per mapping the share recoloured at all and by more than
+/// 16/255, and their mean hue turn. The histogram mapping is left out.
 #[derive(Parser)]
 #[command(verbatim_doc_comment)]
 struct Args {
     #[arg(default_value_t = 1500)]
     frames: usize,
-    /// Sample every Nth frame too, for the frame-to-frame change of the whole
-    /// picture, by mapping, so a budget step shows against the zoom's own motion.
-    #[arg(long, value_name = "N")]
+    /// Also print how much the picture changes every N frames.
+    #[arg(long, value_name = "N", value_parser = at_least_one())]
     every: Option<usize>,
-    /// Write the frame with the largest change here, before and after, under
-    /// each mapping.
+    /// Write the frame that Budget recoloured most, before and after.
     #[arg(long, value_name = "DIR")]
     images: Option<String>,
-    /// The window's width.
+    /// Window width.
     #[arg(long, env = "FLIGHT_W", value_name = "W", default_value_t = 320)]
     width: usize,
-    /// The window's height.
+    /// Window height.
     #[arg(long, env = "FLIGHT_H", value_name = "H", default_value_t = 180)]
     height: usize,
 }
 
 const MAPPINGS: [Mapping; 3] = [Mapping::Budget, Mapping::Cyclic, Mapping::Linear];
 
-/// The frame the budget recoloured most: the share of it, and the view and its
-/// escapes under the old budget and the new.
+/// Share recoloured, then the view and its escapes under the old and new budgets.
 type Largest = (f64, [(Mandelbrot, EscapeFrame); 2]);
 
-/// `frame`, `m`'s own, coloured by `mapping` instead of `m`'s.
 fn coloured(m: &Mandelbrot, frame: &EscapeFrame, mapping: Mapping) -> Vec<[u8; 4]> {
     let mut m = m.clone();
     m.mapping = mapping;
@@ -55,11 +44,9 @@ fn coloured(m: &Mandelbrot, frame: &EscapeFrame, mapping: Mapping) -> Vec<[u8; 4
     pixels
 }
 
-/// Oklch hue, in degrees, of an sRGB pixel.
+/// Oklch hue, in radians.
 fn hue(p: [u8; 4]) -> f64 {
-    let linear = |v: u8| srgb_decode_table()[v as usize] as f64;
-    let [_, a, b] = gamut::oklab([linear(p[0]), linear(p[1]), linear(p[2])]);
-    b.atan2(a).to_degrees()
+    gamut::oklch(linear(p))[2]
 }
 
 #[derive(Default)]
@@ -81,42 +68,30 @@ fn main() {
         height: h,
     } = Args::parse();
 
-    let mut flight = Flight::new();
-    let mut window = Mandelbrot::default();
-    window.set_resolution(w, h);
-
     let mut tallies: Vec<Tally> = MAPPINGS.iter().map(|_| Tally::default()).collect();
-    // Frame-to-frame change of the whole picture, per mapping: (frames, share
-    // of pixels changed by more than 16/255, summed).
+    // Per mapping: samples, and the summed share of pixels off by more than 16/255.
     let mut motion = vec![(0usize, 0.0f64); MAPPINGS.len()];
     let mut previous: Option<[Vec<[u8; 4]>; 3]> = None;
     let mut largest: Option<Largest> = None;
-    let mut last_budget = window.max_iterations;
+    let mut last_budget = Mandelbrot::default().max_iterations;
 
-    for frame in 0..frames {
-        // The flight's frame, then the GUI's.
-        let alive = flight.advance(&mut window);
-        window.update_perturbation_state();
-
+    fly(frames, (w, h), |frame, _, window| {
         let budget = window.max_iterations;
         let sampled = every.is_some_and(|n| frame % n == 0);
         if budget != last_budget || sampled {
             let escapes = window.escape_frame();
-            let now = MAPPINGS.map(|mapping| coloured(&window, &escapes, mapping));
+            let now = MAPPINGS.map(|mapping| coloured(window, &escapes, mapping));
             if sampled {
                 if let Some(previous) = &previous {
                     for ((now, before), (count, sum)) in now.iter().zip(previous).zip(&mut motion) {
-                        let far = now.iter().zip(before).filter(|(p, q)| png::worst_channel(p, q) > 16);
+                        let far = Difference::of(now.as_flattened(), before.as_flattened()).past(16);
                         *count += 1;
-                        *sum += far.count() as f64 / now.len() as f64;
+                        *sum += far as f64 / now.len() as f64;
                     }
                 }
                 previous = Some(now.clone());
             }
             if budget != last_budget {
-                // The same view under the budget it had a frame ago. Lower or
-                // higher, the reference serves it: a lower budget needs less
-                // of the orbit, and a higher one is searched for again.
                 let mut before = window.clone();
                 before.max_iterations = last_budget;
                 before.update_perturbation_state();
@@ -129,15 +104,14 @@ fn main() {
                     let old = coloured(&before, &earlier, mapping);
                     let (mut survivors, mut recoloured, mut far, mut turn) = (0, 0, 0, 0.0);
                     for (p, q) in old.iter().zip(&now[i]) {
-                        let escaped = |p: &[u8; 4]| *p != [0, 0, 0, 0xFF];
-                        if !(escaped(p) && escaped(q)) {
+                        if *p == INSIDE || *q == INSIDE {
                             continue;
                         }
                         survivors += 1;
                         if p != q {
                             recoloured += 1;
                             far += (png::worst_channel(p, q) > 16) as usize;
-                            turn += (hue(*p) - hue(*q) + 540.0).rem_euclid(360.0) - 180.0;
+                            turn += gamut::hue_turn(hue(*p), hue(*q)).abs();
                         }
                     }
                     let share = recoloured as f64 / survivors.max(1) as f64;
@@ -146,10 +120,11 @@ fn main() {
                     tally.survivors += survivors;
                     tally.recoloured += recoloured;
                     tally.far += far;
-                    tally.hue_turn += turn.abs();
+                    tally.hue_turn += turn;
                     tally.worst = tally.worst.max(share);
                     line += &format!("  {mapping}: {:5.1}% recoloured", 100.0 * share);
-                    if mapping == Mapping::Budget && largest.as_ref().is_none_or(|l| share > l.0) {
+                    let wanted = images.is_some() && mapping == Mapping::Budget;
+                    if wanted && largest.as_ref().is_none_or(|l| share > l.0) {
                         let after = (window.clone(), escapes.clone());
                         largest = Some((share, [(before.clone(), earlier.clone()), after]));
                     }
@@ -158,10 +133,7 @@ fn main() {
             }
             last_budget = budget;
         }
-        if !alive {
-            break;
-        }
-    }
+    });
 
     println!("window {w}x{h}, {frames} frames");
     for (mapping, t) in MAPPINGS.iter().zip(&tallies) {
@@ -171,7 +143,7 @@ fn main() {
             100.0 * t.recoloured as f64 / t.survivors.max(1) as f64,
             100.0 * t.far as f64 / t.survivors.max(1) as f64,
             100.0 * t.worst,
-            t.hue_turn / t.recoloured.max(1) as f64,
+            t.hue_turn.to_degrees() / t.recoloured.max(1) as f64,
         );
     }
     for (mapping, (count, sum)) in MAPPINGS.iter().zip(&motion) {
@@ -184,7 +156,6 @@ fn main() {
         }
     }
     if let (Some(dir), Some((_, frames))) = (images, largest) {
-        std::fs::create_dir_all(&dir).unwrap();
         for mapping in MAPPINGS {
             for (m, escapes) in &frames {
                 let path = format!("{dir}/{mapping}_budget_{}.png", m.max_iterations);

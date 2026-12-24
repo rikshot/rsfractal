@@ -2,15 +2,11 @@
 """Usage: tools/samply_top.py <profile.json.gz> [--top N] [--thread SUBSTR]
 
 Prints the hottest functions of a samply profile, by self and by inclusive
-samples, without opening the Firefox profiler. Record with the sidecar that
-carries the symbols:
+samples. Record with:
 
     samply record --save-only --unstable-presymbolicate -o prof.json.gz -- <cmd>
 
-Every thread is summed unless --thread picks those whose name contains SUBSTR.
-Symbols are whole functions: inlined callees are charged to their caller, so
-a fat-LTO build shows few, large functions. Build with
-CARGO_PROFILE_RELEASE_DEBUG=line-tables-only for better names.
+Build with CARGO_PROFILE_RELEASE_DEBUG=line-tables-only for better names.
 """
 
 import argparse
@@ -79,7 +75,7 @@ def main():
             return strings[funcs["name"][func]]
 
         names = [frame_name(f) for f in range(frames["length"])]
-        # Each stack's function chain, root last, computed once per stack.
+        # Innermost function first.
         chains = {}
 
         def chain(s):

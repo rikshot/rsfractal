@@ -1,71 +1,41 @@
-//! The viewer on a web page, whose frames may not wait for anything: a browser
-//! forbids its main thread to, be it for the GPU, for another thread, or, to the
-//! visitor's mind, for seconds of a thread's own work.
-//!
-//! So everything a window's frame does in place is here begun and then looked in
-//! on, a frame at a time: the GPU draws in pieces
-//! ([`FractalResources::in_pieces`]); the benchmark flight's step, and a frame
-//! drawn by the CPU, run on another thread as a search for a reference does
-//! anywhere. Meanwhile the frame before stays on show. The images are the
-//! window's own.
-//!
-//! A frame under way is let finish when the view moves on, as a drag would
-//! otherwise show nothing until it stopped; one the visitor has left altogether,
-//! by a reset say, is given up.
+//! The viewer on a web page, where the main thread must never block. The GPU
+//! draws in pieces and CPU work runs on other threads; both are polled each frame.
 
 use std::time::Duration;
 
-use rsfractal_gpu::{FractalResources, FrameContent, wgpu};
-use rsfractal_mandelbrot::antialias::Refinement;
-use rsfractal_mandelbrot::cancel::{Cancel, Cancelled};
-use rsfractal_mandelbrot::mandelbrot::{Mandelbrot, PIXEL_CENTRE};
+use rsfractal_gpu::{FractalResources, wgpu};
+use rsfractal_mandelbrot::cancel::Cancelled;
+use rsfractal_mandelbrot::mandelbrot::Mandelbrot;
 
 use crate::flight::Step;
-use crate::viewer::{FrameKey, Screen, Viewer};
-use crate::work::{Spawn, Work, finished};
+use crate::viewer::{CpuFrame, Screen, Viewer};
+use crate::work::{self, Spawn, Work, finished};
 
-/// The largest frame the CPU anti-aliases on a page, in pixels: a little over
-/// 4K UHD. The sums take twelve bytes a pixel and the subframe four more, in a
-/// heap of a gigabyte; past this the frame stays plain rather than risk running
-/// out.
+/// A little over 4K: refining takes 16 bytes a pixel, and the wasm heap is at
+/// most 1 GiB.
 const MAX_REFINED_AREA: usize = 1 << 23;
 
-/// A viewer on a web page. Its panel is the viewer's own ([`Viewer::ui`]); its
-/// frames are drawn by [`Self::prepare`].
 pub struct Page {
     pub viewer: Viewer,
     step: Option<Work<Step>>,
     render: Option<Work<Render>>,
-    /// The frame a CPU render under way refines, if it draws a subframe: a
-    /// change of the view makes that worthless.
-    refines: Option<FrameKey>,
-    /// The CPU's frame on show, which its subframes are averaged into, or a
-    /// buffer to draw the next into.
-    pixels: Vec<u8>,
+    /// The render is a subframe, useless once the view changes.
+    refining: bool,
 }
 
-/// What a page shows its frames on.
 pub enum Canvas<'a> {
-    /// The browser's GPU: frames are drawn by [`crate::paint::FractalCallback`],
-    /// whose resources these are.
     Gpu(&'a wgpu::Device, &'a wgpu::Queue, &'a mut FractalResources),
-    /// No GPU: the CPU draws every frame, and egui shows it.
+    /// Without a GPU, egui shows the CPU's frames.
     Texture(&'a egui::Context),
 }
 
-/// A frame drawn by the CPU, or the next subframe of one. Cancelled, it is drawn
-/// part way, and only its buffers are of use.
 struct Render {
-    /// The view it is of, its reference found.
     view: Mandelbrot,
-    pixels: Vec<u8>,
-    refinement: Refinement,
+    frame: CpuFrame,
     samples: usize,
 }
 
 impl Page {
-    /// A page that runs its work by `spawn`, and draws by the CPU alone unless
-    /// it has a `gpu`.
     pub fn new(spawn: Spawn, gpu: bool) -> Self {
         let mut viewer = Viewer::default();
         viewer.spawn = spawn;
@@ -78,16 +48,12 @@ impl Page {
             viewer,
             step: None,
             render: None,
-            refines: None,
-            pixels: Vec::new(),
+            refining: false,
         }
     }
 
-    /// Prepares this frame of the fractal, after egui has applied this frame's
-    /// input, as [`Viewer::prepare_fractal`] does a window's: takes up what is
-    /// finished, and begins what is due, without waiting for either. How long
-    /// until the next frame is to look for what is still to come, if anything
-    /// is.
+    /// Call after egui has applied the frame's input. Never waits; returns how
+    /// soon to call again for work in progress.
     pub fn prepare(&mut self, mut canvas: Canvas) -> Option<Duration> {
         let left = std::mem::take(&mut self.viewer.left);
         if left {
@@ -95,71 +61,56 @@ impl Page {
         }
         self.viewer.take_reference();
         self.take_render(&mut canvas);
-        // A frame on its way to the GPU's screen.
         let drawing = matches!(&canvas, Canvas::Gpu(_, _, resources) if resources.needs_render);
-        // Once the frame of the step before has been drawn, so that each is.
+        // Wait for the last step's frame, so that every step is shown.
         if !drawing && self.render.is_none() {
             self.take_step();
         }
         let viewer = &mut self.viewer;
         if let (Some(flight), None) = (&viewer.flight, &self.step) {
             let (route, view) = (flight.route.clone(), viewer.mandelbrot.clone());
-            let cancel = Cancel::new();
-            let stop = cancel.clone();
-            self.step = Some(Work::start(viewer.spawn, cancel, move || Step::fly(route, view, &stop)));
+            self.step = Some(Work::start(viewer.spawn, move |stop| Step::fly(route, view, stop)));
         }
 
         if let (true, Canvas::Gpu(device, queue, resources)) = (viewer.gpu_rendering, &mut canvas) {
-            let subframe = matches!(
-                resources.frame.as_ref().map(|frame| &frame.content),
-                Some(FrameContent::Subframe { .. })
-            );
-            let moved = viewer.last_frame_key.as_ref() != Some(&viewer.keys(&viewer.mandelbrot, true).0);
-            if drawing && !left && !(subframe && moved) {
+            // Finish a frame even if the view has moved, or a drag would show nothing.
+            // A subframe isn't worth it.
+            let moved = || !viewer.escapes_shown(&viewer.keys(&viewer.mandelbrot, true).0);
+            if drawing && !left && !(viewer.subframes > 1 && moved()) {
                 return Some(Duration::ZERO);
             }
             viewer.update_reference_deferred();
             if resources.renderer.sync(device, queue, &viewer.mandelbrot) {
-                // A frame the CPU was drawing until now is the GPU's to draw.
-                if let Some(work) = self.render.take() {
-                    work.cancel.cancel();
-                }
-                let refining = viewer.prepare_frame(resources, true);
+                work::stop(&self.render);
+                self.render = None;
+                let refining = viewer.prepare_frame(resources);
                 return if refining || resources.needs_render {
                     Some(Duration::ZERO)
                 } else {
                     self.poll()
                 };
             }
-        } else if let Some(work) = viewer.reference_work.take() {
-            // The CPU's frames find the reference themselves.
-            work.cancel.cancel();
+        } else {
+            // CPU renders find their own reference.
+            work::stop(&viewer.reference_work);
+            viewer.reference_work = None;
         }
         self.render_ahead();
         self.poll()
     }
 
-    /// How long until a frame is to look for the work under way, if any is.
     fn poll(&self) -> Option<Duration> {
         let working = self.step.is_some() || self.render.is_some();
-        // As often as frames come: each step and render is a frame to show.
         working
             .then_some(Duration::ZERO)
             .or_else(|| self.viewer.reference_poll())
     }
 
-    /// Gives up what is being worked out and drawn of the view as it was.
     fn abandon(&self) {
-        for cancel in [
-            self.step.as_ref().map(|work| &work.cancel),
-            self.render.as_ref().map(|work| &work.cancel),
-        ] {
-            cancel.inspect(|cancel| cancel.cancel());
-        }
+        work::stop(&self.step);
+        work::stop(&self.render);
     }
 
-    /// Takes up the flight's step, once it is done, unless the flight has ended
-    /// meanwhile.
     fn take_step(&mut self) {
         let Some((cancel, step)) = finished(&mut self.step) else {
             return;
@@ -175,26 +126,26 @@ impl Page {
         }
     }
 
-    /// Shows the CPU's frame, once it is done.
     fn take_render(&mut self, canvas: &mut Canvas) {
-        let Some((cancel, render)) = finished(&mut self.render) else {
+        let Some((cancel, Render { view, frame, samples })) = finished(&mut self.render) else {
             return;
         };
         let viewer = &mut self.viewer;
-        self.refines = None;
-        (self.pixels, viewer.refinement) = (render.pixels, render.refinement);
+        self.refining = false;
+        viewer.cpu_frame = frame;
         if cancel.is_cancelled() {
-            // What was on show was drawn over: it is due again.
-            viewer.last_frame_key = None;
+            // The buffer on show was drawn over: force a redraw.
+            viewer.last_keys = None;
             return;
         }
-        let (key, colour_key) = viewer.keys(&render.view, false);
+        let keys = viewer.keys(&view, false);
+        let (size, pixels) = (keys.0.size, &viewer.cpu_frame.pixels);
         match canvas {
-            Canvas::Gpu(device, queue, resources) => resources.upload(device, queue, key.size, &self.pixels),
+            Canvas::Gpu(device, queue, resources) => resources.upload(device, queue, size, pixels),
             Canvas::Texture(ctx) => {
-                let size = [key.size.0 as usize, key.size.1 as usize];
-                // Opaque, so premultiplied as it is.
-                let image = egui::ColorImage::from_rgba_premultiplied(size, &self.pixels);
+                let size = [size.0 as usize, size.1 as usize];
+                // Opaque, so already premultiplied.
+                let image = egui::ColorImage::from_rgba_premultiplied(size, pixels);
                 match &mut viewer.screen {
                     Screen::Texture(Some(texture)) => texture.set(image, egui::TextureOptions::LINEAR),
                     screen => {
@@ -204,67 +155,42 @@ impl Page {
                 }
             }
         }
-        (viewer.last_frame_key, viewer.last_colour_key) = (Some(key), Some(colour_key));
-        viewer.subframes = render.samples;
-        if let Some(reference) = render.view.reference_update() {
+        (viewer.last_keys, viewer.subframes) = (Some(keys), samples);
+        if let Some(reference) = view.reference_update() {
             viewer.mandelbrot.adopt_reference(reference);
         }
     }
 
-    /// Begins the CPU's next frame, where the view has changed since the one on
-    /// show, or its next subframe, unless one is under way.
     fn render_ahead(&mut self) {
         let viewer = &mut self.viewer;
-        // Measured against the view as it is, for the key of its frame.
+        // Must come first: the frame's keys depend on it.
         viewer.mandelbrot.update_perturbation_state_deferred();
-        let (key, colour_key) = viewer.keys(&viewer.mandelbrot, false);
-        if let Some(work) = &self.render {
-            if self.refines.as_ref().is_some_and(|refined| *refined != key) {
-                work.cancel.cancel();
+        let keys = viewer.keys(&viewer.mandelbrot, false);
+        if self.render.is_some() {
+            if self.refining && !viewer.escapes_shown(&keys.0) {
+                work::stop(&self.render);
             }
             return;
         }
-        let current =
-            viewer.last_frame_key.as_ref() == Some(&key) && viewer.last_colour_key.as_ref() == Some(&colour_key);
         let refinable = viewer.mandelbrot.width * viewer.mandelbrot.height <= MAX_REFINED_AREA;
-        let subframe = match (current, refinable && viewer.wants_subframe()) {
-            (false, _) => None,
-            (true, true) => Some(viewer.subframes),
-            (true, false) => return,
+        let Some(samples) = viewer.due(&keys).filter(|&samples| samples == 1 || refinable) else {
+            return;
         };
-        let render = Render {
-            view: viewer.mandelbrot.clone(),
-            pixels: std::mem::take(&mut self.pixels),
-            refinement: std::mem::take(&mut viewer.refinement),
-            samples: subframe.unwrap_or(0) + 1,
-        };
-        self.refines = subframe.is_some().then_some(key);
-        self.render = Some(render.start(viewer.spawn));
-    }
-}
-
-impl Render {
-    /// Draws the frame, or the subframe that makes it `samples`, elsewhere.
-    fn start(mut self, spawn: Spawn) -> Work<Self> {
-        let cancel = Cancel::new();
-        let stop = cancel.clone();
-        Work::start(spawn, cancel, move || {
-            // Cancelled, the frame is not taken up.
-            let _ = self.draw(&stop);
-            self
-        })
-    }
-
-    fn draw(&mut self, stop: &Cancel) -> Result<(), Cancelled> {
-        if self.samples > 1 {
-            if self.samples == 2 {
-                self.refinement.restart();
-            }
-            return self.refinement.refine(&self.view, &mut self.pixels, Some(stop));
-        }
-        self.view.update_perturbation_state_cancellable(Some(stop))?;
-        self.pixels.resize(self.view.width * self.view.height * 4, 0);
-        self.view.render_cancellable(&mut self.pixels, PIXEL_CENTRE, Some(stop))
+        let mut view = viewer.mandelbrot.clone();
+        let mut frame = std::mem::take(&mut viewer.cpu_frame);
+        self.refining = samples > 1;
+        self.render = Some(Work::start(viewer.spawn, move |stop| {
+            let mut draw = || -> Result<(), Cancelled> {
+                // A subframe uses its frame's reference.
+                if samples == 1 {
+                    view.update_perturbation_state_cancellable(Some(stop))?;
+                }
+                frame.draw(&view, samples, Some(stop))
+            };
+            // `take_render` discards a cancelled frame.
+            let _ = draw();
+            Render { view, frame, samples }
+        }));
     }
 }
 
@@ -273,14 +199,13 @@ mod tests {
     use super::*;
     use crate::flight::Flight;
     use crate::work::thread;
-    use rsfractal_gpu::testing::{gpu, gpu_binding_at_most, in_the_bulb, seahorse};
+    use rsfractal_gpu::testing::{gpu, seahorse, small_gpu, unbindable};
     use rsfractal_gpu::{FRACTAL_FORMAT, MandelbrotRenderer, read_back};
     use rsfractal_mandelbrot::flight;
     use rsfractal_mandelbrot::histogram::HistogramMode;
     use rsfractal_mandelbrot::mandelbrot::{Coloring, Mapping};
     use std::time::Instant;
 
-    /// Seahorse Valley at `zoom`, small, on a page.
     fn page(zoom: f64, gpu: bool) -> Page {
         let mut page = Page::new(thread, gpu);
         page.viewer.mandelbrot = seahorse(zoom, 64, 48, 2000);
@@ -293,7 +218,6 @@ mod tests {
         START.get_or_init(Instant::now).elapsed().as_secs_f64() * 1e3
     }
 
-    /// What a page is shown by, on `gpu`.
     struct Browser {
         device: wgpu::Device,
         queue: wgpu::Queue,
@@ -301,8 +225,8 @@ mod tests {
     }
 
     impl Browser {
-        fn new((device, queue): (wgpu::Device, wgpu::Queue), page: &Page) -> Self {
-            let renderer = MandelbrotRenderer::new(&device, &queue, &page.viewer.mandelbrot, FRACTAL_FORMAT);
+        fn new((device, queue): (wgpu::Device, wgpu::Queue)) -> Self {
+            let renderer = MandelbrotRenderer::new(&device, &queue, FRACTAL_FORMAT);
             Self {
                 resources: FractalResources::in_pieces(renderer, clock),
                 device,
@@ -310,20 +234,17 @@ mod tests {
             }
         }
 
-        /// A frame of the page, as it draws one: the viewer's, then its
-        /// callback's. Whether it wants another.
+        /// Returns whether the page wants another.
         fn frame(&mut self, page: &mut Page) -> bool {
             page.viewer.tick(web_time::Instant::now());
             let next = page.prepare(Canvas::Gpu(&self.device, &self.queue, &mut self.resources));
             let mut encoder = self.device.create_command_encoder(&Default::default());
             self.resources.draw(&self.device, &self.queue, &mut encoder);
             self.queue.submit(std::iter::once(encoder.finish()));
-            // As the browser does between frames; nothing is waited for.
             self.device.poll(wgpu::PollType::Poll).unwrap();
             next.is_some() || self.resources.needs_render
         }
 
-        /// Frames until the viewer wants no more: what is then on show.
         fn rest(&mut self, page: &mut Page) -> Vec<u8> {
             let start = Instant::now();
             while self.frame(page) {
@@ -341,21 +262,17 @@ mod tests {
         }
     }
 
-    /// The view as it is, anti-aliased if it is to be, as the window draws it.
     fn wanted(page: &Page) -> Vec<u8> {
         let view = &page.viewer.mandelbrot;
         view.image(if view.antialiasing { view.samples } else { 1 })
     }
 
-    /// A page at rest shows the window's own image: shallow and deep, whose
-    /// reference is searched for meanwhile, plain and averaged, drawn by the GPU
-    /// or the CPU; and after each change, of the view or of its colours alone.
     #[test]
     fn a_page_comes_to_rest_on_the_windows_image() {
         for (zoom, by_gpu) in [(0.01, true), (1e-12, true), (0.01, false), (1e-12, false)] {
             let mut page = page(zoom, true);
             page.viewer.gpu_rendering = by_gpu;
-            let mut screen = Browser::new(gpu(), &page);
+            let mut screen = Browser::new(gpu());
             type Change = fn(&mut Viewer);
             let changes: [(&str, Change); 8] = [
                 ("nothing", |_| {}),
@@ -378,19 +295,16 @@ mod tests {
         }
     }
 
-    /// No frame of a page waits: with work under way that takes seconds, each is
-    /// over at once, and the frame before stays on show.
     #[test]
     fn no_frame_waits_for_the_work_under_way() {
         for by_gpu in [true, false] {
             let mut page = page(0.01, true);
             page.viewer.gpu_rendering = by_gpu;
-            let mut screen = Browser::new(gpu(), &page);
+            let mut screen = Browser::new(gpu());
             let before = screen.rest(&mut page);
-            // Deep, and at a budget whose search alone takes a while.
+            // The reference search alone takes a while here.
             let view = &mut page.viewer.mandelbrot;
             view.set_zoom(1e-30);
-            view.update_high_precision_position();
             view.max_iterations = 1 << 19;
             let mut longest = Duration::ZERO;
             for _ in 0..5 {
@@ -401,7 +315,6 @@ mod tests {
             }
             assert!(longest < Duration::from_millis(60), "{longest:?}");
             assert!(read_back(&screen.device, &screen.queue, screen.resources.shown().unwrap()) == before);
-            // Left altogether, it is not waited for either.
             page.viewer.show(Mandelbrot::default());
             page.viewer.mandelbrot.set_resolution(64, 48);
             page.viewer.mandelbrot.samples = 2;
@@ -411,15 +324,12 @@ mod tests {
         }
     }
 
-    /// The benchmark on a page flies the route it flies everywhere, its steps
-    /// taken off the page's thread and each of its frames drawn, by either
-    /// renderer; and a flight ended part way does not move the view after.
     #[test]
     fn the_flight_flies_its_route() {
         for by_gpu in [true, false] {
             let mut page = page(0.01, true);
             page.viewer.gpu_rendering = by_gpu;
-            let mut screen = Browser::new(gpu(), &page);
+            let mut screen = Browser::new(gpu());
             page.viewer.start_flight();
             let mut route = flight::Flight::new();
             let mut window = page.viewer.mandelbrot.clone();
@@ -441,11 +351,10 @@ mod tests {
         }
     }
 
-    /// A flight at its end stops flying.
     #[test]
     fn a_finished_flight_ends() {
         let mut page = page(0.01, true);
-        let mut screen = Browser::new(gpu(), &page);
+        let mut screen = Browser::new(gpu());
         page.viewer.flight = Some(Flight::ending());
         let start = Instant::now();
         while page.viewer.flight.is_some() {
@@ -454,25 +363,22 @@ mod tests {
         }
     }
 
-    /// A reference the GPU cannot bind is drawn by the CPU, on a page too.
     #[test]
     fn a_reference_the_gpu_cannot_bind_is_drawn_by_the_cpu() {
         let mut page = page(1e-9, true);
-        page.viewer.mandelbrot.max_iterations = 10_000;
-        page.viewer.mandelbrot = in_the_bulb(page.viewer.mandelbrot);
-        let mut screen = Browser::new(gpu_binding_at_most(128 << 10), &page);
+        page.viewer.mandelbrot = unbindable(1e-9, 64, 48);
+        page.viewer.mandelbrot.samples = 3;
+        let mut screen = Browser::new(small_gpu());
         let shown = screen.rest(&mut page);
-        assert!(screen.resources.frame.is_none(), "there is none of the GPU's");
+        assert!(!page.viewer.cpu_frame.pixels.is_empty());
         assert!(shown == wanted(&page));
     }
 
-    /// A change of renderer ends what was under way for the other, which would
-    /// only be drawn over.
     #[test]
     fn a_change_of_renderer_ends_the_others_work() {
         let mut page = page(1e-12, true);
         page.viewer.gpu_rendering = false;
-        let mut screen = Browser::new(gpu(), &page);
+        let mut screen = Browser::new(gpu());
         screen.frame(&mut page);
         assert!(page.render.is_some());
         page.viewer.gpu_rendering = true;
@@ -480,7 +386,7 @@ mod tests {
         assert!(page.render.is_none());
         assert!(screen.rest(&mut page) == wanted(&page));
 
-        // Out of its reference's reach, so that another is searched for.
+        // Out of the reference's reach, so a new search starts.
         page.viewer.mandelbrot.max_iterations *= 8;
         screen.frame(&mut page);
         assert!(page.viewer.reference_work.is_some());
@@ -490,8 +396,6 @@ mod tests {
         assert!(screen.rest(&mut page) == wanted(&page));
     }
 
-    /// Without a GPU the CPU's frames are egui's to show, and the panel offers no
-    /// GPU to draw on.
     #[test]
     fn a_page_without_a_gpu_shows_the_cpus_frames() {
         let mut page = page(0.01, false);
@@ -506,7 +410,10 @@ mod tests {
             panic!("the frame is in a texture");
         };
         assert_eq!(texture.resolution(), [64, 48]);
-        assert!(page.pixels == wanted(&page));
-        assert!(page.viewer.mandelbrot.image(1) != page.pixels, "averaged");
+        let shown = &page.viewer.cpu_frame.pixels;
+        assert!(
+            *shown == wanted(&page) && *shown != page.viewer.mandelbrot.image(1),
+            "averaged"
+        );
     }
 }

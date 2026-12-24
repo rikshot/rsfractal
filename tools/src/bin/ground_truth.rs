@@ -1,58 +1,41 @@
 use std::path::Path;
 
 use clap::Parser;
-use rayon::prelude::*;
-use rsfractal_mandelbrot::mandelbrot::Mandelbrot;
+use rsfractal_mandelbrot::mandelbrot::{EscapeFrame, NOT_ESCAPED};
+use rsfractal_mandelbrot::shading::Shading;
+use rsfractal_tools::state::SizedStates;
 use rsfractal_tools::timing::time;
 use rsfractal_tools::truth::{Errors, Escape, Truth, rendered, smooth};
 use rsfractal_tools::{png, state};
 
-/// Renders a saved state far more precisely than either renderer can, and
-/// measures how far the CPU render strays from it.
+/// Measures how far the CPU render's escape data is from a far more precise one.
 ///
-/// Every pixel is iterated in f64 around a reference 96 bits more precise than
-/// the zoom asks for, with no approximation (`rsfractal_tools::truth`).
+/// The `floor` row is the truth at the renderer's f32 pixel positions: a render
+/// with no more errors than that is as good as f32 allows. `band` and `>1e-3` are
+/// the pixels whose smoothed count is off by more than 0.1 and 1e-3.
 ///
-/// The comparison is between the escape data, not the colours: per pixel the
-/// iteration count, and the smoothed count the colour is read from. It is set
-/// against a floor — the same ground truth taken at the pixel positions as the
-/// renderer actually sees them, its f32 `δc` rather than the exact one. A pixel
-/// that changes between those two is beyond f32 to settle, so a renderer that
-/// gets no more pixels wrong than the floor does is as right as f32 can be.
-///
-/// Writes `gt_render.png` (the ground truth in the state's colours) and
-/// `gt_diff.png` (white where the CPU's smoothed count is off by more than a
-/// tenth, red where it calls the inside out or the outside in) into the
-/// state's directory. Compare a GPU render with `compare gt_render.png
-/// gpu_render.png` at the state's own size.
+/// Writes `gt_render.png` (the truth, coloured) and `gt_diff.png` (white: `band`
+/// errors; red: inside/outside wrong) next to the state.
 #[derive(Parser)]
 #[command(verbatim_doc_comment)]
 struct Args {
-    /// Draw at this size instead of the state's, keeping the zoom's width.
-    #[arg(long, value_name = "WxH", value_parser = state::parse_size)]
-    size: Option<(usize, usize)>,
-    /// Check the truth on N pixels spread over the frame, iterating each one's
-    /// own `c` from scratch in high precision, and report any whose escape
-    /// count differs.
+    /// Check the truth on N pixels by plain high-precision iteration.
     #[arg(long, value_name = "N", default_value_t = 0)]
     verify: usize,
-    /// Write the images to `DIR/<state>` rather than beside the state.
+    /// Write the images to `DIR/<state>` instead.
     #[arg(long, value_name = "DIR")]
     out: Option<String>,
-    /// Saved views: a `state.json`, or the directory holding one.
-    #[arg(required = true, value_name = "STATE")]
-    states: Vec<String>,
+    #[command(flatten)]
+    views: SizedStates,
 }
 
 fn main() {
     let options = Args::parse();
-    for state in &options.states {
-        let name = state::name(state);
+    for (state, (name, m)) in options.views.states.iter().zip(options.views.ready()) {
         let dir = match &options.out {
             Some(out) => Path::new(out).join(&name),
             None => state::path(state).parent().unwrap().to_path_buf(),
         };
-        let m = state::ready(state, options.size);
         let (width, height, max_iterations) = (m.width, m.height, m.max_iterations);
 
         let (ms, (truth, exact, floor)) = time(|| {
@@ -80,37 +63,44 @@ fn main() {
         }
 
         if options.verify > 0 {
-            let samples = truth.scatter(options.verify);
-            let wrong: Vec<String> = samples
-                .par_iter()
-                .filter_map(|&index| {
-                    let hp = truth.direct_hp(truth.exact(index), |_| ());
-                    let gt = exact[index];
-                    (hp.1 != gt.1 || (hp.1 < max_iterations && (smooth(hp) - smooth(gt)).abs() > 1e-6))
-                        .then(|| format!("pixel {index}: high precision {hp:?}, ground truth {gt:?}"))
-                })
-                .collect();
+            let checked = truth.verify(options.verify);
+            let differs = |&&(index, hp): &&(usize, Escape)| {
+                let gt = exact[index];
+                hp.1 != gt.1 || (hp.1 < max_iterations && (smooth(hp) - smooth(gt)).abs() > 1e-6)
+            };
+            let wrong: Vec<_> = checked.iter().filter(differs).collect();
             println!(
                 "  verified {} pixels in high precision: {} differ",
-                samples.len(),
+                checked.len(),
                 wrong.len()
             );
-            for line in wrong {
-                println!("    {line}");
+            for (index, hp) in wrong {
+                println!(
+                    "    pixel {index}: high precision {hp:?}, ground truth {:?}",
+                    exact[*index]
+                );
             }
         }
 
-        let lut = m.build_smooth_lut();
-        let shade = |&(norm, n): &Escape| {
+        // The truth has no stripes or slope.
+        let mut plain = m.clone();
+        (plain.stripes.enabled, plain.shading) = (false, Shading::default());
+        let escape = |&(norm, n): &Escape| {
             if n < max_iterations {
-                Mandelbrot::sample_lut(&lut, m.palette_position(norm as f32, n))
+                [n as u32, (norm as f32).to_bits()]
             } else {
-                [0, 0, 0, 0xFF]
+                [NOT_ESCAPED, 0]
             }
         };
-        let shaded: Vec<u8> = exact.iter().flat_map(shade).collect();
-        std::fs::create_dir_all(&dir).unwrap();
-        png::save(dir.join("gt_render.png"), width, height, &shaded);
+        let frame = EscapeFrame {
+            width,
+            height,
+            escape: exact.iter().map(escape).collect(),
+            extra: None,
+        };
+        let mut coloured = vec![0; exact.len() * 4];
+        plain.colour_escapes(&frame, &mut coloured);
+        png::save(dir.join("gt_render.png"), width, height, &coloured);
         let diff: Vec<u8> = cpu
             .iter()
             .zip(&exact)

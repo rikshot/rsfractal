@@ -4,17 +4,14 @@ use std::sync::{Arc, Weak};
 use std::time::Instant;
 
 use clap::{Parser, Subcommand};
-use rsfractal_mandelbrot::flight::Flight;
 use rsfractal_mandelbrot::mandelbrot::{Mandelbrot, Rendering};
 use rsfractal_mandelbrot::perturbation::{OrbitValue, complex_from_f64, required_precision_bits};
-use rsfractal_mandelbrot::vector::Vector;
-use rsfractal_tools::state;
+use rsfractal_tools::at_least_one;
+use rsfractal_tools::flight::fly;
+use rsfractal_tools::state::States;
 use rsfractal_tools::timing::{median, time};
 
-/// Heap use, measured by a counting global allocator: what is live, and the
-/// peak, over the operations that allocate in proportion to the iteration
-/// budget or the frame. Run it under `/usr/bin/time -l` for the process's RSS
-/// and footprint alongside.
+/// Measures heap use with a counting allocator. `/usr/bin/time -l` adds the RSS.
 #[derive(Parser)]
 #[command(verbatim_doc_comment)]
 struct Args {
@@ -24,38 +21,32 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Command {
-    /// One deep view whose reference never escapes, so its orbit and its table
-    /// are as long as the budget lets them be: the search's peak, what the orbit,
-    /// its table and its detail profile hold, and a CPU render's peak.
+    /// A deep view whose orbit and table are as long as the budget allows.
     #[command(allow_negative_numbers = true)]
     Orbit {
         #[arg(value_parser = count, default_value = "1e5")]
         max_iterations: usize,
         #[arg(default_value_t = 1e-30)]
         zoom: f64,
-        /// The centre: by default inside the main cardioid, off its own centre,
-        /// where every level of the table survives.
+        /// View centre; the default is inside the main cardioid.
         #[arg(default_value_t = -0.1)]
         re: f64,
         #[arg(default_value_t = 0.1)]
         im: f64,
     },
-    /// The benchmark flight as the GUI flies it, a 1280x720 window following the
-    /// steering view: the live heap, the peak since the last line and the
-    /// references alive.
+    /// The benchmark flight: live heap, peak since the last line, and reference
+    /// orbits alive.
     Flight {
         #[arg(value_parser = count, default_value = "1000")]
         frames: usize,
-        /// The frames from one line to the next.
-        #[arg(value_parser = count, default_value = "100")]
+        /// Frames between lines.
+        #[arg(value_parser = at_least_one(), default_value_t = 100)]
         every: usize,
     },
-    /// A CPU render of each saved state, with its perturbation update, and what
-    /// each holds at its peak.
+    /// A CPU render of each state, and the reference work before it.
     Render {
-        /// Saved views: a `state.json`, or the directory holding one.
-        #[arg(required = true, value_name = "STATE")]
-        states: Vec<String>,
+        #[command(flatten)]
+        states: States,
     },
     /// A Fast render of the default view.
     Fast {
@@ -64,7 +55,7 @@ enum Command {
     },
 }
 
-/// A count, which may be written as 1e6.
+/// Accepts 1e6 as well.
 fn count(value: &str) -> Result<usize, String> {
     match value.parse::<f64>() {
         Ok(n) if n >= 0.0 && n.fract() == 0.0 => Ok(n as usize),
@@ -116,24 +107,30 @@ fn live() -> usize {
     LIVE.load(Ordering::Relaxed)
 }
 
-/// Starts a new peak window at the current live size.
 fn reset_peak() {
     PEAK.store(live(), Ordering::Relaxed);
     CALLS.store(0, Ordering::Relaxed);
 }
 
-/// `f`'s result, the time it took, its peak heap above where it started, and
-/// how many allocations it made.
-fn measure<T>(f: impl FnOnce() -> T) -> (T, f64, f64, usize) {
+/// Sizes are in MiB, relative to the heap at the start.
+struct Measured {
+    ms: f64,
+    peak: f64,
+    held: f64,
+    calls: usize,
+}
+
+fn measure<T>(f: impl FnOnce() -> T) -> (T, Measured) {
     let base = live();
     reset_peak();
     let (ms, out) = time(f);
-    (
-        out,
+    let measured = Measured {
         ms,
-        (PEAK.load(Ordering::Relaxed) - base) as f64 / MB,
-        CALLS.load(Ordering::Relaxed),
-    )
+        peak: (PEAK.load(Ordering::Relaxed) - base) as f64 / MB,
+        held: (live() as f64 - base as f64) / MB,
+        calls: CALLS.load(Ordering::Relaxed),
+    };
+    (out, measured)
 }
 
 fn orbit(max_iterations: usize, zoom: f64, centre: (f64, f64)) {
@@ -142,67 +139,57 @@ fn orbit(max_iterations: usize, zoom: f64, centre: (f64, f64)) {
     m.rendering = Rendering::Smooth;
     m.max_iterations = max_iterations;
     m.set_zoom(zoom);
-    m.high_precision_position = Some(complex_from_f64(centre.0, centre.1, required_precision_bits(zoom)));
-    m.position = Vector::new(centre.0 as f32, centre.1 as f32);
+    m.set_centre(complex_from_f64(centre.0, centre.1, required_precision_bits(zoom)));
 
-    let before = live();
-    let ((), ms, peak, calls) = measure(|| m.update_perturbation_state());
+    let ((), update) = measure(|| m.update_perturbation_state());
     let orbit = m.active_orbit().expect("deep enough for perturbation").clone();
-    let held = (live() - before) as f64 / MB;
-    let values = (orbit.values.len() * size_of::<OrbitValue>()) as f64 / MB;
-    let table = (orbit.bla.coefficients().len() * 16 + orbit.bla.radii().len() * 4) as f64 / MB;
     println!(
-        "orbit {max_iterations} at {zoom:e}: length {}, {} levels; search+orbit {ms:.0} ms, peak {peak:.1} MiB in {calls} allocations; \
-         held {held:.1} MiB (values {values:.1}, table {table:.1})",
+        "orbit {max_iterations} at {zoom:e}: length {}, {} levels; search+orbit {:.0} ms, peak {:.1} MiB in {} allocations; \
+         held {:.1} MiB (values {:.1}, table {:.1})",
         orbit.values.len(),
         orbit.bla.levels(),
+        update.ms,
+        update.peak,
+        update.calls,
+        update.held,
+        size_of_val(&orbit.values[..]) as f64 / MB,
+        (size_of_val(orbit.bla.coefficients()) + size_of_val(orbit.bla.radii())) as f64 / MB,
     );
 
-    let before = live();
-    let (budget, ms, peak, _) = measure(|| m.suggested_max_iterations(640.0, None));
+    let (budget, profile) = measure(|| m.suggested_max_iterations(None));
     println!(
-        "  detail profile: {ms:.1} ms, peak {peak:.1} MiB, held {:.1} MiB (suggested budget {budget})",
-        (live() - before) as f64 / MB
+        "  detail profile: {:.1} ms, peak {:.1} MiB, held {:.1} MiB (suggested budget {budget})",
+        profile.ms, profile.peak, profile.held
     );
 
     let mut pixels = vec![0u8; m.width * m.height * 4];
-    let ((), ms, peak, calls) = measure(|| m.render(&mut pixels));
-    println!("  CPU render: {ms:.0} ms, peak {peak:.2} MiB in {calls} allocations");
-
-    // A view twice as wide rebuilds the table around the same values; the
-    // time is the median of nine such rebuilds.
-    drop(orbit);
-    let (mut times, mut peaks, mut held) = (Vec::new(), Vec::new(), 0.0);
-    for _ in 0..9 {
-        m.set_zoom(2.0 * m.zoom.x);
-        let before = live();
-        let ((), ms, peak, _) = measure(|| m.update_perturbation_state());
-        times.push(ms);
-        peaks.push(peak);
-        held = (live() as f64 - before as f64) / MB;
-    }
+    let ((), render) = measure(|| m.render(&mut pixels));
     println!(
-        "  table rebuild for a wider view: median {:.1} ms, peak {:.1} MiB, held {held:+.1} MiB",
-        median(times),
-        peaks.iter().copied().fold(0.0, f64::max),
+        "  CPU render: {:.0} ms, peak {:.2} MiB in {} allocations",
+        render.ms, render.peak, render.calls
+    );
+
+    drop(orbit);
+    let rebuilds = [(); 9].map(|()| {
+        m.set_zoom(2.0 * m.zoom.x);
+        measure(|| m.update_perturbation_state()).1
+    });
+    println!(
+        "  table rebuild for a wider view: median {:.1} ms, peak {:.1} MiB, held {:+.1} MiB",
+        median(rebuilds.iter().map(|r| r.ms).collect()),
+        rebuilds.iter().map(|r| r.peak).fold(0.0, f64::max),
+        rebuilds[8].held,
     );
 }
 
-/// The benchmark flight, as `flight_route` and the GUI fly it.
 fn flight(frames: usize, every: usize) {
-    let mut flight = Flight::new();
-    let mut window = Mandelbrot::default();
-    window.set_resolution(1280, 720);
-    // Every orbit's values seen, to count how many are still alive.
     let mut seen: Vec<Weak<Vec<OrbitValue>>> = Vec::new();
     let start = Instant::now();
     reset_peak();
     let mut max_peak = 0usize;
 
-    for frame in 1..=frames {
-        let alive = flight.advance(&mut window);
-        window.update_perturbation_state();
-        let steering = flight.steering();
+    fly(frames, (1280, 720), |frame, flight, window| {
+        let (frame, steering) = (frame + 1, flight.steering());
 
         for orbit in [steering.active_orbit(), window.active_orbit()].into_iter().flatten() {
             if !seen.iter().any(|w| Weak::as_ptr(w) == Arc::as_ptr(&orbit.values)) {
@@ -224,27 +211,24 @@ fn flight(frames: usize, every: usize) {
                 peak as f64 / MB,
                 seen.len(),
                 orbit_len(steering),
-                orbit_len(&window),
+                orbit_len(window),
             );
             reset_peak();
         }
-        if !alive {
-            break;
-        }
-    }
+    });
+    let max_peak = max_peak.max(PEAK.load(Ordering::Relaxed));
     println!("max peak {:.1} MiB", max_peak as f64 / MB);
 }
 
-fn render(state: &str) {
-    let mut m = state::load(state, None);
-    let ((), ms, peak, calls) = measure(|| m.update_perturbation_state());
-    let held = live() as f64 / MB;
+fn render(name: &str, mut m: Mandelbrot) {
+    let ((), update) = measure(|| m.update_perturbation_state());
+    let holding = live() as f64 / MB;
     let mut pixels = vec![0u8; m.width * m.height * 4];
-    let ((), render_ms, render_peak, render_calls) = measure(|| m.render(&mut pixels));
+    let ((), render) = measure(|| m.render(&mut pixels));
     println!(
-        "{}: perturbation update {ms:.0} ms, peak {peak:.2} MiB in {calls} allocations, holding {held:.2} MiB; \
-         render {render_ms:.0} ms, peak {render_peak:.2} MiB in {render_calls} allocations",
-        state::name(state),
+        "{name}: perturbation update {:.0} ms, peak {:.2} MiB in {} allocations, holding {holding:.2} MiB; \
+         render {:.0} ms, peak {:.2} MiB in {} allocations",
+        update.ms, update.peak, update.calls, render.ms, render.peak, render.calls,
     );
 }
 
@@ -254,8 +238,11 @@ fn fast(max_iterations: usize) {
     m.rendering = Rendering::Fast;
     m.max_iterations = max_iterations;
     let mut pixels = vec![0u8; m.width * m.height * 4];
-    let ((), ms, peak, calls) = measure(|| m.render(&mut pixels));
-    println!("fast render at {max_iterations}: {ms:.0} ms, peak {peak:.2} MiB in {calls} allocations");
+    let ((), render) = measure(|| m.render(&mut pixels));
+    println!(
+        "fast render at {max_iterations}: {:.0} ms, peak {:.2} MiB in {} allocations",
+        render.ms, render.peak, render.calls
+    );
 }
 
 fn main() {
@@ -267,7 +254,7 @@ fn main() {
             im,
         } => orbit(max_iterations, zoom, (re, im)),
         Command::Flight { frames, every } => flight(frames, every),
-        Command::Render { states } => states.iter().for_each(|state| render(state)),
+        Command::Render { states } => states.load().for_each(|(name, m)| render(&name, m)),
         Command::Fast { max_iterations } => fast(max_iterations),
     }
 }

@@ -1,13 +1,11 @@
 #!/usr/bin/env bash
-# Trunk's post-build hook: compressed copies of a release build's code, for a
-# server that sends them in place of the originals.
+# Trunk's post-build hook: compresses a release build's code.
 #
-# The options are set here rather than on the shebang line: Linux hands
-# everything after the interpreter to it as one argument, so `env` went
-# looking for a program called "bash -xue".
+# Not on the shebang line: Linux would pass "bash -euxo pipefail" as one argument.
 set -euxo pipefail
 
 if [ "${TRUNK_PROFILE:-}" = "release" ]; then
-    gzip --best --keep --force "$TRUNK_STAGING_DIR"/*{.js,.wasm}
-    brotli --best --keep --force "$TRUNK_STAGING_DIR"/*{.js,.wasm}
+    find "$TRUNK_STAGING_DIR" -type f \( -name '*.js' -o -name '*.wasm' \) \
+        -exec gzip --best --keep --force {} + \
+        -exec brotli --best --keep --force {} +
 fi

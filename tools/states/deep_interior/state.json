@@ -13,8 +13,6 @@
   "rendering": "Smooth",
   "bailout": 65536.0,
   "max_iterations": 3000,
-  "chunk_size": 256,
-  "period_length": 20,
   "coloring": "LCH",
   "exponent": 1.0,
   "selected_palette": 0,
