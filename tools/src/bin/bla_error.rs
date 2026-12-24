@@ -122,7 +122,7 @@ fn main() {
         };
         let values: Vec<[f64; 2]> = orbit.values.iter().map(|&v| unsplit(v)).collect();
         let basis = m.perturbation_basis();
-        let histograms = deltas(&m, basis)
+        let histograms = deltas(&m, &basis)
             .step_by(every)
             .fold(
                 || Recorder {

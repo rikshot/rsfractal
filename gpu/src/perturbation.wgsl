@@ -4,39 +4,9 @@
 // The correction to the reference orbit is delta = S * w, with S = 2^k and |w| near one,
 // because f32 has the precision for any depth but not the range.
 
-// Must match `PerturbationParams` in renderer.rs.
-struct PerturbationParams {
-    stripes: Stripes,
-    // Pixel to d0, which is dc over 2^scale_exponent.
-    d_step_x: vec2f,
-    d_step_y: vec2f,
-    d_origin: vec2f,
-    bailout: f32,
-    max_iterations: u32,
-    // The BLA table's levels and the size of the lowest; each is half the one below.
-    bla_levels: u32,
-    bla_level0: u32,
-    scale_exponent: i32,
-    distance_scale: i32,
-    distance_bias: f32,
-    // Where the first rows begin in la_starts.
-    la_words: u32,
-    // series.rs: each term's coefficient and the derivative's, over 2^skip_exponent.
-    skip: u32,
-    skip_exponent: i32,
-    series: array<vec4f, TERMS>,
-}
-
-@group(0) @binding(0)
-var<uniform> params: PerturbationParams;
-
 // (re_mantissa, re_exponent, im_mantissa, im_exponent).
 @group(0) @binding(1)
 var<storage, read> reference_orbit: array<vec4f>;
-
-// The same values as plain f32, zero below its range.
-@group(0) @binding(2)
-var<storage, read> reference: array<vec2f>;
 
 // (a_re, a_im, b_re, b_im), over 2^coefficient_exponent.
 @group(0) @binding(3)
@@ -90,17 +60,6 @@ override RUNS: bool;
 // Whether to detect pixels settling inside the set.
 override WATCHED: bool;
 
-const CEILING: i32 = 60;
-
-// WGSL leaves large exponents indeterminate, and the ceiling keeps a square finite.
-fn scale_by(v: f32, exponent: i32) -> f32 {
-    return ldexp(v, clamp(exponent, -149, CEILING));
-}
-
-fn scaled(v: vec2f, e: i32) -> vec2f {
-    return vec2f(scale_by(v.x, e), scale_by(v.y, e));
-}
-
 // Saturates the value, not the exponent: -k can be in the hundreds, and scale_by would then
 // reject valid runs.
 fn scaled_radius(word: u32, k: i32) -> f32 {
@@ -127,15 +86,8 @@ const CONTRACTION_START: u32 = 128u;
 // log2 of a zero derivative.
 const NO_PEAK: i32 = -536870912;
 
-// The scale for pinned corrections, the log2 |delta| to pin at, the least |w| to stay pinned,
-// and the largest bailout to pin under.
-const PINNED: i32 = -24;
-const PIN_BITS: i32 = -22;
-const PINNED_LEAST: f32 = 1.0;
-const PINNED_BAILOUT: f32 = 274877906944.0;
-
-fn outgrown(w_sq: f32, k: i32) -> bool {
-    return exponent_of(w_sq) - 1 + 2 * k >= 2 * PIN_BITS;
+fn outgrown(w_sq: f32, k: i32, pin_bits: i32) -> bool {
+    return exponent_of(w_sq) - 1 + 2 * k >= 2 * pin_bits;
 }
 
 // dc/S, S, and the size below which a step is redone.
@@ -430,15 +382,6 @@ fn stripe_pass(sums: StripeSum, m: u32, stride: u32, full: vec2f, w: vec2f, k: i
     return stripe_add(params.stripes, before, landed);
 }
 
-// (Z + z)*w + d, which is 2*Z*delta + delta^2 + dc over S.
-fn exact_step(reference_z: vec2f, z: vec2f, w: vec2f, d: vec2f) -> vec2f {
-    let t = reference_z + z;
-    return vec2f(
-        fma(t.x, w.x, fma(-t.y, w.y, d.x)),
-        fma(t.x, w.y, fma(t.y, w.x, d.y)),
-    );
-}
-
 // a*w + b*d, over 2^coefficient_exponent(entry).
 fn run(entry: u32, w: vec2f, d: vec2f) -> vec2f {
     let c = bla_coefficients[entry];
@@ -453,21 +396,6 @@ fn run(entry: u32, w: vec2f, d: vec2f) -> vec2f {
 const PASSES: u32 = 256u;
 const TABLE_PASSES: u32 = 512u;
 
-// `Series::horner`: the correction over d, and the derivative.
-fn series(d: vec2f) -> vec4f {
-    var q = params.series[TERMS - 1u];
-    for (var i = 2u; i <= TERMS; i++) {
-        let c = params.series[TERMS - i];
-        q = vec4f(
-            fma(d.x, q.x, fma(-d.y, q.y, c.x)),
-            fma(d.x, q.y, fma(d.y, q.x, c.y)),
-            fma(d.x, q.z, fma(-d.y, q.w, c.z)),
-            fma(d.x, q.w, fma(d.y, q.z, c.w)),
-        );
-    }
-    return q;
-}
-
 // No cardioid test: the view centre is too imprecise in f32.
 @compute @workgroup_size(WORKGROUP)
 fn iterate() {
@@ -478,6 +406,9 @@ fn iterate() {
     let one_s_sq = one_s * one_s;
     let one_s_inverse = ldexp(1.0, -one_k);
     let pins = params.bailout <= PINNED_BAILOUT;
+    let alone = !ROWS && params.bla_levels == 0u;
+    let pin_bits = select(PIN_BITS, PIN_BITS_ALONE, alone);
+    let pinned_least = select(PINNED_LEAST, PINNED_LEAST_ALONE, alone);
     let orbit_len = arrayLength(&reference_orbit);
     // A rebase needs Z_1.
     let cap = select(params.max_iterations, 0u, orbit_len < 2u);
@@ -542,18 +473,19 @@ fn iterate() {
             done = false;
             pinned = FIXED_SCALE;
             armed = true;
-            if params.skip > 0u {
-                let start = series(d0);
-                w = cmul(d0, start.xy);
-                k = params.skip_exponent;
-                m = params.skip;
-                n = params.skip;
+            let start = start_of(at);
+            // Stripe sums need every iteration.
+            if !STRIPED && start.n > 0u {
+                w = start.w;
+                k = start.k;
+                m = start.m;
+                n = start.n;
                 z = reference[m];
                 if FIXED_SCALE {
                     w = scaled(w, k - k_start);
                     k = k_start;
                 } else {
-                    if pins && outgrown(norm_sq(w), k) {
+                    if pins && outgrown(norm_sq(w), k, pin_bits) {
                         w = scaled(w, k - PINNED);
                         k = PINNED;
                         pinned = true;
@@ -562,8 +494,8 @@ fn iterate() {
                 }
                 full = fma(vec2f(at_k.s), w, z);
                 if SHADED {
-                    let e = params.skip_exponent - k0;
-                    dz = dz_normalise(Dzdc(start.zw, e, dz_unit(e)));
+                    let e = start.k - k0;
+                    dz = dz_normalise(Dzdc(start.slope, e, dz_unit(e)));
                 }
                 if WATCHED {
                     watch.next = max(CONTRACTION_START, 2u << firstLeadingBit(n));
@@ -597,7 +529,7 @@ fn iterate() {
             } else {
                 next = exact_step(z, full, w, at_k.d);
             }
-            if !FIXED_SCALE && chebyshev(next) < PINNED_LEAST {
+            if !FIXED_SCALE && chebyshev(next) < pinned_least {
                 // Unpin, and redo this step in the table loop.
                 pinned = false;
                 at_k.tiny = OUT_OF_RANGE;
@@ -649,7 +581,7 @@ fn iterate() {
                 m = 0u;
                 armed = true;
                 z = vec2f(0.0, 0.0);
-                if !FIXED_SCALE && norm_sq(w) < PINNED_LEAST {
+                if !FIXED_SCALE && norm_sq(w) < pinned_least * pinned_least {
                     break;
                 }
             }
@@ -662,7 +594,7 @@ fn iterate() {
                 z = vec2f(0.0, 0.0);
             }
             let mag_sq = norm_sq(w);
-            if !FIXED_SCALE && m == 0u && mag_sq < PINNED_LEAST {
+            if !FIXED_SCALE && m == 0u && mag_sq < pinned_least * pinned_least {
                 // Small enough for the table again.
                 let shift = select(clamp(exponent_of(mag_sq) >> 1u, -CEILING, CEILING), 0, mag_sq < 1.17549435e-38);
                 w = scaled(w, -shift);
@@ -788,7 +720,7 @@ fn iterate() {
             // Bring |w| back near one, or pin it.
             let mag_sq = norm_sq(w);
             let drifted = mag_sq > 1e12 || (mag_sq < 1e-12 && mag_sq > 0.0);
-            let pin = pins && outgrown(mag_sq, k);
+            let pin = pins && outgrown(mag_sq, k, pin_bits);
             if drifted || pin {
                 // Brings |w|^2 into [1/2, 2), within what scale_by can apply so that w and k
                 // change together.

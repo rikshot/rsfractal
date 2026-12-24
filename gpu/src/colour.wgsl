@@ -166,9 +166,17 @@ var escapes: texture_2d<u32>;
 @group(0) @binding(4)
 var extras: texture_2d<u32>;
 
+// The column of a lattice nearest to each x, then the row nearest to each y. Starts with
+// NO_LATTICE if the planes hold a point per pixel.
+@group(0) @binding(6)
+var<storage, read> screen: array<u32>;
+
 @fragment
 fn fs_colour(@builtin(position) position: vec4f) -> @location(0) vec4f {
-    let pixel = vec2u(position.xy);
+    var pixel = vec2u(position.xy);
+    if screen[0] != NO_LATTICE {
+        pixel = vec2u(screen[pixel.x], screen[textureDimensions(escapes).x + pixel.y]);
+    }
     let escape = textureLoad(escapes, pixel, 0).xy;
     if escape.x == NOT_ESCAPED {
         return vec4f(0.0, 0.0, 0.0, 1.0);

@@ -15,9 +15,23 @@ struct Region {
 @group(2) @binding(0)
 var<uniform> region: Region;
 
-// Must be zeroed before each pass.
+// Whether to iterate the points listed by carry.wgsl, not a region's pixels.
+override LISTED: bool;
+
+// Whether to iterate only the pixels that alone.wgsl left out.
+override STRAYS: bool;
+
+struct Work {
+    // Must be zeroed before each pass.
+    taken: atomic<u32>,
+    listed: atomic<u32>,
+    strays: atomic<u32>,
+    // x in the low half, y in the high. The strays are listed from the end.
+    pixels: array<u32>,
+}
+
 @group(2) @binding(1)
-var<storage, read_write> taken: atomic<u32>;
+var<storage, read_write> work: Work;
 
 @group(2) @binding(2)
 var escapes_out: texture_storage_2d<rg32uint, write>;
@@ -26,29 +40,55 @@ var escapes_out: texture_storage_2d<rg32uint, write>;
 @group(2) @binding(3)
 var extra_out: texture_storage_2d<rgba32uint, write>;
 
+// The position of each of a lattice's columns, then rows, if LISTED.
+@group(2) @binding(4)
+var<uniform> lines: array<vec4f, 4096>;
+
 // Indices go through 8x8 tiles so that a group starts on neighbours. They end at
 // region_pixels(); those in partial tiles can fall outside the region (in_region).
 fn take_pixel() -> u32 {
-    return atomicAdd(&taken, 1u);
+    return atomicAdd(&work.taken, 1u);
 }
 
 fn region_pixels() -> u32 {
+    if STRAYS {
+        return atomicLoad(&work.strays);
+    }
+    if LISTED {
+        return atomicLoad(&work.listed);
+    }
     let tiles = (region.size + 7u) / 8u;
     return 64u * tiles.x * tiles.y;
 }
 
 fn pixel_at(index: u32) -> vec2u {
+    if STRAYS || LISTED {
+        let pixel = work.pixels[select(index, arrayLength(&work.pixels) - 1u - index, STRAYS)];
+        return vec2u(pixel & 0xffffu, pixel >> 16u);
+    }
     let across = (region.size.x + 7u) / 8u;
     let tile = index / 64u;
     let within = index % 64u;
     return region.origin + 8u * vec2u(tile % across, tile / across) + vec2u(within % 8u, within / 8u);
 }
 
+fn stray(pixel: vec2u) {
+    let last = arrayLength(&work.pixels) - 1u;
+    work.pixels[last - atomicAdd(&work.strays, 1u)] = pixel.x | (pixel.y << 16u);
+}
+
 fn in_region(pixel: vec2u) -> bool {
     return all(pixel - region.origin < region.size);
 }
 
+fn line_at(line: u32) -> f32 {
+    return lines[line / 4u][line % 4u];
+}
+
 fn centre_of(pixel: vec2u) -> vec2f {
+    if LISTED {
+        return vec2f(line_at(pixel.x), line_at(region.size.x + pixel.y));
+    }
     return vec2f(pixel) + 0.5;
 }
 
@@ -78,6 +118,9 @@ fn keep(
             extra.z = plane_bits(normal.x);
             extra.w = plane_bits(normal.y);
         }
+    } else if LISTED {
+        // How far it was tested. A point that stopped early is inside for good.
+        escape.y = select(0xffffffffu, iterations, iterations >= params.max_iterations);
     }
     textureStore(escapes_out, pixel, vec4u(escape, 0u, 0u));
     if SHADED || STRIPED {

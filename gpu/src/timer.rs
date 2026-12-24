@@ -1,5 +1,6 @@
 //! Times GPU passes with timestamp queries.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -88,6 +89,114 @@ impl GpuTimer {
         Some(Duration::from_nanos(
             (ticks[1].saturating_sub(ticks[0]) as f64 * self.period) as u64,
         ))
+    }
+}
+
+/// Times one compute pass per frame without waiting for the GPU. Results come a few frames late.
+pub(crate) struct Pace {
+    slots: [Slot; 4],
+    period: f64,
+    next: usize,
+}
+
+struct Slot {
+    queries: wgpu::QuerySet,
+    resolved: wgpu::Buffer,
+    readback: wgpu::Buffer,
+    stage: Stage,
+    points: usize,
+    mapped: Arc<AtomicBool>,
+}
+
+/// Each step but the last needs the one before to have been submitted.
+#[derive(Clone, Copy, PartialEq)]
+enum Stage {
+    Idle,
+    Timed,
+    Resolved,
+    Mapping,
+}
+
+impl Pace {
+    pub(crate) fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Self> {
+        if !device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+            return None;
+        }
+        let slots = [(); 4].map(|()| {
+            let GpuTimer {
+                queries,
+                resolved,
+                readback,
+                ..
+            } = GpuTimer::new(device, queue).expect("the feature is there");
+            Slot {
+                queries,
+                resolved,
+                readback,
+                stage: Stage::Idle,
+                points: 0,
+                mapped: Arc::default(),
+            }
+        });
+        Some(Self {
+            slots,
+            period: queue.get_timestamp_period() as f64,
+            next: 0,
+        })
+    }
+
+    /// Call once per frame, before [`Self::times`]. Returns the latest result, in milliseconds, and
+    /// the points it was for.
+    pub(crate) fn advance(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+    ) -> Option<(f64, usize)> {
+        let _ = device.poll(wgpu::PollType::Poll);
+        let mut latest = None;
+        for slot in &mut self.slots {
+            slot.stage = match slot.stage {
+                Stage::Idle => Stage::Idle,
+                Stage::Timed => {
+                    encoder.resolve_query_set(&slot.queries, 0..2, &slot.resolved, 0);
+                    encoder.copy_buffer_to_buffer(&slot.resolved, 0, &slot.readback, 0, slot.resolved.size());
+                    Stage::Resolved
+                }
+                Stage::Resolved => {
+                    let mapped = Arc::clone(&slot.mapped);
+                    slot.readback
+                        .slice(..)
+                        .map_async(wgpu::MapMode::Read, move |_| mapped.store(true, Ordering::Release));
+                    Stage::Mapping
+                }
+                Stage::Mapping if slot.mapped.swap(false, Ordering::Acquire) => {
+                    if let Ok(bytes) = slot.readback.slice(..).get_mapped_range() {
+                        let [start, end]: [u64; 2] = bytemuck::pod_read_unaligned(&bytes);
+                        let ms = end.saturating_sub(start) as f64 * self.period / 1e6;
+                        latest = Some((ms, slot.points));
+                    }
+                    slot.readback.unmap();
+                    Stage::Idle
+                }
+                Stage::Mapping => Stage::Mapping,
+            };
+        }
+        latest
+    }
+
+    /// Times a pass that iterates `points`. `None` if the GPU is far behind.
+    pub(crate) fn times(&mut self, points: usize) -> Option<wgpu::ComputePassTimestampWrites<'_>> {
+        let slot = &mut self.slots[self.next];
+        if slot.stage != Stage::Idle {
+            return None;
+        }
+        self.next = (self.next + 1) % 4;
+        (slot.stage, slot.points) = (Stage::Timed, points);
+        Some(wgpu::ComputePassTimestampWrites {
+            query_set: &slot.queries,
+            beginning_of_pass_write_index: Some(0),
+            end_of_pass_write_index: Some(1),
+        })
     }
 }
 

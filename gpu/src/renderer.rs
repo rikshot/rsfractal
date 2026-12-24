@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError, Weak};
 #[cfg(not(target_arch = "wasm32"))]
 use std::thread::JoinHandle;
 
@@ -9,15 +9,17 @@ use rsfractal_mandelbrot::la::PackedRow;
 use rsfractal_mandelbrot::mandelbrot::{
     COLORING_LUT_SIZE, LutKey, Mandelbrot, Mapping, NOT_ESCAPED, SRGB_ENCODE_SIZE, srgb_encode_table,
 };
-use rsfractal_mandelbrot::perturbation::{BlaTable, OrbitValue, ReferenceOrbit, fixed_scale};
-use rsfractal_mandelbrot::series::TERMS;
+use rsfractal_mandelbrot::perturbation::{BlaTable, OrbitValue, PINNED_BAILOUT, ReferenceOrbit, fixed_scale};
+use rsfractal_mandelbrot::series::{Starts, TERMS, TILE};
 use rsfractal_mandelbrot::shading::ShadingParams;
 use rsfractal_mandelbrot::stripes::{STRIPE_RUNS, StripeTable};
 
-use crate::timer::GpuTimer;
+use crate::timer::{GpuTimer, Pace};
 
+mod lattice;
 mod pieces;
 
+use lattice::{Lattice, MOST_LINES, Moving, NO_LATTICE};
 use pieces::Pieces;
 
 /// Not an sRGB format: the shaders encode with the CPU's own table, because the
@@ -101,10 +103,7 @@ struct PerturbationParams {
     distance: [u32; 2],
     /// Where the first rows begin in the packed LA starts.
     la_words: u32,
-    /// Iterations that the series skips; zero for none.
-    skip: u32,
-    skip_exponent: i32,
-    series: [[f32; 4]; TERMS],
+    padding: [u32; 2],
 }
 
 /// Must match `Colour` in `colour.wgsl`.
@@ -182,10 +181,7 @@ const _: () = {
     assert!(offset_of!(PerturbationParams, scale_exponent) == 56);
     assert!(offset_of!(PerturbationParams, distance) == 60);
     assert!(offset_of!(PerturbationParams, la_words) == 68);
-    assert!(offset_of!(PerturbationParams, skip) == 72);
-    assert!(offset_of!(PerturbationParams, skip_exponent) == 76);
-    assert!(offset_of!(PerturbationParams, series) == 80);
-    assert!(size_of::<PerturbationParams>() == 80 + 16 * TERMS);
+    assert!(size_of::<PerturbationParams>() == 80);
 
     assert!(offset_of!(ColourUniforms, shading) == 16);
     assert!(size_of::<ColourUniforms>() == 48);
@@ -221,9 +217,7 @@ impl PerturbationParams {
             scale_exponent: basis.scale_exponent,
             distance: distance_of(mandelbrot),
             la_words: mandelbrot.linear_table().map_or(0, |table| table.starts.words() as u32),
-            skip: basis.start.map_or(0, |start| start.skip as u32),
-            skip_exponent: basis.start.map_or(0, |start| start.exponent),
-            series: basis.start.map_or([[0.0; 4]; TERMS], |start| start.terms),
+            padding: [0; 2],
         }
     }
 }
@@ -244,6 +238,8 @@ pub struct Uniforms {
     /// without their address being reused.
     values: Weak<Vec<OrbitValue>>,
     table: Weak<BlaTable>,
+    /// Follows from the rest, so it isn't compared.
+    starts: Option<Arc<Starts>>,
 }
 
 impl Uniforms {
@@ -259,6 +255,7 @@ impl Uniforms {
             },
             values: orbit.map_or_else(Weak::new, |orbit| Arc::downgrade(&orbit.values)),
             table: tabled.map_or_else(Weak::new, |orbit| Arc::downgrade(&orbit.bla)),
+            starts: orbit.and_then(|_| mandelbrot.jittered_perturbation_basis(jitter).starts),
         }
     }
 
@@ -269,7 +266,6 @@ impl Uniforms {
         }
     }
 
-    #[cfg(any(test, feature = "testing"))]
     pub fn perturbed(&self) -> bool {
         matches!(self.params, LoopParams::Perturbation(_))
     }
@@ -302,6 +298,10 @@ struct Variant {
     path: Loop,
     shaded: bool,
     striped: bool,
+    /// Iterates a list of points, for a [`Lattice`].
+    listed: bool,
+    /// Iterates only what [`Scale::Alone`] left out.
+    strays: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -325,6 +325,9 @@ enum Scale {
     },
     /// Like `Moving { scaled: true }`, but also takes rows of the LA table.
     Rows,
+    /// For a view without a table: a faster shader, `alone.wgsl`, that leaves a few pixels to
+    /// `Moving`.
+    Alone,
     /// `S` never changes: only valid where [`fixed_scale`] says so.
     Fixed {
         /// The table has runs to look up.
@@ -341,6 +344,8 @@ impl Variant {
                     let scaled = orbit.bla.scaled();
                     if mandelbrot.linear_table().is_some() {
                         Scale::Rows
+                    } else if alone(mandelbrot, orbit) {
+                        Scale::Alone
                     } else if !scaled && fixed_scale(mandelbrot.scale_exponent(), mandelbrot.bailout) {
                         Scale::Fixed {
                             tabled: orbit.bla.levels() > 0,
@@ -352,6 +357,8 @@ impl Variant {
             }),
             shaded: mandelbrot.shading.active(),
             striped: mandelbrot.stripes.enabled,
+            listed: false,
+            strays: false,
         }
     }
 
@@ -367,27 +374,71 @@ impl Variant {
             Loop::Direct,
             perturbed(true, untabled),
             perturbed(true, tabled),
-            perturbed(false, scaled),
+            perturbed(false, Scale::Alone),
             perturbed(false, plain),
+            perturbed(false, scaled),
             perturbed(false, Scale::Rows),
             perturbed(true, scaled),
             perturbed(true, plain),
             perturbed(true, Scale::Rows),
         ];
-        [(false, false), (true, false), (false, true), (true, true)]
-            .into_iter()
-            .flat_map(move |(shaded, striped)| paths.map(|path| Self { path, shaded, striped }))
-            // Striped frames don't use LA rows.
-            .filter(|variant| !(variant.striped && matches!(variant.path, Loop::Perturbed { scale: Scale::Rows, .. })))
+        // Moving views with shading or stripes build their pipelines when they need them.
+        [
+            (false, false, false),
+            (false, false, true),
+            (true, false, false),
+            (false, true, false),
+            (true, true, false),
+        ]
+        .into_iter()
+        .flat_map(move |(shaded, striped, listed)| {
+            paths.map(|path| Self {
+                path,
+                shaded,
+                striped,
+                listed,
+                strays: false,
+            })
+        })
+        // Striped frames don't use LA rows.
+        .filter(|variant| {
+            let skips = |scale| matches!(scale, Scale::Rows | Scale::Alone);
+            !(variant.striped && matches!(variant.path, Loop::Perturbed { scale, .. } if skips(scale)))
+        })
+        .flat_map(|variant| [Some(variant), variant.for_strays()].into_iter().flatten())
     }
 
     fn extra(&self) -> bool {
         self.shaded || self.striped
     }
 
+    /// The variant that draws the pixels this one leaves out, if it leaves any.
+    fn for_strays(&self) -> Option<Self> {
+        let Loop::Perturbed {
+            interior,
+            scale: Scale::Alone,
+        } = self.path
+        else {
+            return None;
+        };
+        let scale = Scale::Moving { scaled: false };
+        Some(Self {
+            path: Loop::Perturbed { interior, scale },
+            strays: true,
+            ..*self
+        })
+    }
+
     fn constants(&self) -> Vec<(&'static str, f64)> {
-        let mut constants = vec![("SHADED", self.shaded), ("STRIPED", self.striped)];
-        if let Loop::Perturbed { interior, scale } = self.path {
+        let mut constants = vec![
+            ("SHADED", self.shaded),
+            ("STRIPED", self.striped),
+            ("LISTED", self.listed),
+            ("STRAYS", self.strays),
+        ];
+        if let Loop::Perturbed { interior, scale } = self.path
+            && scale != Scale::Alone
+        {
             constants.extend([
                 ("WATCHED", interior),
                 (
@@ -404,6 +455,17 @@ impl Variant {
             .map(|(name, on)| (name, on as u8 as f64))
             .collect()
     }
+}
+
+/// Whether [`Scale::Alone`] can draw a view.
+fn alone(mandelbrot: &Mandelbrot, orbit: &ReferenceOrbit) -> bool {
+    // Without a head start its pixels would all begin too small.
+    let starts = || mandelbrot.perturbation_basis().starts.is_some();
+    orbit.bla.levels() == 0
+        && !orbit.watches_interior()
+        && !mandelbrot.stripes.enabled
+        && mandelbrot.bailout <= PINNED_BAILOUT
+        && starts()
 }
 
 fn fullscreen_pipeline(
@@ -470,6 +532,7 @@ static SHARED: LazyLock<String> = LazyLock::new(|| {
         ("WORKGROUP", WORKGROUP),
         ("COUNT_TILE", COUNT_TILE),
         ("NOT_ESCAPED", NOT_ESCAPED),
+        ("NO_LATTICE", NO_LATTICE),
         ("TERMS", TERMS as u32),
         ("STRIPE_RUNS", STRIPE_RUNS as u32),
         ("BINS", BINS as u32),
@@ -483,9 +546,13 @@ static SHARED: LazyLock<String> = LazyLock::new(|| {
     ]
     .map(|(name, value)| format!("const {name}: u32 = {value}u;\n"))
     .concat()
+        + &format!("const TILE: f32 = {TILE}.0;\n")
 });
 
 macro_rules! shader_source {
+    ($file:literal) => {
+        shader_source!(; $file)
+    };
     ($($shared:literal),*; $file:literal) => {
         wgpu::ShaderModuleDescriptor {
             label: Some($file),
@@ -547,6 +614,9 @@ struct Region {
 }
 
 pub(crate) const WORKGROUP: u32 = 64;
+
+/// The counters of `Work` in `pixels.wgsl`, in bytes.
+const WORK_HEADER: u64 = 12;
 
 /// Histogram workgroups count squares with this many pixels a side.
 const COUNT_TILE: u32 = 16;
@@ -660,7 +730,18 @@ pub struct MandelbrotRenderer {
     bind_group: wgpu::BindGroup,
     perturbation_params_buffer: wgpu::Buffer,
     region: wgpu::Buffer,
-    taken: wgpu::Buffer,
+    /// The last view's head starts.
+    starts: Mutex<Option<(Weak<Starts>, wgpu::BindGroup)>>,
+    /// One tile without any.
+    no_starts: wgpu::BindGroup,
+    /// Positions of a lattice's lines.
+    lines: wgpu::Buffer,
+    /// Says that the planes hold a point per pixel.
+    no_lattice: wgpu::Buffer,
+    lattice: Option<Lattice>,
+    /// Times the exact frames of a window.
+    pace: Option<Pace>,
+    exact_ms: f64,
     perturbation: Option<PerturbationBuffers>,
     /// Bound while stripes are off, because the shader always declares the table.
     no_stripes: wgpu::BindGroup,
@@ -701,6 +782,8 @@ pub struct Planes {
     colour_bind_group: wgpu::BindGroup,
     histogram_bind_group: wgpu::BindGroup,
     work_bind_group: wgpu::BindGroup,
+    /// `Work` in `pixels.wgsl`.
+    work: wgpu::Buffer,
 }
 
 /// `histogram.wgsl` counts the escapes into bins. The CPU reads them back and
@@ -867,6 +950,11 @@ impl Histogram {
 }
 
 impl Planes {
+    fn has_room_for_strays(&self) -> bool {
+        let (width, height) = self.size();
+        self.work.size() >= WORK_HEADER + 4 * width as u64 * height as u64
+    }
+
     fn size(&self) -> (u32, u32) {
         texture_size(&self.escape)
     }
@@ -885,13 +973,16 @@ pub struct Accumulation {
 /// Built on first use, or by [`MandelbrotRenderer::precompile`].
 struct Pipelines {
     device: wgpu::Device,
-    /// Indexed by perturbed.
-    modules: [OnceLock<wgpu::ShaderModule>; 2],
+    /// For `mandelbrot.wgsl`, `perturbation.wgsl` and `alone.wgsl`.
+    modules: [OnceLock<wgpu::ShaderModule>; 3],
     direct_layout: wgpu::BindGroupLayout,
     perturbation_layout: wgpu::BindGroupLayout,
     stripe_layout: wgpu::BindGroupLayout,
+    starts_layout: wgpu::BindGroupLayout,
     work_layout: wgpu::BindGroupLayout,
     built: Mutex<HashMap<Variant, wgpu::ComputePipeline>>,
+    carry_layout: wgpu::BindGroupLayout,
+    carry: OnceLock<wgpu::ComputePipeline>,
     count_layout: wgpu::BindGroupLayout,
     count: OnceLock<[wgpu::ComputePipeline; 2]>,
     average_layout: wgpu::BindGroupLayout,
@@ -917,18 +1008,29 @@ impl Pipelines {
                 STORAGE,
             ]),
             stripe_layout: layout(&[STORAGE]),
+            starts_layout: layout(&[PLANE]),
             work_layout: layout(&[
                 uniform::<Region>(),
                 WRITABLE,
                 plane_out(ESCAPE_FORMAT),
                 plane_out(EXTRA_FORMAT),
+                uniform::<[f32; MOST_LINES]>(),
             ]),
+            carry_layout: layout(&lattice::carry_layout()),
+            carry: OnceLock::new(),
             built: Default::default(),
             count_layout: layout(&[PLANE, WRITABLE]),
             count: OnceLock::new(),
             average_layout,
             average: OnceLock::new(),
         }
+    }
+
+    fn carry(&self) -> &wgpu::ComputePipeline {
+        self.carry.get_or_init(|| {
+            let module = self.device.create_shader_module(shader_source!("carry.wgsl"));
+            compute_pipeline(&self.device, &module, "carry_over", &[Some(&self.carry_layout)], &[])
+        })
     }
 
     fn count(&self) -> &[wgpu::ComputePipeline; 2] {
@@ -965,10 +1067,20 @@ impl Pipelines {
 
     fn build(&self, variant: Variant) -> wgpu::ComputePipeline {
         let perturbed = variant.path != Loop::Direct;
-        let module = self.modules[perturbed as usize].get_or_init(|| {
-            let source = match perturbed {
-                false => shader_source!("common.wgsl", "pixels.wgsl"; "mandelbrot.wgsl"),
-                true => shader_source!("common.wgsl", "pixels.wgsl"; "perturbation.wgsl"),
+        let alone = matches!(
+            variant.path,
+            Loop::Perturbed {
+                scale: Scale::Alone,
+                ..
+            }
+        );
+        let module = self.modules[perturbed as usize + alone as usize].get_or_init(|| {
+            let source = if alone {
+                shader_source!("common.wgsl", "pixels.wgsl", "reference.wgsl"; "alone.wgsl")
+            } else if perturbed {
+                shader_source!("common.wgsl", "pixels.wgsl", "reference.wgsl"; "perturbation.wgsl")
+            } else {
+                shader_source!("common.wgsl", "pixels.wgsl"; "mandelbrot.wgsl")
             };
             fractal_module(&self.device, source)
         });
@@ -979,7 +1091,8 @@ impl Pipelines {
         // The stripe table is only for runs, which the direct loop doesn't
         // have.
         let stripes = perturbed.then_some(&self.stripe_layout);
-        let groups = [Some(view), stripes, Some(&self.work_layout)];
+        let starts = perturbed.then_some(&self.starts_layout);
+        let groups = [Some(view), stripes, Some(&self.work_layout), starts];
         compute_pipeline(&self.device, module, "iterate", &groups, &variant.constants())
     }
 }
@@ -1075,6 +1188,34 @@ fn texture_size(texture: &wgpu::Texture) -> (u32, u32) {
     (texture.width(), texture.height())
 }
 
+fn starts_group(pipelines: &Pipelines, queue: &wgpu::Queue, size: (u32, u32), texels: &[u8]) -> wgpu::BindGroup {
+    let device = &pipelines.device;
+    let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
+    let texture = texture(device, "head starts", size, wgpu::TextureFormat::Rgba32Uint, usage);
+    queue.write_texture(
+        texture.as_image_copy(),
+        texels,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(16 * size.0),
+            rows_per_image: None,
+        },
+        texture.size(),
+    );
+    let view = texture.create_view(&Default::default());
+    bind_group(
+        device,
+        &pipelines.starts_layout,
+        &[wgpu::BindingResource::TextureView(&view)],
+    )
+}
+
+/// Bound in place of an extra plane that the frame doesn't need.
+fn no_extra(device: &wgpu::Device) -> wgpu::TextureView {
+    let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING;
+    texture(device, "no extra plane", (1, 1), EXTRA_FORMAT, usage).create_view(&Default::default())
+}
+
 impl MandelbrotRenderer {
     // In a browser the pipelines aren't `Send`, and stay on one thread.
     #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
@@ -1099,18 +1240,19 @@ impl MandelbrotRenderer {
 
         let fragment_layout = |bindings: &[_]| layout(device, wgpu::ShaderStages::FRAGMENT, bindings);
 
-        let colour_layout = fragment_layout(&[uniform::<ColourUniforms>(), STORAGE, STORAGE, PLANE, PLANE, STORAGE]);
+        let colour_layout = fragment_layout(&[
+            uniform::<ColourUniforms>(),
+            STORAGE,
+            STORAGE,
+            PLANE,
+            PLANE,
+            STORAGE,
+            STORAGE,
+        ]);
         let colour_module =
             device.create_shader_module(shader_source!("common.wgsl", "fullscreen.wgsl"; "colour.wgsl"));
         let colour_pipeline = fullscreen_pipeline(device, &colour_module, "fs_colour", &colour_layout, FRACTAL_FORMAT);
-        let no_extra = texture(
-            device,
-            "no extra plane",
-            (1, 1),
-            EXTRA_FORMAT,
-            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
-        )
-        .create_view(&Default::default());
+        let no_extra = no_extra(device);
 
         let blit_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Linear,
@@ -1142,12 +1284,13 @@ impl MandelbrotRenderer {
             params_buffer,
             perturbation_params_buffer: uniform_buffer("perturbation uniforms", uniform_size::<PerturbationParams>()),
             region: uniform_buffer("region", uniform_size::<Region>()),
-            taken: buffer(
-                device,
-                "pixels taken",
-                size_of::<u32>() as u64,
-                Usage::STORAGE | Usage::COPY_DST,
-            ),
+            starts: Mutex::default(),
+            no_starts: starts_group(&pipelines, queue, (TERMS as u32 + 2, 1), &[0; 16 * (TERMS + 2)]),
+            lines: uniform_buffer("lines", uniform_size::<[f32; MOST_LINES]>()),
+            no_lattice: storage(device, queue, &NO_LATTICE.to_le_bytes()),
+            lattice: None,
+            pace: Pace::new(device, queue),
+            exact_ms: 0.0,
             perturbation: None,
             no_stripes,
             stripes: None,
@@ -1180,12 +1323,29 @@ impl MandelbrotRenderer {
             .name("pipelines".into())
             .spawn(move || {
                 pipelines.average();
+                pipelines.carry();
                 pipelines.count();
                 for variant in Variant::all() {
                     pipelines.get(variant);
                 }
             })
             .expect("a thread to build the pipelines on")
+    }
+
+    /// How long the last exact frame of a window took, in milliseconds. Zero until one is timed, or if
+    /// the device can't tell.
+    pub fn exact_ms(&self) -> f64 {
+        self.exact_ms
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub fn set_exact_ms(&mut self, ms: f64) {
+        (self.exact_ms, self.pace) = (ms, None);
+    }
+
+    /// For a moving frame: the points it iterated, and how much coarser than usual it was.
+    pub fn moving_quality(&self) -> Option<(usize, f64)> {
+        self.lattice.as_ref().map(|lattice| lattice.last)
     }
 
     /// Uploads what `mandelbrot` needs and frees what it doesn't. Call it every
@@ -1306,6 +1466,26 @@ impl MandelbrotRenderer {
     }
 
     pub fn planes(&self, device: &wgpu::Device, size: (u32, u32), extra: bool) -> Planes {
+        // Room for every pixel as a stray.
+        let bytes = WORK_HEADER + 4 * size.0 as u64 * size.1 as u64;
+        let work = buffer(
+            device,
+            "pixels taken",
+            bytes.min(largest_binding(device)),
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+        );
+        self.planes_with(device, size, extra, work, &self.no_lattice)
+    }
+
+    /// `work` and `screen` are a [`Lattice`]'s.
+    fn planes_with(
+        &self,
+        device: &wgpu::Device,
+        size: (u32, u32),
+        extra: bool,
+        work: wgpu::Buffer,
+        screen: &wgpu::Buffer,
+    ) -> Planes {
         let usage =
             wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC;
         let escape = texture(device, "escape plane", size, ESCAPE_FORMAT, usage);
@@ -1325,6 +1505,7 @@ impl MandelbrotRenderer {
                 wgpu::BindingResource::TextureView(&escape_view),
                 wgpu::BindingResource::TextureView(&extra_view),
                 self.histogram.table.as_entire_binding(),
+                screen.as_entire_binding(),
             ],
         );
         let histogram_bind_group = bind_group(
@@ -1340,9 +1521,10 @@ impl MandelbrotRenderer {
             &self.pipelines.work_layout,
             &[
                 self.region.as_entire_binding(),
-                self.taken.as_entire_binding(),
+                work.as_entire_binding(),
                 wgpu::BindingResource::TextureView(&escape_view),
                 wgpu::BindingResource::TextureView(&extra_view),
+                self.lines.as_entire_binding(),
             ],
         );
         Planes {
@@ -1351,6 +1533,7 @@ impl MandelbrotRenderer {
             colour_bind_group,
             histogram_bind_group,
             work_bind_group,
+            work,
         }
     }
 
@@ -1396,6 +1579,49 @@ impl MandelbrotRenderer {
         region: Option<Region>,
         timestamps: Option<wgpu::ComputePassTimestampWrites>,
     ) {
+        let region = region.unwrap_or_else(|| {
+            let (width, height) = planes.size();
+            Region {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            }
+        });
+        encoder.clear_buffer(&planes.work, 0, Some(WORK_HEADER));
+        self.iterate_in(queue, encoder, planes, uniforms, region, timestamps);
+    }
+
+    /// Iterates the points in the planes' work list, of a lattice of `size` lines.
+    fn iterate_listed(
+        &self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        planes: &Planes,
+        uniforms: &Uniforms,
+        [width, height]: [u32; 2],
+        timestamps: Option<wgpu::ComputePassTimestampWrites>,
+    ) {
+        let mut uniforms = uniforms.clone();
+        uniforms.variant.listed = true;
+        let region = Region {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        };
+        self.iterate_in(queue, encoder, planes, &uniforms, region, timestamps);
+    }
+
+    fn iterate_in(
+        &self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        planes: &Planes,
+        uniforms: &Uniforms,
+        region: Region,
+        timestamps: Option<wgpu::ComputePassTimestampWrites>,
+    ) {
         #[cfg(any(test, feature = "testing"))]
         self.iterations_drawn.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         debug_assert!(planes.extra.is_some() || !uniforms.extra(), "planes made for the frame");
@@ -1410,30 +1636,75 @@ impl MandelbrotRenderer {
                 (&self.perturbation_params_buffer, &orbit.bind_group, Some(stripes))
             }
         };
-        let region = region.unwrap_or_else(|| {
-            let (width, height) = planes.size();
-            Region {
-                x: 0,
-                y: 0,
-                width,
-                height,
-            }
-        });
         queue.write_buffer(buffer, 0, uniforms.bytes());
         queue.write_buffer(&self.region, 0, bytemuck::bytes_of(&region));
-        encoder.clear_buffer(&self.taken, 0, None);
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: None,
-            timestamp_writes: timestamps,
-        });
-        pass.set_pipeline(&self.pipelines.get(uniforms.variant));
-        pass.set_bind_group(0, view, &[]);
-        if let Some(stripes) = stripes {
-            pass.set_bind_group(1, stripes, &[]);
+        let starts = uniforms
+            .perturbed()
+            .then(|| self.starts_group(queue, uniforms.starts.as_ref()));
+        let mut run = |variant: Variant, timestamps| {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: None,
+                timestamp_writes: timestamps,
+            });
+            pass.set_pipeline(&self.pipelines.get(variant));
+            pass.set_bind_group(0, view, &[]);
+            if let Some(stripes) = stripes {
+                pass.set_bind_group(1, stripes, &[]);
+            }
+            pass.set_bind_group(2, &planes.work_bind_group, &[]);
+            if let Some(starts) = &starts {
+                pass.set_bind_group(3, starts, &[]);
+            }
+            let workgroups = (region.width * region.height).div_ceil(WORKGROUP);
+            pass.dispatch_workgroups(workgroups.min(MOST_WORKGROUPS), 1, 1);
+            drop(pass);
+            // The strays are taken from the start.
+            encoder.clear_buffer(&planes.work, 0, Some(4));
+        };
+        let Some(careful) = uniforms.variant.for_strays() else {
+            run(uniforms.variant, timestamps);
+            return;
+        };
+        if !planes.has_room_for_strays() {
+            let variant = Variant {
+                strays: false,
+                ..careful
+            };
+            run(variant, timestamps);
+            return;
         }
-        pass.set_bind_group(2, &planes.work_bind_group, &[]);
-        let workgroups = (region.width * region.height).div_ceil(WORKGROUP);
-        pass.dispatch_workgroups(workgroups.min(MOST_WORKGROUPS), 1, 1);
+        let part = |begins: bool| {
+            timestamps.clone().map(|writes| wgpu::ComputePassTimestampWrites {
+                beginning_of_pass_write_index: writes.beginning_of_pass_write_index.filter(|_| begins),
+                end_of_pass_write_index: writes.end_of_pass_write_index.filter(|_| !begins),
+                ..writes
+            })
+        };
+        // A pass must write at least one of the two.
+        let some = |writes: &wgpu::ComputePassTimestampWrites| {
+            writes.beginning_of_pass_write_index.is_some() || writes.end_of_pass_write_index.is_some()
+        };
+        run(uniforms.variant, part(true).filter(some));
+        run(careful, part(false).filter(some));
+    }
+
+    /// The bind group with a view's head starts, uploaded if they aren't the last ones.
+    fn starts_group(&self, queue: &wgpu::Queue, starts: Option<&Arc<Starts>>) -> wgpu::BindGroup {
+        const TEXELS: u32 = TERMS as u32 + 2;
+        let Some(starts) = starts else {
+            return self.no_starts.clone();
+        };
+        let mut last = self.starts.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((of, group)) = &*last
+            && Weak::as_ptr(of) == Arc::as_ptr(starts)
+        {
+            return group.clone();
+        }
+        let across = starts.across as u32;
+        let size = (across * TEXELS, starts.tiles.len() as u32 / across);
+        let group = starts_group(&self.pipelines, queue, size, bytemuck::cast_slice(&starts.tiles));
+        *last = Some((Arc::downgrade(starts), group.clone()));
+        group
     }
 
     pub fn colour(
@@ -1485,7 +1756,13 @@ impl MandelbrotRenderer {
         timer: Option<&GpuTimer>,
         lag: bool,
     ) {
-        let begins = timer.map(GpuTimer::begins);
+        let pixels = planes.size().0 as usize * planes.size().1 as usize;
+        // The planes stay borrowed while the pass is recorded, so the clock is taken out.
+        let mut pace = self.pace.take_if(|_| lag && timer.is_none());
+        let begins = match &mut pace {
+            Some(pace) => pace.times(pixels),
+            None => timer.map(GpuTimer::begins),
+        };
         match colour
             .histogram
             .filter(|&mode| !self.histogram.keeps(device, queue, mode))
@@ -1505,6 +1782,7 @@ impl MandelbrotRenderer {
                 }
             }
         }
+        self.pace = pace.or_else(|| self.pace.take());
         self.colour(queue, encoder, planes, target, colour, timer.map(GpuTimer::ends));
     }
 
@@ -1663,6 +1941,20 @@ impl MandelbrotRenderer {
         if self.histogram.lags() {
             self.histogram.settle(device, queue);
         }
+        if let Some(pace) = &mut self.pace
+            && let Some((ms, _)) = pace.advance(device, encoder)
+        {
+            self.exact_ms = ms;
+        }
+        if let Some(moving) = &frame.moving
+            && colour
+                .histogram
+                .is_none_or(|mode| self.histogram.keeps(device, queue, mode))
+        {
+            self.show_moving(device, queue, encoder, moving, uniforms, colour, timer);
+            return;
+        }
+        self.lattice = None;
         if frame.index > 0 {
             if !self.prepare_refinement(device, uniforms) {
                 return;
@@ -1849,6 +2141,11 @@ impl FractalResources {
         }
     }
 
+    /// Whether [`Frame::moving`] is supported.
+    pub fn moves(&self) -> bool {
+        self.pieces.is_none()
+    }
+
     /// Drops an unfinished frame. A subframe may only follow a finished one.
     pub fn put(&mut self, frame: Frame) {
         self.frame = Some(frame);
@@ -1922,6 +2219,7 @@ pub struct Frame {
     colour: ColourParams,
     /// Zero for the plain frame, otherwise an anti-aliasing subframe.
     index: usize,
+    moving: Option<Moving>,
 }
 
 impl Frame {
@@ -1931,6 +2229,16 @@ impl Frame {
             uniforms: Uniforms::of(mandelbrot, subframe_offset(index)),
             colour,
             index,
+            moving: None,
+        }
+    }
+
+    /// A frame of a view that zooms or pans steadily: much faster, but only close to the exact one,
+    /// because it reuses the last frame's points.
+    pub fn moving(mandelbrot: &Mandelbrot, colour: ColourParams) -> Self {
+        Self {
+            moving: Some(Moving::of(mandelbrot)),
+            ..Self::of(mandelbrot, colour, 0)
         }
     }
 }
@@ -2042,6 +2350,52 @@ mod tests {
         n.count() as f64 / (a.len() / 4) as f64
     }
 
+    /// The pipelines that drawing with `variants` builds.
+    fn with_strays<const N: usize>(variants: [Variant; N]) -> HashSet<Variant> {
+        let strays = variants.iter().filter_map(Variant::for_strays);
+        strays.chain(variants).collect()
+    }
+
+    /// The reference's own pixel never moves away from it, which the fast shader can't draw.
+    #[test]
+    fn the_fast_shaders_strays_are_drawn_like_the_rest() {
+        let (device, queue) = gpu();
+        for shaded in [false, true] {
+            let mut m = seahorse(1e-20, 65, 49, 3000);
+            m.rendering = Rendering::Smooth;
+            if shaded {
+                m.shading = both_shadings();
+            }
+            m.perturb_about_centre();
+            let orbit = m.active_orbit().unwrap().without_bla();
+            m.offer_reference(&Arc::new(orbit));
+            m.update_perturbation_state();
+            assert_eq!(m.reference_offset(), (0.0, 0.0));
+            assert!(matches!(
+                Variant::of(&m).path,
+                Loop::Perturbed {
+                    scale: Scale::Alone,
+                    ..
+                }
+            ));
+            let mut renderer = MandelbrotRenderer::new(&device, &queue, FRACTAL_FORMAT);
+            let (planes, encoder) = renderer.iterated(&device, &queue, &m).unwrap();
+            queue.submit([encoder.finish()]);
+            let staging = buffer(
+                &device,
+                "strays",
+                WORK_HEADER,
+                wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            );
+            let mut encoder = device.create_command_encoder(&Default::default());
+            encoder.copy_buffer_to_buffer(&planes.work, 0, &staging, 0, WORK_HEADER);
+            queue.submit([encoder.finish()]);
+            let header: [u32; 3] = read_buffer(&device, &staging, bytemuck::pod_read_unaligned);
+            assert!((1..200).contains(&header[2]), "{} strays", header[2]);
+            draws_alike(&mut renderer, &device, &queue, &m, "strays");
+        }
+    }
+
     #[test]
     fn the_gpu_draws_what_the_cpu_draws() {
         let (device, queue) = gpu();
@@ -2059,11 +2413,11 @@ mod tests {
         assert!(!shallow.perturbation_active() && !turned.perturbation_active());
         assert!(deep.perturbation_active() && deep_turned.perturbation_active());
         assert_eq!(untabled.active_orbit().map(|orbit| orbit.bla.levels()), Some(0));
-        assert!(deep.perturbation_basis().start.is_some());
+        assert!(deep.perturbation_basis().starts.is_some());
         for m in [shallow, turned, deep, deep_turned, untabled] {
             let mut renderer = MandelbrotRenderer::new(&device, &queue, FRACTAL_FORMAT);
             draws_alike(&mut renderer, &device, &queue, &m, &format!("zoom {:e}", m.zoom.x));
-            assert_eq!(built(&renderer), HashSet::from([Variant::of(&m)]));
+            assert_eq!(built(&renderer), with_strays([Variant::of(&m)]));
             // LA rows always use scaled runs.
             let plain = m.active_orbit().is_some_and(|orbit| !orbit.bla.scaled()) && m.linear_table().is_none();
             assert_eq!(perturbed(&renderer, false, false, false), plain, "zoom {:e}", m.zoom.x);
@@ -2356,6 +2710,100 @@ mod tests {
         assert!(paths.iter().any(|(_, scale)| matches!(scale, Scale::Moving { .. })));
     }
 
+    /// Zooms `m` in for some frames and returns the last, drawn moving, and the exact image.
+    fn flown(m: &mut Mandelbrot, frames: usize) -> (Vec<u8>, Vec<u8>) {
+        let (device, queue) = gpu();
+        let mut resources = resources(&device, &queue);
+        let mut shown = Vec::new();
+        for _ in 0..frames {
+            m.zoom_toward_offset((0.2 * m.zoom.x, -0.1 * m.zoom.y), 0.96);
+            m.update_perturbation_state();
+            assert!(resources.renderer.sync(&device, &queue, m));
+            resources.put(Frame::moving(m, ColourParams::of(m)));
+            shown = resources.drawn(&device, &queue);
+        }
+        let exact = resources.renderer.render_to_image(&device, &queue, m).unwrap();
+        (shown, exact)
+    }
+
+    /// The share of pixels that differ by more than 16 levels from every exact pixel next to them.
+    fn misplaced(shown: &[u8], exact: &[u8], width: usize) -> f64 {
+        let (shown, exact) = (shown.as_chunks::<4>().0, exact.as_chunks::<4>().0);
+        let near = |p: &[u8; 4], q: &[u8; 4]| p.iter().zip(q).all(|(a, b)| a.abs_diff(*b) <= 16);
+        let height = shown.len() / width;
+        let wrong = (0..shown.len()).filter(|&i| {
+            let (x, y) = (i % width, i / width);
+            let rows = y.saturating_sub(2)..(y + 3).min(height);
+            !rows.into_iter().any(|row| {
+                (x.saturating_sub(2)..(x + 3).min(width)).any(|column| near(&shown[i], &exact[row * width + column]))
+            })
+        });
+        wrong.count() as f64 / shown.len() as f64
+    }
+
+    #[test]
+    fn a_moving_view_looks_like_the_exact_one() {
+        for (zoom, budget) in [(0.05, 500), (1e-6, 2000), (1e-20, 3000)] {
+            for look in 0..3 {
+                let mut m = seahorse(zoom, 160, 120, budget);
+                m.stripes.enabled = look == 1;
+                if look == 2 {
+                    m.shading = both_shadings();
+                }
+                let (shown, exact) = flown(&mut m, 40);
+                let wrong = misplaced(&shown, &exact, m.width);
+                // An exact frame sampled off the pixels' centres is as good as it can get.
+                let mut moved = vec![0; exact.len()];
+                m.render_cancellable(&mut moved, (0.4, -0.4), None).unwrap();
+                let best = misplaced(&moved, &exact, m.width);
+                assert!(
+                    wrong <= best + 0.01,
+                    "zoom {zoom:e}, look {look}: {wrong} against {best}"
+                );
+            }
+        }
+    }
+
+    /// Points that reached the old budget must not stay black.
+    #[test]
+    fn a_raised_budget_reaches_the_points_kept() {
+        let mut m = seahorse(1e-3, 96, 72, 200);
+        let (device, queue) = gpu();
+        let mut resources = resources(&device, &queue);
+        let mut black = Vec::new();
+        for frame in 0..80 {
+            if frame == 40 {
+                m.max_iterations = 2000;
+            }
+            m.zoom_toward_offset((0.0, 0.0), 0.999);
+            assert!(resources.renderer.sync(&device, &queue, &m));
+            resources.put(Frame::moving(&m, ColourParams::of(&m)));
+            let shown = resources.drawn(&device, &queue);
+            black.push(shown.as_chunks::<4>().0.iter().filter(|p| p[..3] == [0; 3]).count());
+        }
+        let exact = m.image(1);
+        let exact = exact.as_chunks::<4>().0.iter().filter(|p| p[..3] == [0; 3]).count();
+        assert!(black[39] > 2 * exact + 100, "{} before, {exact} exactly", black[39]);
+        assert!(black[79] < exact + 100, "{} after, {exact} exactly", black[79]);
+    }
+
+    #[test]
+    fn an_exact_frame_after_a_moving_one_reuses_nothing() {
+        let (device, queue) = gpu();
+        let mut resources = resources(&device, &queue);
+        let mut m = seahorse(0.01, 64, 48, 500);
+        for _ in 0..3 {
+            m.zoom_toward_offset((0.0, 0.0), 0.96);
+            assert!(resources.renderer.sync(&device, &queue, &m));
+            resources.put(Frame::moving(&m, ColourParams::of(&m)));
+            resources.drawn(&device, &queue);
+            assert!(resources.renderer.moving_quality().is_some());
+        }
+        resources.put(frame(&m, 0));
+        assert!(resources.drawn(&device, &queue) == m.image(1));
+        assert!(resources.renderer.moving_quality().is_none());
+    }
+
     #[test]
     fn precompiled_pipelines_fill_in_and_draw_alike() {
         let (device, queue) = gpu();
@@ -2363,7 +2811,7 @@ mod tests {
         let (_, relief) = states.iter().find(|(name, _)| *name == "deep100_relief").unwrap();
         let mut renderer = MandelbrotRenderer::new(&device, &queue, FRACTAL_FORMAT);
         draws_alike(&mut renderer, &device, &queue, relief, "deep100_relief, built here");
-        assert_eq!(built(&renderer), HashSet::from([Variant::of(relief)]));
+        assert_eq!(built(&renderer), with_strays([Variant::of(relief)]));
         let pipelines = &renderer.pipelines;
         assert!(pipelines.average.get().is_none() && pipelines.count.get().is_none());
         let own = renderer.pipelines.get(Variant::of(relief));
@@ -2372,7 +2820,7 @@ mod tests {
         precompiling.join().unwrap();
         assert!(renderer.pipelines.get(Variant::of(relief)) == own);
         let every: HashSet<_> = Variant::all().collect();
-        assert_eq!(every.len(), 40);
+        assert_eq!(every.len(), 57);
         assert_eq!(built(&renderer), every);
         let pipelines = &renderer.pipelines;
         assert!(pipelines.average.get().is_some() && pipelines.count.get().is_some());

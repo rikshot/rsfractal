@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use clap::builder::RangedU64ValueParser;
 use rsfractal_gpu::device::request_device;
-use rsfractal_gpu::{FRACTAL_FORMAT, GpuTimer, MandelbrotRenderer, texture, wgpu};
+use rsfractal_gpu::{FRACTAL_FORMAT, GpuTimer, MandelbrotRenderer, read_back, texture, wgpu};
 use rsfractal_mandelbrot::antialias::MAX_SAMPLES;
 use rsfractal_mandelbrot::mandelbrot::Mandelbrot;
 use rsfractal_viewer::paint::{self, egui_renderer};
@@ -119,6 +119,8 @@ pub(crate) struct Offscreen {
     pub(crate) target: wgpu::TextureView,
     size: (u32, u32),
     ctx: egui::Context,
+    /// The user's input to the next frame.
+    pub(crate) events: Vec<egui::Event>,
 }
 
 impl Offscreen {
@@ -128,6 +130,7 @@ impl Offscreen {
             target: Self::target(&device, size),
             size,
             ctx: egui::Context::default(),
+            events: Vec::new(),
             device,
             queue,
         }
@@ -150,6 +153,7 @@ impl Offscreen {
         let window = egui::vec2(width as f32, height as f32);
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, window)),
+            events: std::mem::take(&mut self.events),
             ..Default::default()
         };
         let target = self.target.texture();
@@ -191,10 +195,19 @@ pub(crate) struct Flight {
     /// The remaining frames are the same as in a full flight.
     #[arg(long, value_name = "F", default_value_t = 0)]
     skip: u32,
+    /// Draw only the first 120 of every N frames, to sample a long flight quickly.
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(120..))]
+    sample: Option<u32>,
+    /// Save the last frame of each stretch as `DIR/<frame>.png`.
+    #[arg(long, value_name = "DIR", requires = "sample")]
+    out: Option<PathBuf>,
     /// Write each frame's times and view parameters to this CSV file.
     #[arg(long, value_name = "FILE")]
     log: Option<PathBuf>,
 }
+
+/// Frames drawn in a row under `--sample`.
+const SAMPLED: u32 = 120;
 
 impl Flight {
     pub(crate) fn run(self) -> Result<()> {
@@ -203,6 +216,8 @@ impl Flight {
             width,
             height,
             skip,
+            sample,
+            out,
             log,
         } = self;
         let mut log = match log {
@@ -237,6 +252,13 @@ impl Flight {
         let mut last = start_of_flight;
         let (mut cpu, mut gpu) = (Vec::new(), Vec::new());
         for frame in 1..=frames {
+            if sample.is_some_and(|every| (frame - 1) % every >= SAMPLED) {
+                if !shell.viewer.fly_undrawn() {
+                    break;
+                }
+                last = Instant::now();
+                continue;
+            }
             let begun = Instant::now();
             window.frame(&mut shell);
             let submitted = Instant::now();
@@ -256,7 +278,7 @@ impl Flight {
                 let view = &shell.viewer.mandelbrot;
                 let ms = |time: Duration| time.as_secs_f64() * 1e3;
                 let orbit = view.active_orbit();
-                let start = orbit.and_then(|_| view.perturbation_basis().start);
+                let starts = orbit.and_then(|_| view.perturbation_basis().starts);
                 writeln!(
                     log,
                     "{},{:.3},{:.3},{:.3},{:e},{},{},{},{},{}",
@@ -267,12 +289,21 @@ impl Flight {
                     view.zoom.x,
                     view.max_iterations,
                     orbit.map_or(0, |orbit| orbit.values.len()),
-                    start.map_or(0, |start| start.skip),
+                    starts.map_or(0, |starts| starts.mean_skip() as usize),
                     orbit.map_or(0, |orbit| orbit.bla.levels()),
                     view.linear_table().is_some() as u8,
                 )?;
             }
-            if frame % 100 == 0 || frame == frames || !shell.viewer.flying() {
+            let sampled = sample.is_some_and(|every| (frame - 1) % every == SAMPLED - 1);
+            if let (true, Some(out)) = (sampled, &out) {
+                std::fs::create_dir_all(out).with_context(|| format!("creating {}", out.display()))?;
+                let view = shell.viewer.mandelbrot.clone();
+                let (device, queue) = (&window.device, &window.queue);
+                let resources = paint::resources(&mut window.renderer);
+                let shown = read_back(device, queue, resources.shown().context("no frame was drawn")?);
+                save_png(&out.join(format!("{}.png", frame + skip)), &view, shown)?;
+            }
+            if frame % 100 == 0 || sampled || frame == frames || !shell.viewer.flying() {
                 let now = Instant::now();
                 eprintln!(
                     "frame {:6} {:8.1}s  {:6.1} frames/s  zoom {:9.2e}  iterations {:8}  cpu {:7.2} ms  gpu {:7.2} ms",

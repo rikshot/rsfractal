@@ -127,7 +127,8 @@ Given arguments, the viewer runs without a window; `--help` explains each:
 
 ```sh
 target/release/rsfractal-gui <state_dir | state.json> [--samples N] [--idle MS]
-target/release/rsfractal-gui --flight [frames] [width] [height] [--skip F] [--log FILE]
+target/release/rsfractal-gui --flight [frames] [width] [height] [--skip F] [--sample N] [--out DIR] [--log FILE]
+target/release/rsfractal-gui --by-hand [--size WxH] [--out DIR] <state>...
 target/release/rsfractal-gui --bench [--frames N] [--size WxH] [--out DIR] [--accumulate] [--recolour] <state_dir | state.json>...
 ```
 
@@ -148,7 +149,12 @@ target/release/rsfractal-gui --bench [--frames N] [--size WxH] [--out DIR] [--ac
   1000 frames at 1280 x 720, each frame the GUI's own, and every hundred frames
   prints the frame rate and the median CPU and GPU time per frame. `--skip F`
   flies the first `F` frames without drawing them, to reach a deep stretch
-  sooner.
+  sooner. `--sample N` draws only the first 120 of every `N` frames, to cover the
+  whole depth quickly, and `--out DIR` then saves the last frame of each stretch.
+  On a Retina screen the window has twice as many pixels each way as its size in
+  points, so measure at that size: `--flight 20000 2560 1440`.
+- **`--by-hand`** zooms saved views in and out with the wheel and drags them, as
+  a user would, and prints how many frames miss 60 Hz.
 - **`--bench`** draws each state `N` times (default 31, after three warm-up
   draws), at its own size or at `WxH`, and prints the median, minimum and
   slowest tenth of the GPU time per frame. `--out` saves each state's last
@@ -268,15 +274,14 @@ to detect.
   times as fast as a general big float, and more accurate — and stored as f32
   mantissas with exponents. The view keeps it while it still serves,
   rebuilding only its table for a wider frame.
-- **The head start.** Until its difference has grown to some size, every pixel
-  of a deep view follows the reference, and the difference is a smooth function
-  of where the pixel is: a power series, whose coefficients are carried along
-  the orbit once a view, in f64 on the CPU. Each pixel starts where eight terms
-  of it still hold to f32's rounding over the whole frame, with one polynomial
-  in place of a sixth of its iterations at 1e-7 and over two thirds of them
-  from 1e-20 on (`mandelbrot/src/series.rs`). Without it a frame cost more the
-  deeper it was. Fewer steps also round less: against the ground truth it is at
-  least as accurate. Not with stripes on, which take every iteration.
+- **The head start.** Neighbouring pixels of a deep view stay together for most
+  of their iterations, so those are done once for all of them, on the CPU
+  (`mandelbrot/src/series.rs`). A power series of eight terms around the reference
+  serves the whole view until its corners drift apart, then one per quarter, and
+  so on down to tiles of 32 pixels. Each pixel starts where its tile's series
+  stops being exact to f32's rounding. At 1e-160 that leaves about 700 of 33,000
+  iterations per pixel. Against the ground truth it is as accurate as taking
+  every step. Not with stripes on, which need every iteration.
 - **The BLA table** (bivariate linear approximation) holds, for runs of 2, 4,
   8 and more of the reference's iterations, the linear map that carries a
   pixel's difference across the whole run, and the radius within which it
@@ -315,6 +320,13 @@ to detect.
   and as its route depends on the frame number alone, a thread flies it up to 90
   steps ahead of the window, which so seldom has to wait for one. The web app
   works them out on its worker pool, the flight's with each of its steps.
+- **Moving a heavy view by hand.** If the exact frame takes more than 11 ms, the
+  native viewer reuses points while you zoom or drag
+  (`gpu/src/renderer/lattice.rs`), because each frame shows almost the same ones
+  as the last. They lie on columns and rows that move apart as the view zooms,
+  and new lines are only added in the widest gaps, so the picture is only close
+  to exact. The exact frame follows once the view holds still. The benchmark
+  flight never does this.
 - **On the GPU** the orbit and its table are storage buffers as long as the
   budget; a view whose orbit is longer than the adapter can bind is drawn on the
   CPU instead. The loops are compute shaders, whose invocations are not
@@ -323,7 +335,9 @@ to detect.
   that last as long as their slowest member, so with a pixel each, as a
   fragment shader has it, most of a deep frame was spent waiting. Down to a
   zoom of about 1e-27 one scale holds all that a pixel computes, and the shader
-  is built without what moves it. Neither changes a bit of the image.
+  is built without what moves it. A view without a table gets a shorter loop still
+  (`gpu/src/alone.wgsl`), and the few pixels it can't draw go through the full one.
+  None of this changes a bit of the image.
 
 ## Tests
 

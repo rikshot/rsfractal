@@ -52,7 +52,7 @@ fn main() {
         let counts = |escapes: Vec<Escape>| -> Vec<usize> { escapes.into_iter().map(|(_, n)| n).collect() };
         let truth = counts(reference.escapes(Truth::exact));
         let run = |orbit: &ReferenceOrbit| -> Vec<usize> {
-            deltas(&m, basis)
+            deltas(&m, &basis)
                 .map(|d| iterate_tallied(orbit, d, k0, max_iterations, bailout, &mut (), None).1)
                 .collect()
         };

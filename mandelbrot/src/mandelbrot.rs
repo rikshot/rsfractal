@@ -23,7 +23,7 @@ use crate::perturbation::{
     detail_iterations_f64, fixed_scale, iterate_carrying, iterate_tallied, needs_perturbation, required_precision_bits,
     scale_exponent_for, tally_perturbation, test_orbit_f64, to_f64_parts,
 };
-use crate::series::Series;
+use crate::series::{Grid, Head, Starts};
 use crate::shading::{Dzdc, Shading, ShadingParams, Track};
 use crate::stripes::{self, Stripe, StripeFrame, StripeTable, Stripes};
 use crate::vector::Vector;
@@ -188,15 +188,15 @@ pub struct ViewProbe {
 }
 
 /// [`ViewBasis`] for the perturbation loops: gives `δc / 2^scale_exponent` instead of `c`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct PerturbationBasis {
     pub d_step_x: [f32; 2],
     pub d_step_y: [f32; 2],
     pub d_origin: [f32; 2],
     pub scale_exponent: i32,
-    /// The first iterations, which all pixels share. `None` with stripes on, because their sums
-    /// need every iteration.
-    pub start: Option<Series>,
+    /// The first iterations, which the pixels of each tile share. `None` with stripes on, because
+    /// their sums need every iteration.
+    pub starts: Option<Arc<Starts>>,
 }
 
 impl PerturbationBasis {
@@ -206,6 +206,14 @@ impl PerturbationBasis {
             fma(x, self.d_step_x[0], y * self.d_step_y[0]) + self.d_origin[0],
             fma(x, self.d_step_x[1], y * self.d_step_y[1]) + self.d_origin[1],
         ]
+    }
+
+    /// Where the loops start for a point of the view.
+    #[inline]
+    pub fn head(&self, x: f32, y: f32) -> Option<Head<'_>> {
+        let (start, [x, y]) = self.starts.as_ref()?.at(x, y);
+        let u = [0, 1].map(|part| fma(x, self.d_step_x[part], y * self.d_step_y[part]));
+        (start.skip > 0).then_some(Head { start, u })
     }
 }
 
@@ -226,7 +234,7 @@ fn iterate_linear<D: Track, S: Stripe>(
     bailout: f32,
     carried: (&mut D, &mut S),
     table: &LaTable,
-    start: Option<&Series>,
+    start: Option<Head>,
 ) -> (f32, usize) {
     iterate_carrying(
         orbit,
@@ -479,6 +487,15 @@ impl Mandelbrot {
     pub fn jittered_view_basis(&self, jitter: (f64, f64)) -> ViewBasis {
         let half = (self.zoom.x, self.zoom.y);
         self.basis_for(half, self.width as f64, self.height as f64, jitter)
+    }
+
+    pub fn place(&self) -> Place {
+        Place {
+            centre: self.centre(),
+            spacing: self.pixel_spacing(),
+            rotation: self.rotation,
+            size: (self.width, self.height),
+        }
     }
 
     pub fn pixel_spacing(&self) -> f64 {
@@ -770,7 +787,7 @@ impl Mandelbrot {
             }
             Sampler::Perturbed(orbit, basis, rows) => {
                 let mut dz = D::default();
-                let (d, k, start) = (basis.at(x, y), basis.scale_exponent, basis.start.as_ref());
+                let (d, k, start) = (basis.at(x, y), basis.scale_exponent, basis.head(x, y));
                 // `S::ON` tells the compiler that stripes never use rows.
                 let (norm_sq, iterations) = if let Some(table) = rows.filter(|_| !S::ON) {
                     iterate_linear(
@@ -1598,27 +1615,26 @@ impl Mandelbrot {
         let unscale = float::pow2(-scale_exponent);
         let narrow = |(re, im): (f64, f64)| [(re * unscale) as f32, (im * unscale) as f32];
 
-        // The largest `|d|` in the frame, at a corner, with a pixel of margin for the jitter.
-        let (across, down) = (viewport_width + 1.0, viewport_height + 1.0);
-        let reach = [(-1.0, -1.0), (across, -1.0), (-1.0, down), (across, down)]
-            .map(|(x, y)| {
-                let at = |origin: f64, step_x: f64, step_y: f64| origin + x * step_x + y * step_y;
-                at(origin.0, step_x.0, step_y.0).hypot(at(origin.1, step_x.1, step_y.1)) * unscale
-            })
-            .into_iter()
-            .fold(0.0, f64::max);
-        let start = self
+        let scaled = |(re, im): (f64, f64)| [re * unscale, im * unscale];
+        let grid = Grid {
+            k0: scale_exponent,
+            step_x: scaled(step_x),
+            step_y: scaled(step_y),
+            origin: scaled(origin),
+            size: (viewport_width as usize, viewport_height as usize),
+        };
+        let starts = self
             .reference
             .as_ref()
             .filter(|_| !self.stripes.enabled)
-            .and_then(|reference| reference.orbit.series(scale_exponent, reach, self.max_iterations));
+            .and_then(|reference| reference.orbit.starts(&grid, self.max_iterations));
 
         PerturbationBasis {
             d_step_x: narrow(step_x),
             d_step_y: narrow(step_y),
             d_origin: narrow(origin),
             scale_exponent,
-            start,
+            starts,
         }
     }
 
@@ -1670,15 +1686,16 @@ impl Mandelbrot {
         if orbit.never_escapes() && !has_rows {
             return;
         }
-        let side = TABLE_SAMPLE as f64;
-        let basis = self.perturbation_basis_for((self.zoom.x, self.zoom.y), side, side, PIXEL_CENTRE);
+        let basis = self.perturbation_basis();
+        let spread = [self.width, self.height].map(|side| side as f32 / TABLE_SAMPLE as f32);
         let (k, budget, bailout) = (basis.scale_exponent, self.max_iterations, self.bailout);
         let sample = |rows: bool| {
             (0..TABLE_SAMPLE * TABLE_SAMPLE)
                 .into_par_iter()
                 .map(|index| {
                     let (x, y) = pixel_centre(index, TABLE_SAMPLE);
-                    tally_perturbation(&orbit, basis.at(x, y), k, budget, bailout, basis.start.as_ref(), rows).1
+                    let (x, y) = (x * spread[0], y * spread[1]);
+                    tally_perturbation(&orbit, basis.at(x, y), k, budget, bailout, basis.head(x, y), rows).1
                 })
                 .reduce(LoopTally::default, |a, b| a.merge(&b))
         };
@@ -1825,10 +1842,11 @@ impl Mandelbrot {
             let k = self.scale_exponent();
             let unscale = float::pow2(-k);
             let reach = self.zoom.x.hypot(self.zoom.y) * unscale;
-            let start = centre.series(k, reach, max_iterations);
+            let start = centre.whole_start(k, reach, max_iterations);
             best = longest_lived(&candidates, best, max_iterations, cancel, |(re, im)| {
                 let d = [(re * unscale) as f32, (im * unscale) as f32];
-                iterate_tallied(&centre, d, k, max_iterations, bailout, &mut (), start.as_ref()).1
+                let head = start.as_ref().map(|start| Head { start, u: d });
+                iterate_tallied(&centre, d, k, max_iterations, bailout, &mut (), head).1
             })?;
             if best.0 >= max_iterations {
                 won = Won::Perturbed;
@@ -1947,6 +1965,32 @@ fn longest_lived(
 }
 
 /// `point - centre`, subtracted in high precision: at depth the two are equal once rounded to f64.
+/// Where a view is in the plane, exactly enough to find one view's pixels in another at any depth.
+#[derive(Clone, Debug)]
+pub struct Place {
+    centre: CBig,
+    /// Between pixels.
+    spacing: f64,
+    rotation: f64,
+    size: (usize, usize),
+}
+
+impl Place {
+    /// `(scale, [x, y])`: pixel `(p, q)` of `earlier` is at `(p * scale + x, q * scale + y)` here. Both
+    /// views must have the same rotation.
+    pub fn motion_from(&self, earlier: &Self) -> (f64, [f64; 2]) {
+        let scale = earlier.spacing / self.spacing;
+        let (re, im) = offset_from(&self.centre, &earlier.centre);
+        let (sin, cos) = self.rotation.sin_cos();
+        let along = |shift: f64, now: usize, before: usize| {
+            shift / self.spacing + 0.5 * now as f64 - 0.5 * before as f64 * scale
+        };
+        let x = along(cos * re + sin * im, self.size.0, earlier.size.0);
+        let y = along(cos * im - sin * re, self.size.1, earlier.size.1);
+        (scale, [x, y])
+    }
+}
+
 fn offset_from(centre: &CBig, point: &CBig) -> (f64, f64) {
     let [re, im] = to_f64_parts(&(point - centre));
     (re, im)

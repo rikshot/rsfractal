@@ -8,7 +8,7 @@ use crate::fixed::HpComplex;
 use crate::float::{chebyshev, cmul_flushed, exponent_f64, flush, fma, frexp_exponent, ldexp, norm_sq, pow2, scale_of};
 use crate::kept::unless_taken;
 use crate::la::{Climb, LaOptions, LaTable, Linear, MIN_ROW, row_factor, size_of};
-use crate::series::{HeadStarts, Series};
+use crate::series::{Grid, Head, HeadStarts, Start, Starts};
 use crate::shading::Track;
 use crate::stripes::{Stripe, StripeSetup, StripeTable};
 use crate::wide;
@@ -270,9 +270,14 @@ impl ReferenceOrbit {
         })
     }
 
-    /// For a view of scale `2^k0` whose pixels have `|d| <= reach`.
-    pub(crate) fn series(&self, k0: i32, reach: f64, max_iterations: usize) -> Option<Series> {
-        self.starts.get(&self.values, self.bailout, k0, reach, max_iterations)
+    /// The head start of each tile of a view.
+    pub(crate) fn starts(&self, grid: &Grid, max_iterations: usize) -> Option<Arc<Starts>> {
+        self.starts.tiles(&self.values, self.bailout, grid, max_iterations)
+    }
+
+    /// One head start for every point with `|d| <= reach`, at scale `2^k0`.
+    pub(crate) fn whole_start(&self, k0: i32, reach: f64, max_iterations: usize) -> Option<Start> {
+        self.starts.whole(&self.values, self.bailout, k0, reach, max_iterations)
     }
 
     pub(crate) fn stripe_table(&self, setup: &StripeSetup) -> Arc<StripeTable> {
@@ -971,15 +976,15 @@ const PINNED: i32 = -24;
 const PIN_BITS: i32 = -22;
 
 /// The largest bailout for which `|w|²` stays in f32's range at the scale [`PINNED`].
-const PINNED_BAILOUT: f32 = (1u64 << 38) as f32;
+pub const PINNED_BAILOUT: f32 = (1u64 << 38) as f32;
 
 /// Replaces [`TINY`] while pinned: for a smaller `|w|` the `δc` lost at this scale could matter.
 const PINNED_LEAST: f32 = 1.0;
 
-#[inline(always)]
-fn outgrown(w_sq: f32, k: i32) -> bool {
-    floor_log2(w_sq) + 2 * k >= 2 * PIN_BITS
-}
+/// [`PINNED_LEAST`] and [`PIN_BITS`] for a view with no table to go back to. `|w|²` must not get so small that
+/// [`rescaled_sum`] would have to scale it up by more than [`scale_by`] can.
+const PINNED_LEAST_ALONE: f32 = 1.0 / (1u32 << 28) as f32;
+const PIN_BITS_ALONE: i32 = -50;
 
 /// One exact step, `δ' = 2·Z·δ + δ² + δc`, with an exponent for each term, for when they leave f32's range. Returns the
 /// new `w` and `k`. This is Pauldelbrot's full iteration for rescaled perturbation.
@@ -1359,7 +1364,7 @@ pub fn tally_perturbation(
     scale_exponent: i32,
     max_iterations: usize,
     bailout: f32,
-    start: Option<&Series>,
+    start: Option<Head>,
     rows: bool,
 ) -> (f32, LoopTally) {
     let mut tally = LoopTally {
@@ -1395,7 +1400,7 @@ pub fn iterate_tallied<T: Tally>(
     max_iterations: usize,
     bailout: f32,
     tally: &mut T,
-    start: Option<&Series>,
+    start: Option<Head>,
 ) -> (f32, usize) {
     iterate_carrying(
         orbit,
@@ -1429,7 +1434,7 @@ pub(crate) fn iterate_carrying<T: Tally, D: Track, S: Stripe, L: Linear>(
     tally: &mut T,
     (dz, stripes): (&mut D, &mut S),
     linear: L,
-    start: Option<&Series>,
+    start: Option<Head>,
 ) -> (f32, usize) {
     let values = &orbit.values;
     let bla = &*orbit.bla;
@@ -1465,6 +1470,14 @@ pub(crate) fn iterate_carrying<T: Tally, D: Track, S: Stripe, L: Linear>(
     let mut mag_sq = 0.0f32;
     let pins = (L::ON || bla.scaled() || !fixed_scale(k0, bailout)) && bailout <= PINNED_BAILOUT;
     let mut pinned = false;
+    // Without a table nothing is gained by leaving the pinned scale, and the GPU's fastest loop never does.
+    let alone = !L::ON && bla.levels() == 0;
+    let (pin_bits, pinned_least) = if alone {
+        (PIN_BITS_ALONE, PINNED_LEAST_ALONE)
+    } else {
+        (PIN_BITS, PINNED_LEAST)
+    };
+    let outgrown = |w_sq: f32, k: i32| floor_log2(w_sq) + 2 * k >= 2 * pin_bits;
     // Whether to try LA rows. Off after a climb fails at its first row, until the next rebase.
     let mut armed = true;
     let mut next_start = 0;
@@ -1472,11 +1485,11 @@ pub(crate) fn iterate_carrying<T: Tally, D: Track, S: Stripe, L: Linear>(
 
     let (mut full_re, mut full_im) = (0.0f32, 0.0f32);
     // Stripe sums need every iteration, so they can't use the head start.
-    if let Some(start) = start.filter(|_| !S::ON) {
-        let w = start.correction(d0);
+    if let Some(Head { start, u }) = start.filter(|_| !S::ON) {
+        let w = start.correction(u);
         (w_re, w_im) = (unpaired(w[0]), unpaired(w[1]));
         k = start.exponent;
-        (m, n) = (start.skip, start.skip);
+        (m, n) = (start.index as usize, start.skip as usize);
         z = reference[m];
         mag_sq = norm_sq(w_re, w_im);
         tiny = tiny_at(k);
@@ -1484,7 +1497,7 @@ pub(crate) fn iterate_carrying<T: Tally, D: Track, S: Stripe, L: Linear>(
             w_re = unpaired(scale_by(w_re, k - PINNED));
             w_im = unpaired(scale_by(w_im, k - PINNED));
             k = PINNED;
-            tiny = PINNED_LEAST;
+            tiny = pinned_least;
             mag_sq = norm_sq(w_re, w_im);
             pinned = true;
         }
@@ -1493,7 +1506,7 @@ pub(crate) fn iterate_carrying<T: Tally, D: Track, S: Stripe, L: Linear>(
         (full_re, full_im) = (flush(fma(s, w_re, z[0])), flush(fma(s, w_im, z[1])));
         let doubled = twice([full_re, full_im], values, m, [w_re, w_im], k);
         if D::ON {
-            dz.start(start.slope(d0), start.exponent - k0);
+            dz.start(start.slope(u), start.exponent - k0);
             dz.at_scaled(doubled.0, doubled.1);
         }
         if watch {
@@ -1648,7 +1661,7 @@ pub(crate) fn iterate_carrying<T: Tally, D: Track, S: Stripe, L: Linear>(
         }
 
         // Keep |w| near one. A pinned `w` is rescaled only if a rebase made it small enough for the table.
-        if (!pinned && needs_rescale(mag_sq)) || (pinned && mag_sq < PINNED_LEAST) {
+        if (!pinned && needs_rescale(mag_sq)) || (pinned && mag_sq < pinned_least * pinned_least) {
             // Brings |w|² into [½, 2), over several passes if `scale_by` can't move it that far.
             let shift = if mag_sq < f32::MIN_POSITIVE {
                 0
@@ -1670,7 +1683,7 @@ pub(crate) fn iterate_carrying<T: Tally, D: Track, S: Stripe, L: Linear>(
             k = PINNED;
             (d_re, d_im) = (scale_by(d0[0], k0 - k), scale_by(d0[1], k0 - k));
             s = scale_by(1.0, k);
-            tiny = PINNED_LEAST;
+            tiny = pinned_least;
             mag_sq = norm_sq(w_re, w_im);
             pinned = true;
         }

@@ -1,13 +1,16 @@
-//! Skips the iterations that all pixels of a deep view start with alike.
+//! Skips the iterations that neighbouring pixels of a deep view have in common.
 //!
-//! While `δ` is small, `δ_n` is a power series in `δc` whose coefficients depend only on the reference, so each pixel
-//! can start from the value of a polynomial. Must match `series` in `perturbation.wgsl` bit for bit.
+//! While pixels stay together, `δ_n` is a power series in their distance from a centre. One series serves the whole
+//! view for as long as it converges, then one per quarter, and so on down to tiles of [`TILE`] pixels, whose series
+//! each pixel starts from. Must match `start_of` in `reference.wgsl` bit for bit.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+
+use rayon::prelude::*;
 
 use crate::float::{cmul_flushed, exponent_f64, flush, fma, pow2};
 use crate::kept::unless_taken;
-use crate::perturbation::{OrbitValue, cmul, unsplit};
+use crate::perturbation::{OrbitValue, cmul, norm_sqr_f64, unsplit};
 use crate::wide::ldexp;
 
 /// Terms a pixel evaluates.
@@ -16,46 +19,167 @@ pub const TERMS: usize = 8;
 /// Further terms, only for estimating the truncation error.
 const DROPPED: usize = 2;
 
+const ORDER: usize = TERMS + DROPPED;
+
 /// Largest truncation error relative to the first term: an eighth of f32's unit roundoff.
 const LEAST: f64 = 1.0 / (1u64 << 27) as f64;
+
+/// The least `|z|²` and `|∂z/∂u|²` that a tile is carried on with, well inside f64's range.
+const SMALLEST: f64 = 1e-240;
 
 /// Fewer iterations are not worth skipping.
 const SHORTEST: usize = 8;
 
+/// Pixels a side. In a browser the main thread has to work the tiles out alone, so there are fewer.
+pub const TILE: usize = if cfg!(target_arch = "wasm32") { 256 } else { 32 };
+
+/// The most iterations that all tiles of a size carry on together. Inside the set they could go on for the whole
+/// budget.
+const WORK: usize = 1 << 18;
+
 const KEPT: usize = 16;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Series {
-    pub skip: usize,
-    /// `δ = 2^exponent · Σ bⱼ·d^j` for `d = δc/2^k0`.
+/// Where the pixels of a tile start. A pixel at `u = (δc - centre's δc)/2^k0` has
+/// `δ = 2^exponent · (centre + Σ bⱼ·u^j)`.
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+#[repr(C)]
+pub struct Start {
+    pub centre: [f32; 2],
     pub exponent: i32,
-    /// `bⱼ` and, for the derivative, `j·bⱼ`, starting at `j = 1`.
-    pub terms: [[f32; 4]; TERMS],
+    /// The index in the reference orbit, which a rebase of the whole tile sets back to zero.
+    pub index: u32,
+    /// Iterations done. Zero if there is no head start.
+    pub skip: u32,
+    padding: [u32; 3],
+    /// `bⱼ`, starting at `j = 1`.
+    pub terms: [[f32; 2]; TERMS],
+    /// `j·bⱼ`, for the derivative.
+    pub slopes: [[f32; 2]; TERMS],
 }
+
+/// A point's start, and its distance from the start's centre over `2^k0`.
+#[derive(Clone, Copy, Debug)]
+pub struct Head<'a> {
+    pub(crate) start: &'a Start,
+    pub(crate) u: [f32; 2],
+}
+
+/// The starts of a view's tiles, row by row.
+#[derive(Debug, PartialEq)]
+pub struct Starts {
+    /// Tiles in a row.
+    pub across: usize,
+    pub tiles: Vec<Start>,
+}
+
+impl Starts {
+    /// The start for a point of the view, in pixels, and the point's distance from the tile's centre.
+    #[inline(always)]
+    pub(crate) fn at(&self, x: f32, y: f32) -> (&Start, [f32; 2]) {
+        const SIDE: f32 = TILE as f32;
+        // Points just outside the view belong to the tiles at its edge.
+        let cell = |v: f32, count: usize| ((v / SIDE).max(0.0) as usize).min(count - 1);
+        let (column, row) = (cell(x, self.across), cell(y, self.tiles.len() / self.across));
+        let from = |v: f32, cell: usize| v - (cell as f32 + 0.5) * SIDE;
+        (&self.tiles[row * self.across + column], [from(x, column), from(y, row)])
+    }
+
+    /// Iterations skipped, on average.
+    pub fn mean_skip(&self) -> f64 {
+        self.tiles.iter().map(|tile| tile.skip as f64).sum::<f64>() / self.tiles.len() as f64
+    }
+}
+
+/// How a view's pixels lie in the plane, relative to the reference and over `2^k0`: pixel `(x, y)` is at
+/// `origin + x·step_x + y·step_y`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Grid {
+    pub(crate) k0: i32,
+    pub(crate) step_x: [f64; 2],
+    pub(crate) step_y: [f64; 2],
+    pub(crate) origin: [f64; 2],
+    pub(crate) size: (usize, usize),
+}
+
+impl Grid {
+    fn at(&self, x: f64, y: f64) -> [f64; 2] {
+        [0, 1].map(|part| self.origin[part] + x * self.step_x[part] + y * self.step_y[part])
+    }
+
+    /// The largest `|δc|/2^k0`, with a pixel to spare for an anti-aliasing subframe's jitter.
+    fn reach(&self) -> f64 {
+        let (across, down) = (self.size.0 as f64 + 1.0, self.size.1 as f64 + 1.0);
+        [(-1.0, -1.0), (across, -1.0), (-1.0, down), (across, down)]
+            .map(|(x, y)| norm_sqr_f64(self.at(x, y)).sqrt())
+            .into_iter()
+            .fold(0.0, f64::max)
+    }
+
+    fn key(&self, limit: usize) -> GridKey {
+        let bits = |v: [f64; 2]| v.map(f64::to_bits);
+        (self.k0, bits(self.step_x), bits(self.origin), self.size, limit)
+    }
+}
+
+/// `step_y` follows from `step_x`.
+type GridKey = (i32, [u64; 2], [u64; 2], (usize, usize), usize);
 
 #[derive(Debug, Default)]
 pub(crate) struct HeadStarts(Mutex<Kept>);
 
 #[derive(Debug, Default)]
 struct Kept {
-    series: Vec<(Key, Option<Series>)>,
+    starts: Vec<(GridKey, Option<Arc<Starts>>)>,
     landings: Landings,
 }
 
-/// `(k0, log2 of the reach, most iterations to skip)`
-type Key = (i32, i32, usize);
-
 impl HeadStarts {
-    /// `reach` is the largest `|d|` in the view. It is rounded up to a power of two, so that a zoom can reuse a series
-    /// for several frames.
-    pub(crate) fn get(
+    /// The start of every tile of a view, at most `max_iterations` in.
+    pub(crate) fn tiles(
+        &self,
+        values: &[OrbitValue],
+        bailout: f32,
+        grid: &Grid,
+        max_iterations: usize,
+    ) -> Option<Arc<Starts>> {
+        let kept = || unless_taken(&self.0);
+        let key = grid.key(max_iterations);
+        if let Some(kept) = kept()
+            && let Some((_, starts)) = kept.starts.iter().find(|(of, _)| *of == key)
+        {
+            return starts.clone();
+        }
+        let whole = self.landing(values, bailout, grid.k0, grid.reach(), max_iterations);
+        let starts =
+            whole.map(|whole| Arc::new(Cluster::of(&whole, grid.k0).split(values, bailout, grid, max_iterations)));
+        if let Some(mut kept) = kept() {
+            push(&mut kept.starts, (key, starts.clone()));
+        }
+        starts
+    }
+
+    /// One start for every `|δc|` up to `2^k0·reach`, around the reference itself.
+    pub(crate) fn whole(
         &self,
         values: &[OrbitValue],
         bailout: f32,
         k0: i32,
         reach: f64,
         max_iterations: usize,
-    ) -> Option<Series> {
+    ) -> Option<Start> {
+        let landing = self.landing(values, bailout, k0, reach, max_iterations)?;
+        Some(Cluster::of(&landing, k0).start(reach))
+    }
+
+    /// `reach` is rounded up to a power of two, so that a zoom can reuse a landing for several frames.
+    fn landing(
+        &self,
+        values: &[OrbitValue],
+        bailout: f32,
+        k0: i32,
+        reach: f64,
+        max_iterations: usize,
+    ) -> Option<Landing> {
         if !(f64::MIN_POSITIVE..1e6).contains(&reach) {
             return None;
         }
@@ -65,21 +189,12 @@ impl HeadStarts {
             return None;
         }
         let kept = || unless_taken(&self.0);
-        let key = (k0, reach, limit);
-        let mut from = None;
-        if let Some(kept) = kept() {
-            if let Some((_, series)) = kept.series.iter().find(|(of, _)| *of == key) {
-                return *series;
-            }
-            from = kept.landings.nearest(k0 + reach, limit);
-        }
-        let landing = Landing::find(values, k0 + reach, limit, bailout, from.as_ref());
-        let series = landing.map(|landing| Series::at(&landing, k0, reach));
+        let from = kept().and_then(|kept| kept.landings.nearest(k0 + reach, limit));
+        let landing = Landing::find(values, k0 + reach, limit, bailout, from.as_ref())?;
         if let Some(mut kept) = kept() {
-            landing.inspect(|&landing| kept.landings.keep(landing));
-            push(&mut kept.series, (key, series));
+            kept.landings.keep(landing);
         }
-        series
+        Some(landing)
     }
 }
 
@@ -90,12 +205,183 @@ fn push<T>(kept: &mut Vec<T>, item: T) {
     kept.push(item);
 }
 
+/// `terms` one iteration on, for `ε' = twice·ε + ε²`. The caller adds what `δc` contributes.
+#[inline(always)]
+fn stepped(terms: &[[f64; 2]; ORDER], twice: [f64; 2]) -> [[f64; 2]; ORDER] {
+    std::array::from_fn(|j| {
+        let mut sum = cmul(twice, terms[j]);
+        // The `ε²` part: every pair whose powers add up to this one's.
+        for i in 0..j / 2 {
+            let pair = cmul(terms[i], terms[j - 1 - i]);
+            sum = [sum[0] + 2.0 * pair[0], sum[1] + 2.0 * pair[1]];
+        }
+        if j % 2 == 1 {
+            let pair = cmul(terms[j / 2], terms[j / 2]);
+            sum = [sum[0] + pair[0], sum[1] + pair[1]];
+        }
+        sum
+    })
+}
+
+/// Points that still move together: `δ = delta + Σ termsⱼ·u^j`, where `u` is a point's distance from `centre`. Both are
+/// over `2^k0`.
+#[derive(Clone, Copy, Debug)]
+struct Cluster {
+    centre: [f64; 2],
+    delta: [f64; 2],
+    terms: [[f64; 2]; ORDER],
+    /// The index in the reference orbit.
+    m: usize,
+    n: usize,
+}
+
+impl Cluster {
+    fn of(landing: &Landing, k0: i32) -> Self {
+        let down = k0 - landing.reach;
+        Self {
+            centre: [0.0; 2],
+            delta: [0.0; 2],
+            terms: std::array::from_fn(|j| landing.e[j].map(|part| ldexp(part, down * (j as i32 + 1)))),
+            m: landing.n,
+            n: landing.n,
+        }
+    }
+
+    /// The same points seen from another centre.
+    fn moved(&self, centre: [f64; 2]) -> Self {
+        let shift = [centre[0] - self.centre[0], centre[1] - self.centre[1]];
+        // Horner's method on polynomials: `sum = sum·(u + shift) + term`.
+        let mut constant = [0.0; 2];
+        let mut sum = [[0.0; 2]; ORDER];
+        for term in self.terms.iter().rev().chain([&self.delta]) {
+            for j in (0..ORDER).rev() {
+                let lower = if j == 0 { constant } else { sum[j - 1] };
+                let moved = cmul(sum[j], shift);
+                sum[j] = [moved[0] + lower[0], moved[1] + lower[1]];
+            }
+            let moved = cmul(constant, shift);
+            constant = [moved[0] + term[0], moved[1] + term[1]];
+        }
+        Self {
+            centre,
+            delta: constant,
+            terms: sum,
+            ..*self
+        }
+    }
+
+    /// Iterates for as long as the terms stand for every point within `radius`, up to `limit` iterations in.
+    fn carry_on(mut self, values: &[OrbitValue], bailout: f32, k0: i32, radius: f64, limit: usize) -> Self {
+        let scale = pow2(k0);
+        let c = self.centre.map(|part| part * scale);
+        // Compared as squares.
+        let allowed = LEAST * LEAST;
+        let powers: [f64; DROPPED] = std::array::from_fn(|i| radius.powi(2 * (TERMS + i) as i32));
+        while self.n < limit {
+            let z = unsplit(values[self.m]);
+            let full = [z[0] + self.delta[0], z[1] + self.delta[1]];
+            let mut terms = stepped(&self.terms, full.map(|part| 2.0 * part));
+            terms[0][0] += scale;
+            let step = cmul([z[0] + full[0], z[1] + full[1]], self.delta);
+            let delta = [step[0] + c[0], step[1] + c[1]];
+
+            let first = norm_sqr_f64(terms[0]);
+            let dropped = |i: usize| norm_sqr_f64(terms[TERMS + i]) * powers[i];
+            let next = unsplit(values[self.m + 1]);
+            let full = [next[0] + delta[0], next[1] + delta[1]];
+            let size = norm_sqr_f64(full);
+            // No point may escape. The terms after the first add less than half of it.
+            let largest = 2.0 * (size + 2.25 * first * radius * radius);
+            // Beside a deep minibrot the orbit returns so close to zero that the squares would underflow.
+            let held = first > SMALLEST && size > SMALLEST;
+            let holds = held && largest < bailout as f64 && (0..DROPPED).all(|i| dropped(i) <= allowed * first);
+            if !holds {
+                break;
+            }
+            (self.terms, self.delta) = (terms, delta);
+            (self.m, self.n) = (self.m + 1, self.n + 1);
+            if size < norm_sqr_f64(delta) || self.m + 1 >= values.len() {
+                (self.delta, self.m) = (full, 0);
+            }
+        }
+        self
+    }
+
+    /// The starts of a view's tiles, by halving the view until they are small enough.
+    fn split(self, values: &[OrbitValue], bailout: f32, grid: &Grid, max_iterations: usize) -> Starts {
+        let (width, height) = grid.size;
+        let pixel = norm_sqr_f64(grid.step_x).sqrt();
+        let limit = max_iterations.saturating_sub(1);
+        let mut side = TILE;
+        while side < width.max(height) {
+            side *= 2;
+        }
+        let (mut across, mut clusters) = (1, vec![self]);
+        loop {
+            // Half a tile's diagonal, and a few pixels for points just outside.
+            let radius = (side as f64 * std::f64::consts::FRAC_1_SQRT_2 + 3.0) * pixel;
+            // The first level only covers what the whole view's series already does.
+            if side == TILE || clusters.len() > 1 || side < width.max(height) {
+                let (columns, rows) = (width.div_ceil(side).max(1), height.div_ceil(side).max(1));
+                let longest = (WORK / (columns * rows)).max(SHORTEST);
+                let carried = |index: usize| {
+                    let (x, y) = (index % columns, index / columns);
+                    let parent: &Cluster = match clusters.len() {
+                        1 => &clusters[0],
+                        _ => &clusters[y / 2 * across + x / 2],
+                    };
+                    let middle = |cell: usize| (cell as f64 + 0.5) * side as f64;
+                    let limit = limit.min(parent.n + longest);
+                    parent
+                        .moved(grid.at(middle(x), middle(y)))
+                        .carry_on(values, bailout, grid.k0, radius, limit)
+                };
+                let count = 0..columns * rows;
+                // A browser's main thread must not wait for others.
+                clusters = if cfg!(target_arch = "wasm32") {
+                    count.map(carried).collect()
+                } else {
+                    count.into_par_iter().map(carried).collect()
+                };
+                across = columns;
+            }
+            if side == TILE {
+                break;
+            }
+            side /= 2;
+        }
+        let radius = TILE as f64 * pixel;
+        Starts {
+            across,
+            tiles: clusters.iter().map(|cluster| cluster.start(radius)).collect(),
+        }
+    }
+
+    /// `radius` is about how far the points are from the centre.
+    fn start(&self, radius: f64) -> Start {
+        let largest = norm_sqr_f64(self.delta)
+            .sqrt()
+            .max(norm_sqr_f64(self.terms[0]).sqrt() * radius);
+        let exponent = exponent_f64(largest);
+        let narrow = |part: f64| flush(ldexp(part, -exponent) as f32);
+        Start {
+            centre: self.delta.map(narrow),
+            exponent,
+            index: self.m as u32,
+            skip: self.n as u32,
+            padding: [0; 3],
+            terms: std::array::from_fn(|j| self.terms[j].map(narrow)),
+            slopes: std::array::from_fn(|j| self.terms[j].map(|part| narrow((j + 1) as f64 * part))),
+        }
+    }
+}
+
 /// A start `n` iterations in for `|δc|` up to `2^reach`. The coefficient of `δc^j` is stored times `2^(reach·j)`.
 #[derive(Clone, Copy, Debug)]
 struct Landing {
     reach: i32,
     n: usize,
-    e: [[f64; 2]; TERMS + DROPPED],
+    e: [[f64; 2]; ORDER],
 }
 
 /// Recent landings. Scaling by a power of two is exact, so a search can continue from a landing for a larger reach and
@@ -136,25 +422,12 @@ impl Landing {
         let reach_c = pow2(reach);
         let mut landing = from.map(|from| from.scaled(reach));
         // Scaled by the reach, so that their sizes compare. Underflow to zero is harmless.
-        let mut e = landing.map_or([[0.0; 2]; TERMS + DROPPED], |landing| landing.e);
+        let mut e = landing.map_or([[0.0; 2]; ORDER], |landing| landing.e);
         let limit = limit.min(values.len().saturating_sub(2));
         for n in landing.map_or(0, |landing| landing.n) + 1..=limit {
             let z = unsplit(values[n - 1]);
             let twice = [2.0 * z[0], 2.0 * z[1]];
-            let mut next = [[0.0; 2]; TERMS + DROPPED];
-            for j in 0..e.len() {
-                let mut sum = cmul(twice, e[j]);
-                // The `δ²` part: every pair whose powers add up to this one's.
-                for i in 0..j / 2 {
-                    let pair = cmul(e[i], e[j - 1 - i]);
-                    sum = [sum[0] + 2.0 * pair[0], sum[1] + 2.0 * pair[1]];
-                }
-                if j % 2 == 1 {
-                    let pair = cmul(e[j / 2], e[j / 2]);
-                    sum = [sum[0] + pair[0], sum[1] + pair[1]];
-                }
-                next[j] = sum;
-            }
+            let mut next = stepped(&e, twice);
             next[0][0] += reach_c;
             e = next;
 
@@ -177,107 +450,120 @@ impl Landing {
     }
 }
 
-impl Series {
-    fn at(landing: &Landing, k0: i32, reach: i32) -> Self {
-        debug_assert_eq!(landing.reach, k0 + reach);
-        let scaled = |j: usize, part: usize| landing.e[j][part] * pow2(-reach * (j as i32 + 1));
-        let exponent = exponent_f64(scaled(0, 0).abs().max(scaled(0, 1).abs()));
-        let down = pow2(-exponent);
-        Self {
-            skip: landing.n,
-            exponent,
-            terms: std::array::from_fn(|j| {
-                let b = [0, 1].map(|part| scaled(j, part) * down);
-                let slope = b.map(|part| part * (j + 1) as f64);
-                [b[0], b[1], slope[0], slope[1]].map(|v| flush(v as f32))
-            }),
-        }
-    }
-
-    /// `Σ cⱼ·d^(j-1)`, where `cⱼ` is the pair in term `j` that starts at `part`.
-    #[inline(always)]
-    fn horner(&self, d: [f32; 2], part: usize) -> [f32; 2] {
-        let pair = |term: &[f32; 4]| [term[part], term[part + 1]];
-        let mut q = pair(&self.terms[TERMS - 1]);
-        for term in self.terms[..TERMS - 1].iter().rev() {
-            let c = pair(term);
-            q = [
-                flush(fma(d[0], q[0], fma(-d[1], q[1], c[0]))),
-                flush(fma(d[0], q[1], fma(d[1], q[0], c[1]))),
-            ];
-        }
-        q
-    }
-
+impl Start {
     /// The starting `δ`, over `2^exponent`.
     #[inline(always)]
-    pub(crate) fn correction(&self, d: [f32; 2]) -> [f32; 2] {
-        cmul_flushed(d, self.horner(d, 0))
+    pub(crate) fn correction(&self, u: [f32; 2]) -> [f32; 2] {
+        let [re, im] = cmul_flushed(u, horner(&self.terms, u));
+        [flush(self.centre[0] + re), flush(self.centre[1] + im)]
     }
 
     /// The starting `∂z/∂c`, over `2^(exponent - k0)`.
     #[inline(always)]
-    pub(crate) fn slope(&self, d: [f32; 2]) -> [f32; 2] {
-        self.horner(d, 2)
+    pub(crate) fn slope(&self, u: [f32; 2]) -> [f32; 2] {
+        horner(&self.slopes, u)
     }
+}
+
+/// `Σ cⱼ·u^(j-1)`.
+#[inline(always)]
+fn horner(terms: &[[f32; 2]; TERMS], u: [f32; 2]) -> [f32; 2] {
+    let mut q = terms[TERMS - 1];
+    for c in terms[..TERMS - 1].iter().rev() {
+        q = [
+            flush(fma(u[0], q[0], fma(-u[1], q[1], c[0]))),
+            flush(fma(u[0], q[1], fma(u[1], q[0], c[1]))),
+        ];
+    }
+    q
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mandelbrot::Mandelbrot;
     use crate::testing::{Random, orbit_of, state};
 
-    fn series_of(values: &[OrbitValue], k0: i32, limit: usize) -> Option<Series> {
-        Landing::find(values, k0 + 1, limit, 65536.0, None).map(|landing| Series::at(&landing, k0, 1))
+    fn landing(values: &[OrbitValue], k0: i32, limit: usize) -> Option<Landing> {
+        Landing::find(values, k0 + 1, limit, 65536.0, None)
     }
 
-    /// `δ_n` and `∂z/∂c` by the exact recurrence.
-    fn stepped(values: &[OrbitValue], dc: [f64; 2], n: usize) -> ([f64; 2], [f64; 2]) {
-        let (mut delta, mut u) = ([0.0; 2], [0.0; 2]);
-        for &value in &values[..n] {
-            let z = unsplit(value);
-            let full = [2.0 * (z[0] + delta[0]), 2.0 * (z[1] + delta[1])];
-            let slope = cmul(full, u);
-            u = [slope[0] + 1.0, slope[1]];
-            let sum = cmul([2.0 * z[0] + delta[0], 2.0 * z[1] + delta[1]], delta);
-            delta = [sum[0] + dc[0], sum[1] + dc[1]];
+    /// `z_n` and `∂z/∂c` of the point at `dc` from the reference, by the exact recurrence.
+    fn iterated(values: &[OrbitValue], dc: [f64; 2], n: usize) -> ([f64; 2], [f64; 2]) {
+        let (mut delta, mut slope, mut m) = ([0.0; 2], [0.0; 2], 0);
+        for _ in 0..n {
+            let z = unsplit(values[m]);
+            let full = [z[0] + delta[0], z[1] + delta[1]];
+            let next = cmul(full.map(|part| 2.0 * part), slope);
+            slope = [next[0] + 1.0, next[1]];
+            let step = cmul([z[0] + full[0], z[1] + full[1]], delta);
+            delta = [step[0] + dc[0], step[1] + dc[1]];
+            m += 1;
+            let z = unsplit(values[m]);
+            let full = [z[0] + delta[0], z[1] + delta[1]];
+            if norm_sqr_f64(full) < norm_sqr_f64(delta) {
+                (delta, m) = (full, 0);
+            }
         }
-        (delta, u)
+        let z = unsplit(values[m]);
+        ([z[0] + delta[0], z[1] + delta[1]], slope)
+    }
+
+    fn grid(k0: i32, size: (usize, usize)) -> Grid {
+        let step = 2.0 / size.0 as f64;
+        let turned = [step * 0.8, step * 0.6];
+        Grid {
+            k0,
+            step_x: turned,
+            step_y: [-turned[1], turned[0]],
+            origin: [-0.3, -1.1],
+            size,
+        }
     }
 
     #[test]
-    fn a_pixel_starts_where_stepping_takes_it() {
-        let values = orbit_of([-0.743_643_9, 0.131_825_9], 3000);
+    fn a_pixel_starts_where_iterating_takes_it() {
+        let values = orbit_of([-0.743_643_9, 0.131_825_9], 20_000);
         let mut random = Random::new();
-        let mut last = 0;
-        for k0 in [-14, -20, -25, -30, -45, -60, -90, -200] {
-            let series = series_of(&values, k0, 3000).expect("a deep view has a head start");
-            assert!(
-                series.skip >= last,
-                "the deeper, the longer: {} after {last}",
-                series.skip
+        for k0 in [-14, -20, -30, -40] {
+            let view = grid(k0, (640, 400));
+            let whole = HeadStarts::default()
+                .whole(&values, 65536.0, k0, view.reach(), 20_000)
+                .expect("a deep view has a head start");
+            let starts = HeadStarts::default().tiles(&values, 65536.0, &view, 20_000).unwrap();
+            assert_eq!(
+                (starts.across, starts.tiles.len()),
+                (640 / TILE, 640 / TILE * 400usize.div_ceil(TILE))
             );
-            last = series.skip;
+            assert!(starts.tiles.iter().all(|tile| tile.skip >= whole.skip));
+            assert!(
+                starts.mean_skip() > whole.skip as f64 + 5.0,
+                "2^{k0}: {}",
+                starts.mean_skip()
+            );
             for _ in 0..200 {
-                let mut part = || random.below(2801) as f32 / 1000.0 - 1.4;
-                let d = [part(), part()];
-                let dc = d.map(|part| part as f64 * pow2(k0));
-                let (delta, u) = stepped(&values, dc, series.skip);
-                let first = series.terms[0][0].hypot(series.terms[0][1]) as f64;
-                let near = |got: [f32; 2], scale: i32, want: [f64; 2], term: f64| {
-                    let want = want.map(|part| part * pow2(-scale));
-                    let off = (got[0] as f64 - want[0]).hypot(got[1] as f64 - want[1]);
-                    off <= 4e-7 * want[0].hypot(want[1]).max(term)
+                let (x, y) = (random.below(640) as f32 + 0.5, random.below(400) as f32 + 0.5);
+                let (start, e) = starts.at(x, y);
+                assert!(e.iter().all(|part| part.abs() <= 0.5 * TILE as f32));
+                let across = |step: [f64; 2], down: [f64; 2]| {
+                    [0, 1].map(|part| (e[0] as f64 * step[part] + e[1] as f64 * down[part]) as f32)
                 };
-                let reach = d[0].hypot(d[1]) as f64;
+                let u = across(view.step_x, view.step_y);
+                let dc = view.at(x as f64, y as f64).map(|part| part * pow2(k0));
+                let (z, slope) = iterated(&values, dc, start.skip as usize);
+                let near = |got: [f32; 2], exponent: i32, base: [f64; 2], want: [f64; 2], size: f64| {
+                    let got = [0, 1].map(|part| base[part] + ldexp(got[part] as f64, exponent));
+                    (got[0] - want[0]).hypot(got[1] - want[1]) <= 1e-5 * size
+                };
+                let reference = unsplit(values[start.index as usize]);
                 assert!(
-                    near(series.correction(d), series.exponent, delta, first * reach),
-                    "2^{k0}: {d:?}"
+                    near(start.correction(u), start.exponent, reference, z, 1.0),
+                    "2^{k0}, {x} {y}"
                 );
-                assert!(near(series.slope(d), series.exponent - k0, u, first), "2^{k0}: {d:?}");
-                let z = unsplit(values[series.skip]);
-                assert!(3.0 * delta[0].hypot(delta[1]) < z[0].hypot(z[1]));
+                let size = slope[0].hypot(slope[1]);
+                assert!(
+                    near(start.slope(u), start.exponent - k0, [0.0; 2], slope, size),
+                    "2^{k0}, {x} {y}"
+                );
             }
         }
     }
@@ -285,14 +571,14 @@ mod tests {
     #[test]
     fn a_landing_carried_on_is_the_one_walked_to() {
         let values = orbit_of([-0.743_643_9, 0.131_825_9], 3000);
-        let fresh = |k0, limit| series_of(&values, k0, limit);
         let mut kept = Landings::default();
         let mut carried = |k0, limit| {
             let landing = Landing::find(&values, k0 + 1, limit, 65536.0, kept.nearest(k0 + 1, limit).as_ref())?;
             kept.keep(landing);
             assert!(kept.0.len() <= KEPT);
-            Some(Series::at(&landing, k0, 1))
+            Some(Cluster::of(&landing, k0).start(2.0))
         };
+        let fresh = |k0, limit| landing(&values, k0, limit).map(|landing| Cluster::of(&landing, k0).start(2.0));
         for k0 in (-990..=-14).rev().step_by(7).chain([-400, -20, -30, -950]) {
             assert_eq!(carried(k0, 3000), fresh(k0, 3000), "2^{k0}");
         }
@@ -302,7 +588,7 @@ mod tests {
     #[test]
     fn it_lands_inside_the_budget_and_the_orbit() {
         let values = orbit_of([-0.743_643_9, 0.131_825_9], 3000);
-        let skip = |values: &[OrbitValue], k0, limit| series_of(values, k0, limit).map(|s| s.skip);
+        let skip = |values: &[OrbitValue], k0, limit| landing(values, k0, limit).map(|landing| landing.n);
         assert!(skip(&values, -200, 3000).unwrap() > 1000);
         assert!(skip(&values, -200, 500).unwrap() <= 500);
         assert!(skip(&values[..400], -200, 3000).unwrap() <= 398);
@@ -313,16 +599,64 @@ mod tests {
             assert_eq!(skip(&values[..short], -200, 3000), None);
         }
         assert_eq!(skip(&values, 0, 3000), None);
+
+        for limit in [100, 1100, 1200] {
+            let starts = HeadStarts::default()
+                .tiles(&values, 65536.0, &grid(-200, (200, 100)), limit)
+                .unwrap();
+            assert!(starts.tiles.iter().all(|tile| (tile.skip as usize) < limit));
+        }
+    }
+
+    /// Inside the set the pixels never drift apart, so only the work limit stops a tile.
+    #[test]
+    fn tiles_inside_the_set_stop() {
+        let values = orbit_of([-0.1, 0.05], 2_000_000);
+        let together = Cluster {
+            centre: [0.0; 2],
+            delta: [0.0; 2],
+            terms: [[0.0; 2]; ORDER],
+            m: 0,
+            n: 0,
+        };
+        let starts = together.split(&values, 65536.0, &grid(-40, (640, 400)), 2_000_000);
+        assert!(starts.tiles.iter().all(|tile| (tile.skip as usize) < 4 * WORK));
+    }
+
+    /// Regression test: the squares underflowed, and points that escape were drawn as inside.
+    #[test]
+    fn head_starts_change_no_count_beside_minibrots() {
+        for name in ["minibrot60", "minibrot298"] {
+            let m = crate::testing::ready(name, 1280, 720);
+            let (orbit, basis) = (m.active_orbit().unwrap(), m.perturbation_basis());
+            let (mut skipped, mut differ, mut passes) = (0, 0, [0, 0]);
+            let points = (0..16).flat_map(|x| (0..9).map(move |y| (x as f32 * 80.0 + 20.5, y as f32 * 80.0 + 20.5)));
+            for (x, y) in points {
+                let count = |head| {
+                    let (d, k) = (basis.at(x, y), basis.scale_exponent);
+                    crate::perturbation::tally_perturbation(orbit, d, k, m.max_iterations, m.bailout, head, true).1
+                };
+                let (with, without) = (count(basis.head(x, y)), count(None));
+                skipped += basis.head(x, y).map_or(0, |head| head.start.skip);
+                differ += (with.iterations.abs_diff(without.iterations) > 2) as usize;
+                passes = [passes[0] + with.passes, passes[1] + without.passes];
+            }
+            assert!(skipped > 0 && differ <= 5, "{name}: {differ} of 144 differ");
+            assert!(passes[0] < 2 * passes[1], "{name}: {passes:?}");
+        }
     }
 
     #[test]
-    fn a_deep_view_has_one_unless_it_stripes() {
-        let start = |m: &Mandelbrot| m.perturbation_basis().start;
+    fn a_view_keeps_its_starts_and_has_none_with_stripes() {
         let mut m = state("deep10");
         m.update_perturbation_state();
-        let first = start(&m).expect("a head start");
-        assert!(first.skip > 100 && start(&m) == Some(first));
+        let starts = m.perturbation_basis().starts.expect("a head start");
+        assert!(Arc::ptr_eq(&starts, &m.perturbation_basis().starts.unwrap()));
+        assert_eq!(starts.across, m.width.div_ceil(TILE));
+        // Points just outside belong to the nearest tile.
+        assert_eq!(starts.at(-1.0, -1.0).0, &starts.tiles[0]);
+        assert_eq!(starts.at(1e6, 1e6).0, starts.tiles.last().unwrap());
         m.stripes.enabled = true;
-        assert_eq!(start(&m), None);
+        assert!(m.perturbation_basis().starts.is_none());
     }
 }

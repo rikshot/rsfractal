@@ -66,7 +66,7 @@ pub(crate) struct Bench {
     states: Vec<String>,
 }
 
-fn size(value: &str) -> Result<(usize, usize), String> {
+pub(crate) fn size(value: &str) -> Result<(usize, usize), String> {
     value
         .split_once('x')
         .and_then(|(width, height)| Some((width.parse().ok()?, height.parse().ok()?)))

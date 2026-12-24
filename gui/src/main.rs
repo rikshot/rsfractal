@@ -15,6 +15,7 @@ use winit::keyboard::KeyCode;
 use winit::window::Window;
 
 mod bench;
+mod by_hand;
 mod headless;
 mod shell;
 
@@ -306,6 +307,8 @@ enum Mode {
     Flight(headless::Flight),
     #[command(long_flag = "bench")]
     Bench(bench::Bench),
+    #[command(long_flag = "by-hand")]
+    ByHand(by_hand::ByHand),
 }
 
 impl Args {
@@ -314,6 +317,7 @@ impl Args {
         match (self.mode, self.rerender.state) {
             (Some(Mode::Flight(flight)), _) => flight.run(),
             (Some(Mode::Bench(bench)), _) => bench.run(),
+            (Some(Mode::ByHand(by_hand)), _) => by_hand.run(),
             (None, Some(state)) => headless::rerender(&state, self.rerender.samples, self.rerender.idle),
             (None, None) => Ok(EventLoop::new()?.run_app(&mut App::default())?),
         }

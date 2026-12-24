@@ -258,7 +258,7 @@ fn production(m: &Mandelbrot, orbit: &ReferenceOrbit, rows: bool) -> (Vec<Escape
     let mut escapes = vec![(0.0, 0); m.width * m.height];
     let tally = escapes
         .par_iter_mut()
-        .zip(deltas(m, basis))
+        .zip(deltas(m, &basis))
         .map(|(escape, d)| {
             let k = basis.scale_exponent;
             let (norm_sq, tally) = tally_perturbation(orbit, d, k, m.max_iterations, m.bailout, None, rows);
@@ -285,7 +285,7 @@ fn modelled(m: &Mandelbrot, orbit: &ReferenceOrbit, z: &[Cx], table: &LaTable, m
     let mut escapes = vec![(0.0, 0); m.width * m.height];
     let tally = escapes
         .par_iter_mut()
-        .zip(deltas(m, basis))
+        .zip(deltas(m, &basis))
         .fold(Tally::default, |mut tally, (escape, d)| {
             let k = basis.scale_exponent;
             *escape = model::iterate(orbit, z, table, model, d, k, m.max_iterations, m.bailout, &mut tally);

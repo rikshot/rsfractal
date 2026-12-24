@@ -4,7 +4,10 @@ use rsfractal_mandelbrot::mandelbrot::{Mandelbrot, PerturbationBasis, pixel_cent
 use rsfractal_mandelbrot::perturbation::{LoopTally, tally_perturbation};
 
 /// The scaled `δc` of each pixel, row-major.
-pub fn deltas(m: &Mandelbrot, basis: PerturbationBasis) -> impl IndexedParallelIterator<Item = [f32; 2]> {
+pub fn deltas<'a>(
+    m: &Mandelbrot,
+    basis: &'a PerturbationBasis,
+) -> impl IndexedParallelIterator<Item = [f32; 2]> + use<'a> {
     let width = m.width;
     (0..width * m.height).into_par_iter().map(move |index| {
         let (x, y) = pixel_centre(index, width);
@@ -17,9 +20,10 @@ pub fn tallies(m: &Mandelbrot) -> Option<impl IndexedParallelIterator<Item = Loo
     let orbit = m.active_orbit()?;
     let basis = m.perturbation_basis();
     let rows = m.linear_table().is_some();
-    let (k, start) = (basis.scale_exponent, basis.start);
-    Some(
-        deltas(m, basis)
-            .map(move |d| tally_perturbation(orbit, d, k, m.max_iterations, m.bailout, start.as_ref(), rows).1),
-    )
+    let width = m.width;
+    Some((0..width * m.height).into_par_iter().map(move |index| {
+        let (x, y) = pixel_centre(index, width);
+        let (d, k) = (basis.at(x, y), basis.scale_exponent);
+        tally_perturbation(orbit, d, k, m.max_iterations, m.bailout, basis.head(x, y), rows).1
+    }))
 }

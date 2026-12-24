@@ -78,11 +78,11 @@ fn main() {
         );
         let per = |count: u64| count as f64 / tally.pixels as f64;
         println!(
-            "    per pixel: {:.1} iterations, {} of them its head start, {:.1} passes, {:.1} lookups, \
+            "    per pixel: {:.1} iterations, {:.0} of them its head start, {:.1} passes, {:.1} lookups, \
              {:.2} runs covering {:.1} iterations, {:.2} rows covering {:.1}, {:.2} rebases, \
              {:.3} rescaled ({:.3} for d out of range)",
             per(tally.iterations),
-            m.perturbation_basis().start.map_or(0, |start| start.skip),
+            m.perturbation_basis().starts.map_or(0.0, |starts| starts.mean_skip()),
             per(tally.passes),
             per(tally.lookups),
             per(tally.runs_taken()),

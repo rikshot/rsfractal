@@ -26,6 +26,8 @@ pub(crate) struct FrameKey {
     /// `None` on the GPU.
     cpu: Option<Rendering>,
     pub(crate) size: (u32, u32),
+    /// Drawn with points of earlier frames, so only close to exact.
+    moving: bool,
 }
 
 /// If only this changes, the GPU recolours without iterating again.
@@ -74,6 +76,8 @@ pub struct Viewer {
     /// Samples per pixel in the frame on show: 1 for a plain frame.
     pub(crate) subframes: usize,
     pub(crate) cpu_frame: CpuFrame,
+    /// When the user last zoomed or dragged.
+    moved: Option<Instant>,
 }
 
 pub(crate) enum Screen {
@@ -81,6 +85,13 @@ pub(crate) enum Screen {
     /// `None` until the first CPU frame.
     Texture(Option<egui::TextureHandle>),
 }
+
+/// While the user moves a view whose exact frame takes longer than this, points are reused from frame to
+/// frame. At 60 Hz a frame is 16.7 ms.
+const HEAVY_MS: f64 = 11.0;
+
+/// How long a view must hold still before its exact frame is drawn.
+const SETTLED: Duration = Duration::from_millis(120);
 
 /// Nothing wakes the window when reference work finishes, so it polls.
 const REFERENCE_POLL: Duration = Duration::from_millis(15);
@@ -104,6 +115,7 @@ impl Default for Viewer {
             cycling: None,
             subframes: 0,
             cpu_frame: CpuFrame::default(),
+            moved: None,
         }
     }
 }
@@ -534,9 +546,16 @@ impl Viewer {
             let delta = touch.translation_delta * scale;
             self.by_hand().pan(delta.x as f64, delta.y as f64);
             zoom_at(self.by_hand(), touch.center_pos, 1.0 / touch.zoom_delta as f64);
+            if delta != egui::Vec2::ZERO || touch.zoom_delta != 1.0 {
+                self.moved = Some(Instant::now());
+            }
         } else if response.dragged() {
             let delta = response.drag_delta() * scale;
             self.by_hand().pan(delta.x as f64, delta.y as f64);
+            // The button may be held without moving.
+            if delta != egui::Vec2::ZERO {
+                self.moved = Some(Instant::now());
+            }
         }
         if response.double_clicked()
             && let Some(at) = response.interact_pointer_pos()
@@ -574,6 +593,7 @@ impl Viewer {
             && let Some(at) = response.hover_pos()
         {
             zoom_at(self.by_hand(), at, factor);
+            self.moved = Some(Instant::now());
         }
 
         match &self.screen {
@@ -624,16 +644,31 @@ impl Viewer {
             self.wants_subframe()
         };
         if refining || self.flying() {
-            Some(Duration::ZERO)
-        } else {
-            self.reference_poll()
+            return Some(Duration::ZERO);
         }
+        let moving = self.last_keys.as_ref().is_some_and(|(last, _)| last.moving);
+        [self.reference_poll(), self.settles_in().filter(|_| moving)]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    /// `None` if the user isn't moving the view.
+    fn settles_in(&self) -> Option<Duration> {
+        SETTLED
+            .checked_sub(self.moved?.elapsed())
+            .filter(|left| !left.is_zero())
     }
 
     /// The renderer must be in sync with the view. Returns whether another subframe
     /// is wanted.
     pub(crate) fn prepare_frame(&mut self, resources: &mut FractalResources) -> bool {
-        let keys = self.keys(&self.mandelbrot, true);
+        let mut keys = self.keys(&self.mandelbrot, true);
+        keys.0.moving = self.settles_in().is_some() && resources.moves() && {
+            // Once points are reused, there is no exact frame to time.
+            let reusing = self.last_keys.as_ref().is_some_and(|(last, _)| last.moving);
+            reusing || resources.renderer.exact_ms() > HEAVY_MS
+        };
         let drawn = !resources.needs_render;
         let samples = match self.due(&keys) {
             // A Live histogram lags a frame: recolour with its own counts before
@@ -644,7 +679,10 @@ impl Viewer {
             Some(samples) if drawn && resources.renderer.refines(keys.0.size) => samples,
             _ => return false,
         };
-        resources.put(Frame::of(&self.mandelbrot, keys.1.colour, samples - 1));
+        resources.put(match keys.0.moving {
+            true => Frame::moving(&self.mandelbrot, keys.1.colour),
+            false => Frame::of(&self.mandelbrot, keys.1.colour, samples - 1),
+        });
         (self.last_keys, self.subframes) = (Some(keys), samples);
         self.wants_subframe()
     }
@@ -668,6 +706,7 @@ impl Viewer {
             uniforms: Uniforms::of(view, PIXEL_CENTRE),
             cpu: (!on_gpu).then_some(view.rendering),
             size,
+            moving: false,
         };
         let colour_key = ColourKey {
             palette: PaletteKey::of(view),
@@ -691,6 +730,7 @@ impl Viewer {
         self.mandelbrot.antialiasing
             && self.flight.is_none()
             && self.reference_work.is_none()
+            && !self.last_keys.as_ref().is_some_and(|(last, _)| last.moving)
             && self.subframes < self.mandelbrot.samples
     }
 
@@ -1509,6 +1549,37 @@ mod tests {
             assert_eq!(window.frame(&mut viewer).1, AT_ONCE, "the flight's next");
             assert!(!viewer.wants_subframe() && viewer.subframes == 1);
         }
+    }
+
+    /// Moved by hand, a heavy view reuses points until it holds still. A light one never does, nor does the
+    /// flight, which is a benchmark.
+    #[test]
+    fn only_a_heavy_view_moved_by_hand_reuses_points() {
+        let mut viewer = Viewer::default();
+        viewer.mandelbrot.set_resolution(64, 48);
+        viewer.mandelbrot.antialiasing = false;
+        let mut window = Window::new(gpu());
+        let reuses = |window: &Window| window.resources.renderer.moving_quality().is_some();
+        viewer.start_flight();
+        window.resources.renderer.set_exact_ms(100.0);
+        window.frame(&mut viewer);
+        assert!(!reuses(&window));
+
+        viewer.by_hand().zoom_toward(0.5, 0.5, 0.9);
+        viewer.moved = Some(Instant::now());
+        window.resources.renderer.set_exact_ms(1.0);
+        window.frame(&mut viewer);
+        assert!(!reuses(&window));
+
+        window.resources.renderer.set_exact_ms(100.0);
+        viewer.by_hand().zoom_toward(0.5, 0.5, 0.9);
+        viewer.moved = Some(Instant::now());
+        let (_, next) = window.frame(&mut viewer);
+        assert!(reuses(&window) && next.is_some_and(|next| next <= SETTLED));
+        viewer.moved = Instant::now().checked_sub(SETTLED);
+        let (shown, next) = window.frame(&mut viewer);
+        assert!(!reuses(&window) && next.is_none());
+        assert!(shown == viewer.mandelbrot.image(1));
     }
 
     #[test]
