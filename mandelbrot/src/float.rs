@@ -43,10 +43,10 @@ pub(crate) fn exponent_f64(v: f64) -> i32 {
     ((v.to_bits() >> 52) & 0x7FF) as i32 - 1023
 }
 
-/// `v·2^e` for `e` in `-1022..=1023`, with a subnormal result flushed.
+/// `v·2^e` for `e ≤ 127`, with a subnormal result flushed. Zero for `e < -126`, like `pow2` in `common.wgsl`.
 #[inline(always)]
 pub(crate) fn ldexp(v: f32, e: i32) -> f32 {
-    flush((v as f64 * pow2(e)) as f32)
+    flush(v * f32::from_bits(((e.max(-127) + 127) as u32) << 23))
 }
 
 /// The `e` in `v = f·2^e`, `f` in `[½, 1)`, for positive `v`; -126 for zero and subnormals.

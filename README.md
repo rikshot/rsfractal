@@ -276,9 +276,9 @@ to detect.
   rebuilding only its table for a wider frame.
 - **The head start.** Neighbouring pixels of a deep view stay together for most
   of their iterations, so those are done once for all of them, on the CPU
-  (`mandelbrot/src/series.rs`). A power series of eight terms around the reference
+  (`mandelbrot/src/series.rs`). A power series of 16 terms around the reference
   serves the whole view until its corners drift apart, then one per quarter, and
-  so on down to tiles of 32 pixels. Each pixel starts where its tile's series
+  so on down to tiles of 64 pixels. Each pixel starts where its tile's series
   stops being exact to f32's rounding. At 1e-160 that leaves about 700 of 33,000
   iterations per pixel. Against the ground truth it is as accurate as taking
   every step. Not with stripes on, which need every iteration.
@@ -337,7 +337,10 @@ to detect.
   zoom of about 1e-27 one scale holds all that a pixel computes, and the shader
   is built without what moves it. A view without a table gets a shorter loop still
   (`gpu/src/alone.wgsl`), and the few pixels it can't draw go through the full one.
-  None of this changes a bit of the image.
+  That loop and the direct one take four steps between tests for an escape,
+  because the tests cost the GPU as much as the arithmetic; an escaped point only
+  gets larger, so the last of the four tells, and the step it happened at is
+  looked up afterwards. None of this changes a bit of the image.
 
 ## Tests
 

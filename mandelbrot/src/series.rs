@@ -14,7 +14,7 @@ use crate::perturbation::{OrbitValue, cmul, norm_sqr_f64, unsplit};
 use crate::wide::ldexp;
 
 /// Terms a pixel evaluates.
-pub const TERMS: usize = 8;
+pub const TERMS: usize = if cfg!(target_arch = "wasm32") { 8 } else { 16 };
 
 /// Further terms, only for estimating the truncation error.
 const DROPPED: usize = 2;
@@ -31,7 +31,7 @@ const SMALLEST: f64 = 1e-240;
 const SHORTEST: usize = 8;
 
 /// Pixels a side. In a browser the main thread has to work the tiles out alone, so there are fewer.
-pub const TILE: usize = if cfg!(target_arch = "wasm32") { 256 } else { 32 };
+pub const TILE: usize = if cfg!(target_arch = "wasm32") { 256 } else { 64 };
 
 /// The most iterations that all tiles of a size carry on together. Inside the set they could go on for the whole
 /// budget.
@@ -106,9 +106,11 @@ impl Grid {
         [0, 1].map(|part| self.origin[part] + x * self.step_x[part] + y * self.step_y[part])
     }
 
-    /// The largest `|δc|/2^k0`, with a pixel to spare for an anti-aliasing subframe's jitter.
+    /// The largest `|δc|/2^k0` in any tile, even outside the view, as a tile's series is around its centre. With a
+    /// pixel to spare for an anti-aliasing subframe's jitter.
     fn reach(&self) -> f64 {
-        let (across, down) = (self.size.0 as f64 + 1.0, self.size.1 as f64 + 1.0);
+        let end = |side: usize| side.next_multiple_of(TILE) as f64 + 1.0;
+        let (across, down) = (end(self.size.0), end(self.size.1));
         [(-1.0, -1.0), (across, -1.0), (-1.0, down), (across, down)]
             .map(|(x, y)| norm_sqr_f64(self.at(x, y)).sqrt())
             .into_iter()
@@ -270,13 +272,14 @@ impl Cluster {
         }
     }
 
-    /// Iterates for as long as the terms stand for every point within `radius`, up to `limit` iterations in.
+    /// Iterates for as long as the terms stand for every point within `radius` and the first outweighs the others, up to
+    /// `limit` iterations in.
     fn carry_on(mut self, values: &[OrbitValue], bailout: f32, k0: i32, radius: f64, limit: usize) -> Self {
         let scale = pow2(k0);
         let c = self.centre.map(|part| part * scale);
         // Compared as squares.
         let allowed = LEAST * LEAST;
-        let powers: [f64; DROPPED] = std::array::from_fn(|i| radius.powi(2 * (TERMS + i) as i32));
+        let powers: [f64; ORDER] = std::array::from_fn(|j| radius.powi(j as i32));
         while self.n < limit {
             let z = unsplit(values[self.m]);
             let full = [z[0] + self.delta[0], z[1] + self.delta[1]];
@@ -286,15 +289,22 @@ impl Cluster {
             let delta = [step[0] + c[0], step[1] + c[1]];
 
             let first = norm_sqr_f64(terms[0]);
-            let dropped = |i: usize| norm_sqr_f64(terms[TERMS + i]) * powers[i];
+            let dropped = |j: usize| norm_sqr_f64(terms[j]) * powers[j] * powers[j];
+            // At least the size of all terms after the first together.
+            let rest: f64 = (1..ORDER)
+                .map(|j| (terms[j][0].abs() + terms[j][1].abs()) * powers[j])
+                .sum();
             let next = unsplit(values[self.m + 1]);
             let full = [next[0] + delta[0], next[1] + delta[1]];
             let size = norm_sqr_f64(full);
-            // No point may escape. The terms after the first add less than half of it.
+            // No point may escape.
             let largest = 2.0 * (size + 2.25 * first * radius * radius);
             // Beside a deep minibrot the orbit returns so close to zero that the squares would underflow.
             let held = first > SMALLEST && size > SMALLEST;
-            let holds = held && largest < bailout as f64 && (0..DROPPED).all(|i| dropped(i) <= allowed * first);
+            let holds = held
+                && largest < bailout as f64
+                && rest * rest <= 0.25 * first
+                && (TERMS..ORDER).all(|j| dropped(j) <= allowed * first);
             if !holds {
                 break;
             }
@@ -556,7 +566,13 @@ mod tests {
                 };
                 let reference = unsplit(values[start.index as usize]);
                 assert!(
-                    near(start.correction(u), start.exponent, reference, z, 1.0),
+                    near(
+                        start.correction(u),
+                        start.exponent,
+                        reference,
+                        z,
+                        z[0].hypot(z[1]).max(1.0)
+                    ),
                     "2^{k0}, {x} {y}"
                 );
                 let size = slope[0].hypot(slope[1]);

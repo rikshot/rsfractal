@@ -40,7 +40,10 @@ impl ByHand {
         let (_, device, queue) = request_device(&wgpu::Instance::default(), None);
         fits(&device.limits(), self.size)?;
         for arg in &self.states {
-            let (dir, view) = load_dump(arg)?;
+            let (dir, mut view) = load_dump(arg)?;
+            view.set_resolution(self.size.0, self.size.1);
+            // The window would work it out in the background and draw nothing meanwhile.
+            view.update_perturbation_state();
             let mut shell = Shell::default();
             shell.viewer.show(view);
             let size = (self.size.0 as u32, self.size.1 as u32);

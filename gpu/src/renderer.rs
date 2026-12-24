@@ -2356,6 +2356,33 @@ mod tests {
         strays.chain(variants).collect()
     }
 
+    /// The shaders look for an escape every four steps, by when a point can be infinite or NaN.
+    #[test]
+    fn escapes_are_found_between_checks() {
+        let (device, queue) = gpu();
+        let mut renderer = MandelbrotRenderer::new(&device, &queue, FRACTAL_FORMAT);
+        let mut alone = 0;
+        for (zoom, deep) in [(0.5, false), (1e-20, true)] {
+            for budget in [1, 2, 3, 5, 66, 1999] {
+                for bailout in [4.0, 1e10, 1e18] {
+                    for shaded in [false, true] {
+                        let mut m = seahorse(zoom, 65, 49, budget);
+                        m.bailout = bailout;
+                        if shaded {
+                            m.shading = both_shadings();
+                        }
+                        m.update_perturbation_state();
+                        assert_eq!(m.perturbation_active(), deep);
+                        let what = format!("zoom {zoom:e}, {budget} steps, bailout {bailout:e}, shaded {shaded}");
+                        draws_alike(&mut renderer, &device, &queue, &m, &what);
+                        alone += Variant::of(&m).for_strays().is_some() as usize;
+                    }
+                }
+            }
+        }
+        assert!(alone > 0);
+    }
+
     /// The reference's own pixel never moves away from it, which the fast shader can't draw.
     #[test]
     fn the_fast_shaders_strays_are_drawn_like_the_rest() {

@@ -846,10 +846,9 @@ pub(crate) fn scale_exponent_for(extent: f64) -> i32 {
     }
 }
 
-/// `ldexp` with its exponent clamped, because WGSL leaves large ones indeterminate, and subnormal results flushed, as
-/// on the GPU.
+/// `v·2^exponent`, saturating at `2^60` so that a square stays finite.
 fn scale_by(v: f32, exponent: i32) -> f32 {
-    ldexp(v, exponent.clamp(-149, 60))
+    ldexp(v, exponent.min(60))
 }
 
 /// [`scale_by`] for a mantissa in `[1, 2]`. Using `scale_by` instead makes LLVM pair the loop's `w` again
@@ -858,9 +857,6 @@ fn scale_by(v: f32, exponent: i32) -> f32 {
 fn scale_mantissa(mantissa: f32, exponent: i32) -> f32 {
     if exponent > -127 {
         (mantissa as f64 * pow2(exponent.min(60))) as f32
-    } else if exponent == -127 {
-        // A mantissa just under 2 rounds up to the smallest normal.
-        flush((mantissa as f64 * pow2(-127)) as f32)
     } else {
         0.0
     }

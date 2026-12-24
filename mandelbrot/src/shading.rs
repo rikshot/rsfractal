@@ -10,18 +10,6 @@ use crate::mandelbrot::{held, turned};
 /// run by at most `2^40`, so it can't overflow between checks.
 const SPAN: f32 = (1u64 << 30) as f32;
 
-/// `2^-e` for `e ≥ 0`, or zero where that is subnormal.
-#[inline(always)]
-fn unit(e: i32) -> f32 {
-    if e > 126 { 0.0 } else { ldexp(1.0, -e) }
-}
-
-/// `v·2^e` for `e ≤ 2`, or zero where `e` may be too low for [`ldexp`].
-#[inline(always)]
-fn lowered(v: f32, e: i32) -> f32 {
-    if e < -149 { 0.0 } else { ldexp(v, e) }
-}
-
 /// `u = ∂z/∂c` as `v·2^e` with `e ≥ 0`, since `|u|` outgrows f32.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Dzdc {
@@ -58,9 +46,8 @@ impl Dzdc {
         let e = self.e + exponent;
         if e >= 0 {
             self.e = e;
-            self.one = unit(e);
+            self.one = ldexp(1.0, -e);
         } else {
-            let e = e.max(-149);
             self.v = [ldexp(self.v[0], e), ldexp(self.v[1], e)];
             self.e = 0;
             self.one = 1.0;
@@ -80,7 +67,7 @@ impl Dzdc {
         let shift = frexp_exponent(size).clamp(-60, 60).max(-self.e);
         self.v = [ldexp(flush(self.v[0]), -shift), ldexp(flush(self.v[1]), -shift)];
         self.e += shift;
-        self.one = unit(self.e);
+        self.one = ldexp(1.0, -self.e);
     }
 
     /// `log2` of the distance estimate `2·|z|·ln|z| / |u|`, in pixels.
@@ -155,7 +142,7 @@ impl Track for Dzdc {
 
     #[inline(always)]
     fn start(&mut self, v: [f32; 2], e: i32) {
-        (self.v, self.e, self.one) = (v, e, unit(e));
+        (self.v, self.e, self.one) = (v, e, ldexp(1.0, -e));
         self.normalise();
     }
 
@@ -183,11 +170,10 @@ impl Track for Dzdc {
             let p = cmul(self.twice_z, self.v);
             let e = self.twice_e + self.e;
             if e >= 0 {
-                self.one = unit(e);
+                self.one = ldexp(1.0, -e);
                 self.v = [p[0] + self.one, p[1]];
                 self.e = e;
             } else {
-                let e = e.max(-149);
                 self.v = [ldexp(p[0], e) + 1.0, ldexp(p[1], e)];
                 self.e = 0;
                 self.one = 1.0;
@@ -219,8 +205,8 @@ impl Track for Dzdc {
             return;
         };
         self.v = [
-            lowered(term[0], term_exp - top) + lowered(b[0], b_exp - top),
-            lowered(term[1], term_exp - top) + lowered(b[1], b_exp - top),
+            ldexp(term[0], term_exp - top) + ldexp(b[0], b_exp - top),
+            ldexp(term[1], term_exp - top) + ldexp(b[1], b_exp - top),
         ];
         self.e = 0;
         self.rescale_by(top);
@@ -455,7 +441,7 @@ mod tests {
         let mut dz = Dzdc {
             v: [1.0, 0.0],
             e: 90,
-            one: unit(90),
+            one: ldexp(1.0, -90),
             ..Default::default()
         };
         dz.at_scaled([1.0, 0.0], -100);
@@ -465,7 +451,7 @@ mod tests {
         let mut dz = Dzdc {
             v: [1.0, 1.0],
             e: 20,
-            one: unit(20),
+            one: ldexp(1.0, -20),
             ..Default::default()
         };
         dz.at_scaled([0.75, 0.0], -10);
@@ -506,7 +492,7 @@ mod tests {
         let mut dz = Dzdc {
             v: [0.0, 0.0],
             e: 100,
-            one: unit(100),
+            one: ldexp(1.0, -100),
             ..Default::default()
         };
         dz.normalise();
@@ -516,8 +502,8 @@ mod tests {
         }
         assert_eq!((dz.v, dz.one), ([0.0, 0.0], 1.0));
         assert_eq!(frexp_exponent(1e-40), frexp_exponent(0.0));
-        assert_eq!(unit(127), 0.0);
-        assert_eq!(unit(126), 2f32.powi(-126));
+        assert_eq!(ldexp(1.0, -127), 0.0);
+        assert_eq!(ldexp(1.0, -126), 2f32.powi(-126));
     }
 
     #[test]

@@ -13,28 +13,62 @@ const LEAST_SQ: f32 = 5.551115123125783e-17;
 const LEAST_START_SQ: f32 = 2.220446049250313e-16;
 
 // Steps between checks for a finished pixel.
-const PASSES: u32 = 32u;
+const PASSES: u32 = 64u;
+
+struct Point {
+    // z_n, and |z_n|^2.
+    full: vec2f,
+    size: f32,
+    dz: Dzdc,
+}
+
+// z_n = Z_m + S*w.
+struct Orbit {
+    w: vec2f,
+    m: u32,
+    // Z_m, not z_n.
+    z: vec2f,
+    at: Point,
+    // Of |w|^2 so far.
+    least: f32,
+}
+
+fn advance(o: ptr<function, Orbit>, d: vec2f) {
+    (*o).w = exact_step((*o).z, (*o).at.full, (*o).w, d);
+    if SHADED {
+        (*o).at.dz = dz_advance((*o).at.dz, 2.0 * (*o).at.full);
+    }
+    (*o).m += 1u;
+    (*o).z = reference[(*o).m];
+    (*o).at.full = fma(vec2f(S), (*o).w, (*o).z);
+    (*o).at.size = norm_sq((*o).at.full);
+}
+
+fn rebase(o: ptr<function, Orbit>) {
+    (*o).w = (*o).at.full * S_INVERSE;
+    (*o).m = 0u;
+    (*o).z = vec2f(0.0, 0.0);
+}
+
+fn rebase_if_closer(o: ptr<function, Orbit>) {
+    let w_sq = norm_sq((*o).w);
+    (*o).least = min((*o).least, w_sq);
+    if (*o).at.size < w_sq * S_SQ {
+        rebase(o);
+    }
+}
 
 @compute @workgroup_size(WORKGROUP)
 fn iterate() {
     let orbit_len = arrayLength(&reference);
     let cap = params.max_iterations;
+    let bailout = params.bailout;
     let pixels = region_pixels();
 
     var pixel: vec2u;
     var d: vec2f;
-    // z_n = Z_m + S*w.
-    var w: vec2f;
-    var m: u32;
+    var o: Orbit;
     var n: u32;
-    // Z_m, not z_n.
-    var z: vec2f;
-    // z_n.
-    var full: vec2f;
-    var full_norm_sq: f32;
-    var least: f32;
-    var dz: Dzdc;
-    var escaped: bool;
     var done = true;
 
     loop {
@@ -51,57 +85,80 @@ fn iterate() {
             let d0 = fma(vec2f(at.x), params.d_step_x, at.y * params.d_step_y) + params.d_origin;
             d = scaled(d0, params.scale_exponent - PINNED);
             let start = start_of(at);
-            w = scaled(start.w, start.k - PINNED);
-            m = start.m;
+            o.w = scaled(start.w, start.k - PINNED);
+            o.m = start.m;
             n = start.n;
-            z = reference[m];
-            full = fma(vec2f(S), w, z);
+            o.z = reference[o.m];
+            o.at.full = fma(vec2f(S), o.w, o.z);
             // Without a head start w is zero.
-            least = select(1.0, 0.0, norm_sq(w) < LEAST_START_SQ);
+            o.least = select(1.0, 0.0, norm_sq(o.w) < LEAST_START_SQ);
             if SHADED {
                 let e = start.k - params.scale_exponent;
-                dz = dz_normalise(Dzdc(start.slope, e, dz_unit(e)));
+                o.at.dz = dz_normalise(Dzdc(start.slope, e, dz_unit(e)));
             }
-            escaped = false;
-            done = least == 0.0;
+            done = o.least == 0.0;
         }
-        let passes = select(min(PASSES, min(cap - n, orbit_len - 1u - m)), 0u, done);
-        for (var i = 0u; i < passes; i++) {
-            w = exact_step(z, full, w, d);
-            if SHADED {
-                dz = dz_step(dz, 2.0 * full);
-            }
-            n += 1u;
-            m += 1u;
-            z = reference[m];
-            full = fma(vec2f(S), w, z);
-            full_norm_sq = norm_sq(full);
-            let w_sq = norm_sq(w);
-            least = min(least, w_sq);
-            if full_norm_sq > params.bailout {
-                // Escaping on the last iteration counts as reaching the cap.
-                escaped = n < cap;
-                done = true;
+        let passes = select(min(PASSES, min(cap - n, orbit_len - 1u - o.m)), 0u, done);
+        var escaped = false;
+        // Four steps at a time, as the checks cost as much as the steps. A point that escapes
+        // only gets larger, up to infinity or NaN, so the last step tells.
+        for (var i = passes / 4u; i > 0u; i--) {
+            advance(&o, d);
+            let first = o.at;
+            rebase_if_closer(&o);
+            advance(&o, d);
+            let second = o.at;
+            rebase_if_closer(&o);
+            advance(&o, d);
+            let third = o.at;
+            rebase_if_closer(&o);
+            advance(&o, d);
+            let last = o.at;
+            if bitcast<u32>(last.size) > bitcast<u32>(bailout) {
+                n += 1u;
+                if first.size > bailout {
+                    o.at = first;
+                } else if second.size > bailout {
+                    o.at = second;
+                    n += 1u;
+                } else if third.size > bailout {
+                    o.at = third;
+                    n += 2u;
+                } else {
+                    n += 3u;
+                }
+                escaped = true;
                 break;
             }
-            if full_norm_sq < w_sq * S_SQ {
-                w = full * S_INVERSE;
-                m = 0u;
-                z = vec2f(0.0, 0.0);
+            if SHADED {
+                o.at.dz = dz_normalise(o.at.dz);
             }
+            rebase_if_closer(&o);
+            n += 4u;
         }
-        if !done && m + 1u >= orbit_len {
-            w = full * S_INVERSE;
-            m = 0u;
-            z = vec2f(0.0, 0.0);
+        for (var i = select(passes % 4u, 0u, escaped); i > 0u; i--) {
+            advance(&o, d);
+            n += 1u;
+            if o.at.size > bailout {
+                escaped = true;
+                break;
+            }
+            rebase_if_closer(&o);
         }
-        done = done || n >= cap;
+        if SHADED {
+            o.at.dz = dz_normalise(o.at.dz);
+        }
+        if !done && !escaped && o.m + 1u >= orbit_len {
+            rebase(&o);
+        }
+        done = done || escaped || n >= cap;
         if done {
-            if least < LEAST_SQ {
+            if o.least < LEAST_SQ {
                 stray(pixel);
             } else {
                 let distance = Distance(params.distance_scale, params.distance_bias);
-                keep(pixel, escaped, n, full_norm_sq, full, params.stripes, stripe_new(), dz, distance);
+                // Escaping on the last iteration counts as reaching the cap.
+                keep(pixel, escaped && n < cap, n, o.at.size, o.at.full, params.stripes, stripe_new(), o.at.dz, distance);
             }
         }
     }

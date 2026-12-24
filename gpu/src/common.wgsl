@@ -10,6 +10,11 @@ fn norm_sq(z: vec2f) -> f32 {
     return fma(z.x, z.x, z.y * z.y);
 }
 
+// 2^e for -127 <= e <= 127, where the lowest gives zero.
+fn pow2(e: i32) -> f32 {
+    return bitcast<f32>(u32(e + 127) << 23u);
+}
+
 fn chebyshev(v: vec2f) -> f32 {
     return max(abs(v.x), abs(v.y));
 }
@@ -125,7 +130,7 @@ fn dz_new() -> Dzdc {
 
 // 2^-e, or zero if that is subnormal.
 fn dz_unit(e: i32) -> f32 {
-    return select(ldexp(1.0, -min(e, 126)), 0.0, e > 126);
+    return pow2(-min(e, 127));
 }
 
 // A negative exponent goes into the mantissa.
@@ -133,8 +138,7 @@ fn dz_over(v: vec2f, e: i32) -> Dzdc {
     if e >= 0 {
         return Dzdc(v, e, dz_unit(e));
     }
-    let scale = max(e, -149);
-    return Dzdc(vec2f(ldexp(v.x, scale), ldexp(v.y, scale)), 0, 1.0);
+    return Dzdc(v * pow2(max(e, -127)), 0, 1.0);
 }
 
 // Keeps v within [2^-30, 2^30] where e >= 0 allows.
@@ -143,15 +147,19 @@ fn dz_normalise(d: Dzdc) -> Dzdc {
     if size > 1073741824.0 || (size < 9.313225746154785e-10 && d.e > 0) {
         let shift = max(clamp(exponent_of(size), -60, 60), -d.e);
         let e = d.e + shift;
-        return Dzdc(vec2f(ldexp(d.v.x, -shift), ldexp(d.v.y, -shift)), e, dz_unit(e));
+        return Dzdc(d.v * pow2(-shift), e, dz_unit(e));
     }
     return d;
 }
 
-// dz/dc <- 2z * dz/dc + 1, for t = 2z.
-fn dz_step(d: Dzdc, t: vec2f) -> Dzdc {
+// dz/dc <- 2z * dz/dc + 1, for t = 2z. The caller normalises at least every four steps.
+fn dz_advance(d: Dzdc, t: vec2f) -> Dzdc {
     let v = vec2f(fma(t.x, d.v.x, fma(-t.y, d.v.y, d.one)), fma(t.x, d.v.y, t.y * d.v.x));
-    return dz_normalise(Dzdc(v, d.e, d.one));
+    return Dzdc(v, d.e, d.one);
+}
+
+fn dz_step(d: Dzdc, t: vec2f) -> Dzdc {
+    return dz_normalise(dz_advance(d, t));
 }
 
 // dz_step for 2z = t * 2^te.
@@ -165,8 +173,8 @@ fn dz_step_scaled(d: Dzdc, t: vec2f, te: i32) -> Dzdc {
         let one = dz_unit(e);
         return dz_normalise(Dzdc(vec2f(p.x + one, p.y), e, one));
     }
-    let scale = max(e, -149);
-    return dz_normalise(Dzdc(vec2f(ldexp(p.x, scale) + 1.0, ldexp(p.y, scale)), 0, 1.0));
+    let scale = pow2(max(e, -127));
+    return dz_normalise(Dzdc(vec2f(fma(p.x, scale, 1.0), p.y * scale), 0, 1.0));
 }
 
 // dz/dc <- 2^exponent * (a * dz/dc + b).
@@ -179,10 +187,6 @@ fn dz_run(d: Dzdc, a: vec2f, b: vec2f, exponent: i32) -> Dzdc {
     return dz_normalise(r);
 }
 
-fn lowered(v: f32, e: i32) -> f32 {
-    return select(ldexp(v, max(e, -149)), 0.0, e < -149);
-}
-
 // dz/dc <- A * 2z * dz/dc + B, for A = a * 2^ae, B = b * 2^be and 2z = t * 2^te.
 fn dz_row(d: Dzdc, a: vec2f, ae: i32, b: vec2f, be: i32, t: vec2f, te: i32) -> Dzdc {
     let term = cmul(cmul(a, t), d.v);
@@ -191,10 +195,7 @@ fn dz_row(d: Dzdc, a: vec2f, ae: i32, b: vec2f, be: i32, t: vec2f, te: i32) -> D
     if top == NO_SCALE {
         return dz_new();
     }
-    let v = vec2f(
-        lowered(term.x, term_e - top) + lowered(b.x, be - top),
-        lowered(term.y, term_e - top) + lowered(b.y, be - top),
-    );
+    let v = term * pow2(max(term_e - top, -127)) + b * pow2(max(be - top, -127));
     return dz_normalise(dz_over(v, top));
 }
 
@@ -223,7 +224,7 @@ fn relief_normal(z: vec2f, d: Dzdc) -> vec2f {
     let size = chebyshev(p);
     if size > 0.0 {
         let e = -exponent_of(size);
-        let q = vec2f(ldexp(p.x, e), ldexp(p.y, e));
+        let q = p * pow2(e);
         let r = rsqrt_(norm_sq(q));
         return vec2f(q.x * r, q.y * r);
     }

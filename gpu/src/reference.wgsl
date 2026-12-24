@@ -26,19 +26,19 @@ var<uniform> params: PerturbationParams;
 @group(0) @binding(2)
 var<storage, read> reference: array<vec2f>;
 
-// `Start`s in series.rs, ten texels each. A row of tiles is a row of texels.
+// `Start`s in series.rs, TERMS + 2 texels each. A row of tiles is a row of texels.
 @group(3) @binding(0)
 var starts: texture_2d<u32>;
 
+// Keeps a square finite.
 const CEILING: i32 = 60;
 
-// WGSL leaves large exponents indeterminate, and the ceiling keeps a square finite.
 fn scale_by(v: f32, exponent: i32) -> f32 {
-    return ldexp(v, clamp(exponent, -149, CEILING));
+    return v * pow2(clamp(exponent, -127, CEILING));
 }
 
 fn scaled(v: vec2f, e: i32) -> vec2f {
-    return vec2f(scale_by(v.x, e), scale_by(v.y, e));
+    return v * pow2(clamp(e, -127, CEILING));
 }
 
 // The scale for pinned corrections, the log2 |delta| to pin at, the least |w| to stay pinned,
