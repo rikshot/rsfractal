@@ -198,6 +198,9 @@ pub(crate) struct Flight {
     /// Draw only the first 120 of every N frames, to sample a long flight quickly.
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(120..))]
     sample: Option<u32>,
+    /// Draw 60 frames a second, like a screen. Without it, background work gets less time than it would have.
+    #[arg(long)]
+    paced: bool,
     /// Save the last frame of each stretch as `DIR/<frame>.png`.
     #[arg(long, value_name = "DIR", requires = "sample")]
     out: Option<PathBuf>,
@@ -209,6 +212,9 @@ pub(crate) struct Flight {
 /// Frames drawn in a row under `--sample`.
 const SAMPLED: u32 = 120;
 
+/// A frame's time under `--paced`.
+const FRAME: Duration = Duration::from_nanos(1_000_000_000 / 60);
+
 impl Flight {
     pub(crate) fn run(self) -> Result<()> {
         let Self {
@@ -217,6 +223,7 @@ impl Flight {
             height,
             skip,
             sample,
+            paced,
             out,
             log,
         } = self;
@@ -293,6 +300,9 @@ impl Flight {
                     orbit.map_or(0, |orbit| orbit.bla.levels()),
                     view.linear_table().is_some() as u8,
                 )?;
+            }
+            if paced {
+                std::thread::sleep(FRAME.saturating_sub(begun.elapsed()));
             }
             let sampled = sample.is_some_and(|every| (frame - 1) % every == SAMPLED - 1);
             if let (true, Some(out)) = (sampled, &out) {

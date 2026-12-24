@@ -279,6 +279,11 @@ fn stripe_recip(x: f32) -> f32 {
     return y;
 }
 
+// Ends in fmas, or the compiler could merge it with the use of the result.
+fn stripe_square(z: vec2f) -> vec2f {
+    return vec2f(fma(z.x, z.x, -(z.y * z.y)), fma(z.x, z.y, z.x * z.y));
+}
+
 // 1/2 + sin(density * arg z) / 2, by squaring z/|z|.
 fn stripe_term(z: vec2f, density: u32) -> f32 {
     let x = norm_sq(z);
@@ -286,29 +291,43 @@ fn stripe_term(z: vec2f, density: u32) -> f32 {
         return 0.5;
     }
     var base = z * stripe_rsqrt(x);
-    var power = vec2f(0.0, 0.0);
-    var have = false;
-    var e = density;
-    for (var bit = 0u; bit < 6u; bit++) {
-        if (e & 1u) != 0u {
-            if have {
-                power = cmul(power, base);
-            } else {
-                power = base;
-                have = true;
-            }
+    // Bit by bit. Written out, so that a DENSITY known to the compiler leaves only what it needs.
+    var power = base;
+    if density >= 2u {
+        base = stripe_square(base);
+        if (density & 2u) != 0u {
+            power = select(cmul(power, base), base, (density & 1u) == 0u);
         }
-        e >>= 1u;
-        if e == 0u {
-            break;
+    }
+    if density >= 4u {
+        base = stripe_square(base);
+        if (density & 4u) != 0u {
+            power = select(cmul(power, base), base, (density & 3u) == 0u);
         }
-        base = vec2f(fma(base.x, base.x, -(base.y * base.y)), 2.0 * base.x * base.y);
+    }
+    if density >= 8u {
+        base = stripe_square(base);
+        if (density & 8u) != 0u {
+            power = select(cmul(power, base), base, (density & 7u) == 0u);
+        }
+    }
+    if density >= 16u {
+        base = stripe_square(base);
+        if (density & 16u) != 0u {
+            power = select(cmul(power, base), base, (density & 15u) == 0u);
+        }
+    }
+    if density >= 32u {
+        base = stripe_square(base);
+        if (density & 32u) != 0u {
+            power = select(cmul(power, base), base, (density & 31u) == 0u);
+        }
     }
     return fma(0.5, power.y, 0.5);
 }
 
-fn stripe_add(stripes: Stripes, before: vec2f, z: vec2f) -> StripeSum {
-    let t = stripe_term(z, stripes.density);
+fn stripe_add(stripes: Stripes, density: u32, before: vec2f, z: vec2f) -> StripeSum {
+    let t = stripe_term(z, density);
     return StripeSum(
         fma(stripes.beta, before.x, stripes.alpha * t),
         fma(stripes.beta, before.y, stripes.alpha),

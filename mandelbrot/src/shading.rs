@@ -121,6 +121,7 @@ pub(crate) trait Track: Copy + Default {
     fn step(&mut self);
     fn run(&mut self, a: [f32; 2], b: [f32; 2], exponent: i32);
     fn row(&mut self, a: [f32; 2], a_exp: i32, b: [f32; 2], b_exp: i32);
+    fn jump(&mut self, slope: [f32; 2], across: [f32; 2], by_c: [f32; 2]);
     fn dzdc(&self) -> Option<&Dzdc>;
 }
 
@@ -132,6 +133,7 @@ impl Track for () {
     fn step(&mut self) {}
     fn run(&mut self, _: [f32; 2], _: [f32; 2], _: i32) {}
     fn row(&mut self, _: [f32; 2], _: i32, _: [f32; 2], _: i32) {}
+    fn jump(&mut self, _: [f32; 2], _: [f32; 2], _: [f32; 2]) {}
     fn dzdc(&self) -> Option<&Dzdc> {
         None
     }
@@ -210,6 +212,14 @@ impl Track for Dzdc {
         ];
         self.e = 0;
         self.rescale_by(top);
+        self.normalise();
+    }
+
+    /// `u ← slope·(across·u + by_c)`
+    #[inline(always)]
+    fn jump(&mut self, slope: [f32; 2], across: [f32; 2], by_c: [f32; 2]) {
+        let v = cmul_flushed(across, self.v);
+        self.v = cmul_flushed(slope, [0, 1].map(|part| flush(fma(by_c[part], self.one, v[part]))));
         self.normalise();
     }
 

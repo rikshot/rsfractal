@@ -6,6 +6,7 @@ pub mod flight;
 pub mod float;
 pub mod gamut;
 pub mod histogram;
+pub mod jumps;
 mod kept;
 pub mod la;
 pub mod mandelbrot;

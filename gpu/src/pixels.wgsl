@@ -7,6 +7,16 @@ override SHADED: bool;
 // Whether to sum the stripe average.
 override STRIPED: bool;
 
+// The stripes' density if this pipeline is made for one, which is far faster, else zero.
+override DENSITY: u32;
+
+fn density_of(stripes: Stripes) -> u32 {
+    if DENSITY == 0u {
+        return stripes.density;
+    }
+    return DENSITY;
+}
+
 struct Region {
     origin: vec2u,
     size: vec2u,
@@ -26,6 +36,8 @@ struct Work {
     taken: atomic<u32>,
     listed: atomic<u32>,
     strays: atomic<u32>,
+    // Where the strays of the last pass end.
+    end: u32,
     // x in the low half, y in the high. The strays are listed from the end.
     pixels: array<u32>,
 }
@@ -52,7 +64,7 @@ fn take_pixel() -> u32 {
 
 fn region_pixels() -> u32 {
     if STRAYS {
-        return atomicLoad(&work.strays);
+        return work.end;
     }
     if LISTED {
         return atomicLoad(&work.listed);
@@ -67,14 +79,20 @@ fn pixel_at(index: u32) -> vec2u {
         return vec2u(pixel & 0xffffu, pixel >> 16u);
     }
     let across = (region.size.x + 7u) / 8u;
-    let tile = index / 64u;
-    let within = index % 64u;
-    return region.origin + 8u * vec2u(tile % across, tile / across) + vec2u(within % 8u, within / 8u);
+    let tile = index >> 6u;
+    // Far cheaper than an integer division, and as good below 2^24.
+    let row = u32((f32(tile) + 0.5) / f32(across));
+    return region.origin + 8u * vec2u(tile - row * across, row) + vec2u(index & 7u, (index >> 3u) & 7u);
 }
 
 fn stray(pixel: vec2u) {
     let last = arrayLength(&work.pixels) - 1u;
     work.pixels[last - atomicAdd(&work.strays, 1u)] = pixel.x | (pixel.y << 16u);
+}
+
+// Takes a stray off the list, for the pass after this one.
+fn drawn(index: u32) {
+    work.pixels[arrayLength(&work.pixels) - 1u - index] = 0xffffffffu;
 }
 
 fn in_region(pixel: vec2u) -> bool {

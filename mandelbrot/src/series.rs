@@ -9,8 +9,9 @@ use std::sync::{Arc, Mutex};
 use rayon::prelude::*;
 
 use crate::float::{cmul_flushed, exponent_f64, flush, fma, pow2};
+use crate::jumps::{Cell, EXTENT, JUMP_TERMS, Jumping, spread_of};
 use crate::kept::unless_taken;
-use crate::perturbation::{OrbitValue, cmul, norm_sqr_f64, unsplit};
+use crate::perturbation::{OrbitValue, cmul, norm_sqr_f64, split_pair, unsplit};
 use crate::wide::ldexp;
 
 /// Terms a pixel evaluates.
@@ -19,7 +20,9 @@ pub const TERMS: usize = if cfg!(target_arch = "wasm32") { 8 } else { 16 };
 /// Further terms, only for estimating the truncation error.
 const DROPPED: usize = 2;
 
-const ORDER: usize = TERMS + DROPPED;
+/// The orders of the series for the loops that step, and for pixels that jump, which have less to gain from many terms.
+const LONG: usize = TERMS + DROPPED;
+const SHORT: usize = JUMP_TERMS + DROPPED;
 
 /// Largest truncation error relative to the first term: an eighth of f32's unit roundoff.
 const LEAST: f64 = 1.0 / (1u64 << 27) as f64;
@@ -50,7 +53,9 @@ pub struct Start {
     pub index: u32,
     /// Iterations done. Zero if there is no head start.
     pub skip: u32,
-    padding: [u32; 3],
+    /// How far apart neighbouring pixels are there: see [`crate::jumps`].
+    pub spread: i32,
+    padding: [u32; 2],
     /// `bⱼ`, starting at `j = 1`.
     pub terms: [[f32; 2]; TERMS],
     /// `j·bⱼ`, for the derivative.
@@ -62,6 +67,8 @@ pub struct Start {
 pub struct Head<'a> {
     pub(crate) start: &'a Start,
     pub(crate) u: [f32; 2],
+    /// If the view uses them.
+    pub(crate) jumping: Option<Jumping<'a>>,
 }
 
 /// The starts of a view's tiles, row by row.
@@ -70,18 +77,29 @@ pub struct Starts {
     /// Tiles in a row.
     pub across: usize,
     pub tiles: Vec<Start>,
+    /// The same starts for [`crate::jumps`], if the view jumps. A pixel is at `2^power` times its distance from the tile's centre
+    /// there.
+    pub cells: Vec<Cell>,
+    pub power: i32,
+    /// The exponent of the squared distance between two pixels in a cell's units.
+    pub spread: i32,
 }
 
 impl Starts {
-    /// The start for a point of the view, in pixels, and the point's distance from the tile's centre.
+    /// The tile of a point of the view, in pixels, and the point's distance from its centre.
     #[inline(always)]
-    pub(crate) fn at(&self, x: f32, y: f32) -> (&Start, [f32; 2]) {
+    pub(crate) fn at(&self, x: f32, y: f32) -> (usize, [f32; 2]) {
         const SIDE: f32 = TILE as f32;
         // Points just outside the view belong to the tiles at its edge.
         let cell = |v: f32, count: usize| ((v / SIDE).max(0.0) as usize).min(count - 1);
         let (column, row) = (cell(x, self.across), cell(y, self.tiles.len() / self.across));
         let from = |v: f32, cell: usize| v - (cell as f32 + 0.5) * SIDE;
-        (&self.tiles[row * self.across + column], [from(x, column), from(y, row)])
+        (row * self.across + column, [from(x, column), from(y, row)])
+    }
+
+    /// Whether every tile has a start.
+    pub(crate) fn complete(&self) -> bool {
+        self.tiles.iter().all(|tile| tile.skip > 0)
     }
 
     /// Iterations skipped, on average.
@@ -126,36 +144,145 @@ impl Grid {
 /// `step_y` follows from `step_x`.
 type GridKey = (i32, [u64; 2], [u64; 2], (usize, usize), usize);
 
+/// The reference orbit to about 48 bits: with 24 the errors of thousands of steps would add up.
+#[derive(Clone, Copy)]
+pub(crate) struct Precise<'a> {
+    pub values: &'a [OrbitValue],
+    pub tails: &'a [[f32; 2]],
+}
+
+impl Precise<'_> {
+    fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    #[inline(always)]
+    fn at(&self, m: usize) -> [f64; 2] {
+        let (z, tail) = (unsplit(self.values[m]), self.tails[m]);
+        [z[0] + tail[0] as f64, z[1] + tail[1] as f64]
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct HeadStarts(Mutex<Kept>);
 
+/// What the pixels of a view do from their starts on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Loops {
+    /// Follow the reference.
+    Following,
+    /// Jump, for which the starts are also cells. `landing` is from [`crate::jumps::Limits`].
+    Jumping { landing: i32 },
+    /// Iterate on their own, so a start is `z` itself, not its distance from the reference.
+    Direct,
+}
+
+/// The starts of a view without a reference, from an orbit in f64 around its centre.
+#[derive(Debug)]
+pub(crate) struct Shallow {
+    c: [f64; 2],
+    limit: usize,
+    values: Vec<OrbitValue>,
+    tails: Vec<[f32; 2]>,
+    starts: HeadStarts,
+}
+
+static LAST: Mutex<Option<Arc<Shallow>>> = Mutex::new(None);
+
+impl Shallow {
+    pub(crate) fn of(c: [f64; 2], limit: usize) -> Arc<Self> {
+        if let Some(last) = unless_taken(&LAST)
+            && let Some(last) = last.as_ref().filter(|last| (last.c, last.limit) == (c, limit))
+        {
+            return last.clone();
+        }
+        let (mut values, mut tails, mut z) = (Vec::new(), Vec::new(), [0.0f64; 2]);
+        while values.len() <= limit && norm_sqr_f64(z) < 1e10 {
+            let value = split_pair(z);
+            let held = unsplit(value);
+            values.push(value);
+            tails.push([0, 1].map(|part| (z[part] - held[part]) as f32));
+            z = [(z[0] - z[1]) * (z[0] + z[1]) + c[0], 2.0 * z[0] * z[1] + c[1]];
+        }
+        let shallow = Arc::new(Self {
+            c,
+            limit,
+            values,
+            tails,
+            starts: HeadStarts::default(),
+        });
+        if let Some(mut last) = unless_taken(&LAST) {
+            *last = Some(shallow.clone());
+        }
+        shallow
+    }
+
+    pub(crate) fn starts(&self, bailout: f32, grid: &Grid) -> Option<Arc<Starts>> {
+        let orbit = Precise {
+            values: &self.values,
+            tails: &self.tails,
+        };
+        self.starts.tiles(orbit, bailout, grid, self.limit, Loops::Direct)
+    }
+}
+
 #[derive(Debug, Default)]
 struct Kept {
-    starts: Vec<(GridKey, Option<Arc<Starts>>)>,
-    landings: Landings,
+    starts: Vec<(GridKey, Loops, Option<Arc<Starts>>)>,
+    long: Landings<LONG>,
+    short: Landings<SHORT>,
 }
 
 impl HeadStarts {
     /// The start of every tile of a view, at most `max_iterations` in.
     pub(crate) fn tiles(
         &self,
-        values: &[OrbitValue],
+        values: Precise,
         bailout: f32,
         grid: &Grid,
         max_iterations: usize,
+        loops: Loops,
     ) -> Option<Arc<Starts>> {
         let kept = || unless_taken(&self.0);
         let key = grid.key(max_iterations);
         if let Some(kept) = kept()
-            && let Some((_, starts)) = kept.starts.iter().find(|(of, _)| *of == key)
+            && let Some((.., starts)) = kept
+                .starts
+                .iter()
+                .find(|(of, for_loops, _)| (*of, *for_loops) == (key, loops))
         {
             return starts.clone();
         }
-        let whole = self.landing(values, bailout, grid.k0, grid.reach(), max_iterations);
-        let starts =
-            whole.map(|whole| Arc::new(Cluster::of(&whole, grid.k0).split(values, bailout, grid, max_iterations)));
+        // Pixels that jump have to land within the table of jumps.
+        let bailout = match loops {
+            Loops::Jumping { .. } => (EXTENT * EXTENT) as f32,
+            _ => bailout,
+        };
+        let view = (values, bailout, grid.k0, grid.reach(), max_iterations);
+        let long = || {
+            let whole = self.landing::<LONG>(view, |kept| &mut kept.long);
+            // A shallow view may have no start of its own, only its tiles.
+            let whole = whole.or_else(|| (loops == Loops::Direct).then(|| Landing::none(grid)))?;
+            let split = Cluster::of(&whole, grid.k0).split(values, bailout, grid, max_iterations, loops);
+            Some(split.0)
+        };
+        let starts = match loops {
+            Loops::Following | Loops::Direct => long(),
+            Loops::Jumping { landing } => {
+                let whole = self.landing::<SHORT>(view, |kept| &mut kept.short);
+                let split =
+                    whole.map(|whole| Cluster::of(&whole, grid.k0).split(values, bailout, grid, max_iterations, loops));
+                split.and_then(|(starts, cells)| {
+                    // Where pixels are too close to jump from there, they follow the reference from a longer start.
+                    let close = starts.tiles.iter().any(|tile| tile.spread < landing);
+                    let starts = if close { long()? } else { starts };
+                    Some(Starts { cells, ..starts })
+                })
+            }
+        };
+        let starts = starts.map(Arc::new);
         if let Some(mut kept) = kept() {
-            push(&mut kept.starts, (key, starts.clone()));
+            push(&mut kept.starts, (key, loops, starts.clone()));
         }
         starts
     }
@@ -163,25 +290,22 @@ impl HeadStarts {
     /// One start for every `|δc|` up to `2^k0·reach`, around the reference itself.
     pub(crate) fn whole(
         &self,
-        values: &[OrbitValue],
+        values: Precise,
         bailout: f32,
         k0: i32,
         reach: f64,
         max_iterations: usize,
     ) -> Option<Start> {
-        let landing = self.landing(values, bailout, k0, reach, max_iterations)?;
-        Some(Cluster::of(&landing, k0).start(reach))
+        let landing = self.landing::<LONG>((values, bailout, k0, reach, max_iterations), |kept| &mut kept.long)?;
+        Some(Cluster::of(&landing, k0).start(reach, 0.0))
     }
 
     /// `reach` is rounded up to a power of two, so that a zoom can reuse a landing for several frames.
-    fn landing(
+    fn landing<const N: usize>(
         &self,
-        values: &[OrbitValue],
-        bailout: f32,
-        k0: i32,
-        reach: f64,
-        max_iterations: usize,
-    ) -> Option<Landing> {
+        (values, bailout, k0, reach, max_iterations): (Precise, f32, i32, f64, usize),
+        landings: impl Fn(&mut Kept) -> &mut Landings<N>,
+    ) -> Option<Landing<N>> {
         if !(f64::MIN_POSITIVE..1e6).contains(&reach) {
             return None;
         }
@@ -191,10 +315,10 @@ impl HeadStarts {
             return None;
         }
         let kept = || unless_taken(&self.0);
-        let from = kept().and_then(|kept| kept.landings.nearest(k0 + reach, limit));
+        let from = kept().and_then(|mut kept| landings(&mut kept).nearest(k0 + reach, limit));
         let landing = Landing::find(values, k0 + reach, limit, bailout, from.as_ref())?;
         if let Some(mut kept) = kept() {
-            kept.landings.keep(landing);
+            landings(&mut kept).keep(landing);
         }
         Some(landing)
     }
@@ -209,7 +333,7 @@ fn push<T>(kept: &mut Vec<T>, item: T) {
 
 /// `terms` one iteration on, for `ε' = twice·ε + ε²`. The caller adds what `δc` contributes.
 #[inline(always)]
-fn stepped(terms: &[[f64; 2]; ORDER], twice: [f64; 2]) -> [[f64; 2]; ORDER] {
+pub(crate) fn stepped<const N: usize>(terms: &[[f64; 2]; N], twice: [f64; 2]) -> [[f64; 2]; N] {
     std::array::from_fn(|j| {
         let mut sum = cmul(twice, terms[j]);
         // The `ε²` part: every pair whose powers add up to this one's.
@@ -228,17 +352,17 @@ fn stepped(terms: &[[f64; 2]; ORDER], twice: [f64; 2]) -> [[f64; 2]; ORDER] {
 /// Points that still move together: `δ = delta + Σ termsⱼ·u^j`, where `u` is a point's distance from `centre`. Both are
 /// over `2^k0`.
 #[derive(Clone, Copy, Debug)]
-struct Cluster {
+struct Cluster<const N: usize> {
     centre: [f64; 2],
     delta: [f64; 2],
-    terms: [[f64; 2]; ORDER],
+    terms: [[f64; 2]; N],
     /// The index in the reference orbit.
     m: usize,
     n: usize,
 }
 
-impl Cluster {
-    fn of(landing: &Landing, k0: i32) -> Self {
+impl<const N: usize> Cluster<N> {
+    fn of(landing: &Landing<N>, k0: i32) -> Self {
         let down = k0 - landing.reach;
         Self {
             centre: [0.0; 2],
@@ -254,9 +378,9 @@ impl Cluster {
         let shift = [centre[0] - self.centre[0], centre[1] - self.centre[1]];
         // Horner's method on polynomials: `sum = sum·(u + shift) + term`.
         let mut constant = [0.0; 2];
-        let mut sum = [[0.0; 2]; ORDER];
+        let mut sum = [[0.0; 2]; N];
         for term in self.terms.iter().rev().chain([&self.delta]) {
-            for j in (0..ORDER).rev() {
+            for j in (0..N).rev() {
                 let lower = if j == 0 { constant } else { sum[j - 1] };
                 let moved = cmul(sum[j], shift);
                 sum[j] = [moved[0] + lower[0], moved[1] + lower[1]];
@@ -274,14 +398,14 @@ impl Cluster {
 
     /// Iterates for as long as the terms stand for every point within `radius` and the first outweighs the others, up to
     /// `limit` iterations in.
-    fn carry_on(mut self, values: &[OrbitValue], bailout: f32, k0: i32, radius: f64, limit: usize) -> Self {
+    fn carry_on(mut self, values: Precise, bailout: f32, k0: i32, radius: f64, limit: usize) -> Self {
         let scale = pow2(k0);
         let c = self.centre.map(|part| part * scale);
         // Compared as squares.
         let allowed = LEAST * LEAST;
-        let powers: [f64; ORDER] = std::array::from_fn(|j| radius.powi(j as i32));
+        let powers: [f64; N] = std::array::from_fn(|j| radius.powi(j as i32));
         while self.n < limit {
-            let z = unsplit(values[self.m]);
+            let z = values.at(self.m);
             let full = [z[0] + self.delta[0], z[1] + self.delta[1]];
             let mut terms = stepped(&self.terms, full.map(|part| 2.0 * part));
             terms[0][0] += scale;
@@ -291,10 +415,10 @@ impl Cluster {
             let first = norm_sqr_f64(terms[0]);
             let dropped = |j: usize| norm_sqr_f64(terms[j]) * powers[j] * powers[j];
             // At least the size of all terms after the first together.
-            let rest: f64 = (1..ORDER)
+            let rest: f64 = (1..N)
                 .map(|j| (terms[j][0].abs() + terms[j][1].abs()) * powers[j])
                 .sum();
-            let next = unsplit(values[self.m + 1]);
+            let next = values.at(self.m + 1);
             let full = [next[0] + delta[0], next[1] + delta[1]];
             let size = norm_sqr_f64(full);
             // No point may escape.
@@ -304,7 +428,7 @@ impl Cluster {
             let holds = held
                 && largest < bailout as f64
                 && rest * rest <= 0.25 * first
-                && (TERMS..ORDER).all(|j| dropped(j) <= allowed * first);
+                && (N - DROPPED..N).all(|j| dropped(j) <= allowed * first);
             if !holds {
                 break;
             }
@@ -317,8 +441,15 @@ impl Cluster {
         self
     }
 
-    /// The starts of a view's tiles, by halving the view until they are small enough.
-    fn split(self, values: &[OrbitValue], bailout: f32, grid: &Grid, max_iterations: usize) -> Starts {
+    /// The starts of a view's tiles, by halving the view until they are small enough, and the same as cells.
+    fn split(
+        self,
+        values: Precise,
+        bailout: f32,
+        grid: &Grid,
+        max_iterations: usize,
+        loops: Loops,
+    ) -> (Starts, Vec<Cell>) {
         let (width, height) = grid.size;
         let pixel = norm_sqr_f64(grid.step_x).sqrt();
         let limit = max_iterations.saturating_sub(1);
@@ -336,7 +467,7 @@ impl Cluster {
                 let longest = (WORK / (columns * rows)).max(SHORTEST);
                 let carried = |index: usize| {
                     let (x, y) = (index % columns, index / columns);
-                    let parent: &Cluster = match clusters.len() {
+                    let parent: &Self = match clusters.len() {
                         1 => &clusters[0],
                         _ => &clusters[y / 2 * across + x / 2],
                     };
@@ -361,14 +492,50 @@ impl Cluster {
             side /= 2;
         }
         let radius = TILE as f64 * pixel;
-        Starts {
+        // Half a tile is between a half and one in the cells' units.
+        let power = -1 - exponent_f64(0.5 * radius);
+        let starts = Starts {
             across,
-            tiles: clusters.iter().map(|cluster| cluster.start(radius)).collect(),
+            tiles: match loops {
+                Loops::Direct => clusters
+                    .iter()
+                    .map(|cluster| cluster.alone(values).start(radius, pixel))
+                    .collect(),
+                _ => clusters.iter().map(|cluster| cluster.start(radius, pixel)).collect(),
+            },
+            cells: Vec::new(),
+            power,
+            spread: spread_of(ldexp(pixel, power)),
+        };
+        let cell = |cluster: &Self| {
+            let (z, delta) = (values.at(cluster.m), cluster.delta);
+            let scaled = |j: usize| cluster.terms[j].map(|part| ldexp(part, -power * (j as i32 + 1)));
+            Cell::new(
+                [z[0] + delta[0], z[1] + delta[1]],
+                cluster.n as u32,
+                std::array::from_fn(scaled),
+            )
+        };
+        (starts, clusters.iter().map(cell).collect())
+    }
+
+    /// With `z` itself, not its distance from the reference.
+    fn alone(&self, values: Precise) -> Self {
+        let z = values.at(self.m);
+        Self {
+            delta: [z[0] + self.delta[0], z[1] + self.delta[1]],
+            m: 0,
+            ..*self
         }
     }
 
-    /// `radius` is about how far the points are from the centre.
-    fn start(&self, radius: f64) -> Start {
+    /// Zero past the terms that pixels evaluate.
+    fn kept_term(&self, j: usize) -> [f64; 2] {
+        self.terms[..N - DROPPED].get(j).copied().unwrap_or_default()
+    }
+
+    /// For points up to `radius` away, `pixel` apart.
+    fn start(&self, radius: f64, pixel: f64) -> Start {
         let largest = norm_sqr_f64(self.delta)
             .sqrt()
             .max(norm_sqr_f64(self.terms[0]).sqrt() * radius);
@@ -379,44 +546,54 @@ impl Cluster {
             exponent,
             index: self.m as u32,
             skip: self.n as u32,
-            padding: [0; 3],
-            terms: std::array::from_fn(|j| self.terms[j].map(narrow)),
-            slopes: std::array::from_fn(|j| self.terms[j].map(|part| narrow((j + 1) as f64 * part))),
+            spread: spread_of(norm_sqr_f64(self.terms[0]).sqrt() * pixel),
+            padding: [0; 2],
+            terms: std::array::from_fn(|j| self.kept_term(j).map(narrow)),
+            slopes: std::array::from_fn(|j| self.kept_term(j).map(|part| narrow((j + 1) as f64 * part))),
         }
     }
 }
 
 /// A start `n` iterations in for `|δc|` up to `2^reach`. The coefficient of `δc^j` is stored times `2^(reach·j)`.
 #[derive(Clone, Copy, Debug)]
-struct Landing {
+struct Landing<const N: usize> {
     reach: i32,
     n: usize,
-    e: [[f64; 2]; ORDER],
+    e: [[f64; 2]; N],
 }
 
 /// Recent landings. Scaling by a power of two is exact, so a search can continue from a landing for a larger reach and
 /// give the same result to the bit.
 #[derive(Debug, Default)]
-struct Landings(Vec<Landing>);
+struct Landings<const N: usize>(Vec<Landing<N>>);
 
-impl Landings {
-    fn nearest(&self, reach: i32, limit: usize) -> Option<Landing> {
-        let serves = |landing: &&Landing| landing.reach >= reach && landing.n <= limit;
+impl<const N: usize> Landings<N> {
+    fn nearest(&self, reach: i32, limit: usize) -> Option<Landing<N>> {
+        let serves = |landing: &&Landing<N>| landing.reach >= reach && landing.n <= limit;
         let nearest = self.0.iter().filter(serves);
         nearest
             .min_by_key(|landing| (landing.reach, std::cmp::Reverse(landing.n)))
             .copied()
     }
 
-    fn keep(&mut self, landing: Landing) {
-        let known = |kept: &Landing| (kept.reach, kept.n) == (landing.reach, landing.n);
+    fn keep(&mut self, landing: Landing<N>) {
+        let known = |kept: &Landing<N>| (kept.reach, kept.n) == (landing.reach, landing.n);
         if !self.0.iter().any(known) {
             push(&mut self.0, landing);
         }
     }
 }
 
-impl Landing {
+impl<const N: usize> Landing<N> {
+    /// Before the first iteration.
+    fn none(grid: &Grid) -> Self {
+        Self {
+            reach: grid.k0,
+            n: 0,
+            e: [[0.0; 2]; N],
+        }
+    }
+
     /// `reach` must not exceed `self.reach`.
     fn scaled(&self, reach: i32) -> Self {
         let mut landing = Self { reach, ..*self };
@@ -428,14 +605,14 @@ impl Landing {
 
     /// The last landing within `limit` iterations, searching on from `from` if given. No pixel may have rebased or
     /// escaped by then.
-    fn find(values: &[OrbitValue], reach: i32, limit: usize, bailout: f32, from: Option<&Self>) -> Option<Self> {
+    fn find(values: Precise, reach: i32, limit: usize, bailout: f32, from: Option<&Self>) -> Option<Self> {
         let reach_c = pow2(reach);
         let mut landing = from.map(|from| from.scaled(reach));
         // Scaled by the reach, so that their sizes compare. Underflow to zero is harmless.
-        let mut e = landing.map_or([[0.0; 2]; ORDER], |landing| landing.e);
+        let mut e = landing.map_or([[0.0; 2]; N], |landing| landing.e);
         let limit = limit.min(values.len().saturating_sub(2));
         for n in landing.map_or(0, |landing| landing.n) + 1..=limit {
-            let z = unsplit(values[n - 1]);
+            let z = values.at(n - 1);
             let twice = [2.0 * z[0], 2.0 * z[1]];
             let mut next = stepped(&e, twice);
             next[0][0] += reach_c;
@@ -444,11 +621,11 @@ impl Landing {
             let size = |v: [f64; 2]| v[0].hypot(v[1]);
             let sizes = e.map(size);
             let first = sizes[0];
-            let dropped: f64 = sizes[TERMS..].iter().sum();
+            let dropped: f64 = sizes[N - DROPPED..].iter().sum();
             if 2.0 * dropped > LEAST * first || !dropped.is_finite() {
                 break;
             }
-            let (at, largest) = (size(unsplit(values[n])), sizes.iter().sum::<f64>());
+            let (at, largest) = (size(values.at(n)), sizes.iter().sum::<f64>());
             if (at + largest) * (at + largest) >= bailout as f64 {
                 break;
             }
@@ -477,9 +654,9 @@ impl Start {
 
 /// `Σ cⱼ·u^(j-1)`.
 #[inline(always)]
-fn horner(terms: &[[f32; 2]; TERMS], u: [f32; 2]) -> [f32; 2] {
-    let mut q = terms[TERMS - 1];
-    for c in terms[..TERMS - 1].iter().rev() {
+pub(crate) fn horner<const N: usize>(terms: &[[f32; 2]; N], u: [f32; 2]) -> [f32; 2] {
+    let mut q = terms[N - 1];
+    for c in terms[..N - 1].iter().rev() {
         q = [
             flush(fma(u[0], q[0], fma(-u[1], q[1], c[0]))),
             flush(fma(u[0], q[1], fma(u[1], q[0], c[1]))),
@@ -493,8 +670,19 @@ mod tests {
     use super::*;
     use crate::testing::{Random, orbit_of, state};
 
-    fn landing(values: &[OrbitValue], k0: i32, limit: usize) -> Option<Landing> {
-        Landing::find(values, k0 + 1, limit, 65536.0, None)
+    /// The orbit as it is, without tails.
+    fn exact(values: &[OrbitValue]) -> Precise<'_> {
+        static NONE: [[f32; 2]; 20_000] = [[0.0; 2]; 20_000];
+        let tails = if values.len() <= NONE.len() {
+            &NONE[..values.len()]
+        } else {
+            vec![[0.0; 2]; values.len()].leak()
+        };
+        Precise { values, tails }
+    }
+
+    fn landing(values: &[OrbitValue], k0: i32, limit: usize) -> Option<Landing<LONG>> {
+        Landing::find(exact(values), k0 + 1, limit, 65536.0, None)
     }
 
     /// `z_n` and `∂z/∂c` of the point at `dc` from the reference, by the exact recurrence.
@@ -537,9 +725,11 @@ mod tests {
         for k0 in [-14, -20, -30, -40] {
             let view = grid(k0, (640, 400));
             let whole = HeadStarts::default()
-                .whole(&values, 65536.0, k0, view.reach(), 20_000)
+                .whole(exact(&values), 65536.0, k0, view.reach(), 20_000)
                 .expect("a deep view has a head start");
-            let starts = HeadStarts::default().tiles(&values, 65536.0, &view, 20_000).unwrap();
+            let starts = HeadStarts::default()
+                .tiles(exact(&values), 65536.0, &view, 20_000, Loops::Following)
+                .unwrap();
             assert_eq!(
                 (starts.across, starts.tiles.len()),
                 (640 / TILE, 640 / TILE * 400usize.div_ceil(TILE))
@@ -552,7 +742,8 @@ mod tests {
             );
             for _ in 0..200 {
                 let (x, y) = (random.below(640) as f32 + 0.5, random.below(400) as f32 + 0.5);
-                let (start, e) = starts.at(x, y);
+                let (tile, e) = starts.at(x, y);
+                let start = &starts.tiles[tile];
                 assert!(e.iter().all(|part| part.abs() <= 0.5 * TILE as f32));
                 let across = |step: [f64; 2], down: [f64; 2]| {
                     [0, 1].map(|part| (e[0] as f64 * step[part] + e[1] as f64 * down[part]) as f32)
@@ -587,14 +778,20 @@ mod tests {
     #[test]
     fn a_landing_carried_on_is_the_one_walked_to() {
         let values = orbit_of([-0.743_643_9, 0.131_825_9], 3000);
-        let mut kept = Landings::default();
+        let mut kept = Landings::<LONG>::default();
         let mut carried = |k0, limit| {
-            let landing = Landing::find(&values, k0 + 1, limit, 65536.0, kept.nearest(k0 + 1, limit).as_ref())?;
+            let landing = Landing::find(
+                exact(&values),
+                k0 + 1,
+                limit,
+                65536.0,
+                kept.nearest(k0 + 1, limit).as_ref(),
+            )?;
             kept.keep(landing);
             assert!(kept.0.len() <= KEPT);
-            Some(Cluster::of(&landing, k0).start(2.0))
+            Some(Cluster::of(&landing, k0).start(2.0, 1.0))
         };
-        let fresh = |k0, limit| landing(&values, k0, limit).map(|landing| Cluster::of(&landing, k0).start(2.0));
+        let fresh = |k0, limit| landing(&values, k0, limit).map(|landing| Cluster::of(&landing, k0).start(2.0, 1.0));
         for k0 in (-990..=-14).rev().step_by(7).chain([-400, -20, -30, -950]) {
             assert_eq!(carried(k0, 3000), fresh(k0, 3000), "2^{k0}");
         }
@@ -618,7 +815,13 @@ mod tests {
 
         for limit in [100, 1100, 1200] {
             let starts = HeadStarts::default()
-                .tiles(&values, 65536.0, &grid(-200, (200, 100)), limit)
+                .tiles(
+                    exact(&values),
+                    65536.0,
+                    &grid(-200, (200, 100)),
+                    limit,
+                    Loops::Following,
+                )
                 .unwrap();
             assert!(starts.tiles.iter().all(|tile| (tile.skip as usize) < limit));
         }
@@ -631,11 +834,17 @@ mod tests {
         let together = Cluster {
             centre: [0.0; 2],
             delta: [0.0; 2],
-            terms: [[0.0; 2]; ORDER],
+            terms: [[0.0; 2]; LONG],
             m: 0,
             n: 0,
         };
-        let starts = together.split(&values, 65536.0, &grid(-40, (640, 400)), 2_000_000);
+        let (starts, _) = together.split(
+            exact(&values),
+            65536.0,
+            &grid(-40, (640, 400)),
+            2_000_000,
+            Loops::Following,
+        );
         assert!(starts.tiles.iter().all(|tile| (tile.skip as usize) < 4 * WORK));
     }
 
@@ -670,8 +879,8 @@ mod tests {
         assert!(Arc::ptr_eq(&starts, &m.perturbation_basis().starts.unwrap()));
         assert_eq!(starts.across, m.width.div_ceil(TILE));
         // Points just outside belong to the nearest tile.
-        assert_eq!(starts.at(-1.0, -1.0).0, &starts.tiles[0]);
-        assert_eq!(starts.at(1e6, 1e6).0, starts.tiles.last().unwrap());
+        assert_eq!(starts.at(-1.0, -1.0).0, 0);
+        assert_eq!(starts.at(1e6, 1e6).0, starts.tiles.len() - 1);
         m.stripes.enabled = true;
         assert!(m.perturbation_basis().starts.is_none());
     }

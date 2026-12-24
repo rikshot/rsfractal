@@ -89,10 +89,10 @@ fn rsqrt(x: f32) -> f32 {
 /// Below this `|z|²` a term is ½. Must match `STRIPE_TERM_FLOOR` in `common.wgsl`.
 pub(crate) const TERM_FLOOR: f32 = 1.0 / (1u128 << 112) as f32;
 
-/// Explicitly fused, because the shader compiler may or may not fuse a difference of products.
+/// Explicitly fused, because the shader compiler may or may not fuse these.
 #[inline(always)]
 fn square([re, im]: [f32; 2]) -> [f32; 2] {
-    [fma(re, re, -(im * im)), 2.0 * re * im]
+    [fma(re, re, -(im * im)), fma(re, im, re * im)]
 }
 
 /// `½ + ½·sin(density·arg z)`, with the sine as `Im((z/|z|)^density)`. Must match `stripe_term` in `common.wgsl`.

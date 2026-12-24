@@ -334,14 +334,18 @@ impl Lattice {
         let size @ (width, height) = moving.kind.size;
         let words = |label, count: u32, usage| buffer(device, label, 4 * count as u64, usage | Usage::COPY_DST);
         // Room for every point as a stray too.
-        let work = words("listed pixels", 3 + 2 * width * height, Usage::STORAGE);
+        let work = words(
+            "listed pixels",
+            4 + 2 * width * height,
+            Usage::STORAGE | Usage::COPY_SRC,
+        );
         let screen = words("lines of the screen", width + height, Usage::STORAGE);
         let lines_from = words("lines kept", width + height, Usage::STORAGE);
         let params = buffer(
             device,
             "carry uniforms",
             uniform_size::<Carry>(),
-            Usage::UNIFORM | Usage::COPY_DST,
+            Usage::UNIFORM | Usage::COPY_DST | wgpu::BufferUsages::COPY_SRC,
         );
         let extra = moving.kind.shaded || moving.kind.stripes.enabled;
         let planes = [(); 2].map(|()| renderer.planes_with(device, size, extra, work.clone(), &screen));

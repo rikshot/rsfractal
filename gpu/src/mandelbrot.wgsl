@@ -10,13 +10,22 @@ struct Params {
     max_iterations: u32,
     distance_scale: i32,
     distance_bias: f32,
+    // The steps over 2^scale_exponent, for the head starts.
+    d_step_x: vec2f,
+    d_step_y: vec2f,
+    scale_exponent: i32,
 }
 
 @group(0) @binding(0)
 var<uniform> params: Params;
 
 // Iterations between checks for a finished pixel.
-const PASSES: u32 = 32u;
+const PASSES: u32 = 128u;
+
+// Steps between tests, which cost as much as a step or two.
+const BLOCK: u32 = 16u;
+// With stripes the steps cost more, and so does making a block again.
+const STRIPED_BLOCK: u32 = 4u;
 
 struct Orbit {
     z: vec2f,
@@ -32,8 +41,15 @@ fn step(o: ptr<function, Orbit>, c: vec2f) {
     // Avoids the cancellation in re^2 - im^2.
     (*o).z = vec2f(fma(z.x - z.y, z.x + z.y, c.x), fma(2.0 * z.x, z.y, c.y));
     if STRIPED {
-        (*o).sums = stripe_add(params.stripes, vec2f((*o).sums.sum, (*o).sums.weight), (*o).z);
+        (*o).sums = stripe_add(params.stripes, density_of(params.stripes), vec2f((*o).sums.sum, (*o).sums.weight), (*o).z);
     }
+}
+
+fn four_steps(o: ptr<function, Orbit>, c: vec2f) {
+    step(o, c);
+    step(o, c);
+    step(o, c);
+    step(o, c);
 }
 
 @compute @workgroup_size(WORKGROUP)
@@ -82,49 +98,47 @@ fn iterate() {
             let q = fma(x, x, im2);
             let p2 = c.x + 1.0;
             done = q * (q + x) < 0.25 * im2 || fma(p2, p2, im2) < 0.0625;
+            if !done {
+                let start = start_of(at);
+                if start.n > 0u {
+                    o.z = scaled(start.w, start.k);
+                    iterations = start.n;
+                    if SHADED {
+                        let e = start.k - params.scale_exponent;
+                        o.dz = dz_normalise(Dzdc(start.slope, e, dz_unit(e)));
+                    }
+                }
+            }
         }
         var escaped = false;
         let passes = select(min(PASSES, params.max_iterations - iterations), 0u, done);
-        // Four at a time, as the checks cost as much as the steps. A point that escapes only gets
-        // larger, up to infinity or NaN, so the last step tells.
-        for (var i = passes / 4u; i > 0u; i--) {
-            let first = o;
+        // A point that escapes only gets larger, up to infinity or NaN, so the last step of a block
+        // tells. The block is then made again step by step.
+        let block = select(BLOCK, STRIPED_BLOCK, STRIPED);
+        var singles = passes % block;
+        for (var i = passes / block; i > 0u; i--) {
+            let before = o;
+            // One less than a block. Written out, as a loop is far slower.
+            if !STRIPED {
+                four_steps(&o, c);
+                four_steps(&o, c);
+                four_steps(&o, c);
+            }
             step(&o, c);
-            var cycles = all(o.z == old);
-            let second = o;
             step(&o, c);
-            cycles |= all(o.z == old);
-            let third = o;
             step(&o, c);
-            cycles |= all(o.z == old);
-            let last = norm_sq(o.z);
-            if bitcast<u32>(last) > bitcast<u32>(params.bailout) {
-                let norms = vec3f(norm_sq(first.z), norm_sq(second.z), norm_sq(third.z));
-                if norms.x > params.bailout {
-                    o = first;
-                    norm = norms.x;
-                } else if norms.y > params.bailout {
-                    o = second;
-                    norm = norms.y;
-                    iterations += 1u;
-                } else if norms.z > params.bailout {
-                    o = third;
-                    norm = norms.z;
-                    iterations += 2u;
-                } else {
-                    norm = last;
-                    iterations += 3u;
-                }
-                escaped = true;
+            if bitcast<u32>(norm_sq(o.z)) > bitcast<u32>(params.bailout) {
+                o = before;
+                singles = block;
                 break;
             }
             step(&o, c);
             if SHADED {
                 o.dz = dz_normalise(o.dz);
             }
-            iterations += 4u;
-            cycles |= all(o.z == old);
-            if cycles {
+            iterations += block;
+            // This finds cycles of any length, as `old` is some blocks back.
+            if all(o.z == old) {
                 done = true;
                 break;
             }
@@ -135,7 +149,7 @@ fn iterate() {
                 brent_lambda = brent_power;
             }
         }
-        for (var i = select(passes % 4u, 0u, done || escaped); i > 0u; i--) {
+        for (var i = select(singles, 0u, done); i > 0u; i--) {
             norm = norm_sq(o.z);
             if norm > params.bailout {
                 escaped = true;

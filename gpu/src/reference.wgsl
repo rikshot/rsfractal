@@ -1,4 +1,4 @@
-// What both perturbation shaders need: the reference orbit, and where each pixel starts.
+// What the perturbation shaders need: the view's parameters and the reference orbit.
 
 // Must match `PerturbationParams` in renderer.rs.
 struct PerturbationParams {
@@ -17,6 +17,14 @@ struct PerturbationParams {
     distance_bias: f32,
     // Where the first rows begin in la_starts.
     la_words: u32,
+    // From the c of the view's jumps to the reference.
+    jump_offset: vec2f,
+    // `Limits` in jumps.rs.
+    apart: i32,
+    landing: i32,
+    // `Starts::power` and `Starts::spread`.
+    power: i32,
+    start_spread: i32,
 }
 
 @group(0) @binding(0)
@@ -25,21 +33,6 @@ var<uniform> params: PerturbationParams;
 // The orbit's values as plain f32, zero below its range.
 @group(0) @binding(2)
 var<storage, read> reference: array<vec2f>;
-
-// `Start`s in series.rs, TERMS + 2 texels each. A row of tiles is a row of texels.
-@group(3) @binding(0)
-var starts: texture_2d<u32>;
-
-// Keeps a square finite.
-const CEILING: i32 = 60;
-
-fn scale_by(v: f32, exponent: i32) -> f32 {
-    return v * pow2(clamp(exponent, -127, CEILING));
-}
-
-fn scaled(v: vec2f, e: i32) -> vec2f {
-    return v * pow2(clamp(e, -127, CEILING));
-}
 
 // The scale for pinned corrections, the log2 |delta| to pin at, the least |w| to stay pinned,
 // and the largest bailout to pin under.
@@ -60,45 +53,7 @@ fn exact_step(reference_z: vec2f, z: vec2f, w: vec2f, d: vec2f) -> vec2f {
     );
 }
 
-// `Start::correction` and `Start::slope`.
-struct Start {
-    // delta over 2^k.
-    w: vec2f,
-    k: i32,
-    m: u32,
-    // Zero if there is no head start.
-    n: u32,
-    // dz/dc over 2^(k - scale_exponent).
-    slope: vec2f,
-}
-
-// Two terms to a texel.
-fn horner(first: vec2u, u: vec2f) -> vec2f {
-    var q = vec2f(0.0, 0.0);
-    for (var i = TERMS / 2u; i > 0u; i--) {
-        let c = bitcast<vec4f>(textureLoad(starts, first + vec2u(i - 1u, 0u), 0));
-        q = vec2f(fma(u.x, q.x, fma(-u.y, q.y, c.z)), fma(u.x, q.y, fma(u.y, q.x, c.w)));
-        q = vec2f(fma(u.x, q.x, fma(-u.y, q.y, c.x)), fma(u.x, q.y, fma(u.y, q.x, c.y)));
-    }
-    return q;
-}
-
-// `PerturbationBasis::head`, for a point in pixels.
-fn start_of(at: vec2f) -> Start {
-    let tiles = textureDimensions(starts) / vec2u(TERMS + 2u, 1u);
-    let cell = min(vec2u(max(at / TILE, vec2f(0.0))), tiles - 1u);
-    let first = vec2u(cell.x * (TERMS + 2u), cell.y);
-    let head = textureLoad(starts, first, 0);
-    let skip = textureLoad(starts, first + vec2u(1u, 0u), 0).x;
-    if skip == 0u {
-        return Start(vec2f(0.0, 0.0), 0, 0u, 0u, vec2f(0.0, 0.0));
-    }
-    let e = at - (vec2f(cell) + 0.5) * TILE;
-    let u = fma(vec2f(e.x), params.d_step_x, e.y * params.d_step_y);
-    let w = bitcast<vec2f>(head.xy) + cmul(u, horner(first + vec2u(2u, 0u), u));
-    var slope = vec2f(0.0, 0.0);
-    if SHADED {
-        slope = horner(first + vec2u(2u + TERMS / 2u, 0u), u);
-    }
-    return Start(w, bitcast<i32>(head.z), head.w, skip, slope);
+fn finish(pixel: vec2u, escaped: bool, n: u32, size: f32, z: vec2f, dz: Dzdc) {
+    let distance = Distance(params.distance_scale, params.distance_bias);
+    keep(pixel, escaped, n, size, z, params.stripes, stripe_new(), dz, distance);
 }

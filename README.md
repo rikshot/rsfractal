@@ -281,7 +281,22 @@ to detect.
   so on down to tiles of 64 pixels. Each pixel starts where its tile's series
   stops being exact to f32's rounding. At 1e-160 that leaves about 700 of 33,000
   iterations per pixel. Against the ground truth it is as accurate as taking
-  every step. Not with stripes on, which need every iteration.
+  every step. Shallow views less than 1/64 wide get one too, which also spares
+  them most of the error of rounding `c` to f32. Not with stripes on, which need
+  every iteration.
+- **Jumps.** Once its pixels have drifted apart, a deep view iterates one map,
+  `z² + c`, for all of them: their `c` hardly differ. So a table over the z-plane
+  (`mandelbrot/src/jumps.rs`) holds, for each of its 528 x 264 cells, the longest
+  run of steps that a series of 8 terms can stand for, and a pixel jumps from cell
+  to cell, typically 3 to 10 times. Cells whose points all escape hold the escape
+  itself. In wider views, from a zoom of about 7e-5 on, each cell also says how far
+  to move a pixel for its own `c`, to third order. A pixel jumps only while its
+  neighbours are far enough away for f32 to tell them apart, and follows the
+  reference otherwise. A sample of the pixels decides whether a view jumps, also in
+  place of the tables below: beside a deep minibrot, pixels stay too close together.
+  A table takes 20 to 70 ms to make, on threads of its own, and serves until the
+  zoom has halved a few times, or for good below about 1e-13. Against f64 the
+  jumps are more accurate than the steps they replace, as they round less often.
 - **The BLA table** (bivariate linear approximation) holds, for runs of 2, 4,
   8 and more of the reference's iterations, the linear map that carries a
   pixel's difference across the whole run, and the radius within which it
@@ -335,12 +350,15 @@ to detect.
   that last as long as their slowest member, so with a pixel each, as a
   fragment shader has it, most of a deep frame was spent waiting. Down to a
   zoom of about 1e-27 one scale holds all that a pixel computes, and the shader
-  is built without what moves it. A view without a table gets a shorter loop still
-  (`gpu/src/alone.wgsl`), and the few pixels it can't draw go through the full one.
-  That loop and the direct one take four steps between tests for an escape,
-  because the tests cost the GPU as much as the arithmetic; an escaped point only
-  gets larger, so the last of the four tells, and the step it happened at is
-  looked up afterwards. None of this changes a bit of the image.
+  is built without what moves it. A view that jumps has a loop of its own
+  (`gpu/src/jump.wgsl`), which leaves pixels that have to follow the reference to
+  `follow.wgsl`, and one that takes exact steps a shorter one
+  (`gpu/src/alone.wgsl`); the few pixels these can't draw go through the full one.
+  Tests for an escape cost the GPU as much as the arithmetic. An escaped point only
+  gets larger, so `alone.wgsl` tests every fourth step and the direct loop every
+  sixteenth, and either finds the exact step afterwards. Short loops are written out,
+  as Metal doesn't unroll them, and stripes get a pipeline made for their density.
+  None of this changes a bit of the image.
 
 ## Tests
 

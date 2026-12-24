@@ -35,6 +35,7 @@ struct Work {
     taken: u32,
     listed: atomic<u32>,
     strays: u32,
+    end: u32,
     pixels: array<u32>,
 }
 

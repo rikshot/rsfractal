@@ -379,7 +379,7 @@ fn stripe_pass(sums: StripeSum, m: u32, stride: u32, full: vec2f, w: vec2f, k: i
     if chebyshev(full) < TINY {
         landed = reference_over_scale(m, k) + w;
     }
-    return stripe_add(params.stripes, before, landed);
+    return stripe_add(params.stripes, density_of(params.stripes), before, landed);
 }
 
 // a*w + b*d, over 2^coefficient_exponent(entry).

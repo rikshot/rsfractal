@@ -628,7 +628,10 @@ impl Viewer {
         queue: &wgpu::Queue,
         resources: &mut FractalResources,
     ) -> Option<Duration> {
+        let worked = self.reference_work.is_some();
         self.update_reference();
+        // The panel, drawn before this, still says so.
+        let done = worked && self.reference_work.is_none();
         // The CPU also draws views whose reference is too big for the GPU to bind.
         let refining = if self.gpu_rendering && resources.renderer.sync(device, queue, &self.mandelbrot) {
             self.prepare_frame(resources)
@@ -643,7 +646,7 @@ impl Viewer {
             }
             self.wants_subframe()
         };
-        if refining || self.flying() {
+        if refining || done || self.flying() {
             return Some(Duration::ZERO);
         }
         let moving = self.last_keys.as_ref().is_some_and(|(last, _)| last.moving);
