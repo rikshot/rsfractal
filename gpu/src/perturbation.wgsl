@@ -67,6 +67,11 @@ var<storage, read> la_rows: array<Row>;
 @group(0) @binding(6)
 var<storage, read> la_starts: array<vec4u>;
 
+// `stripes::StripeTable`: a decay and a weight per run level, then from STRIPE_RUNS on the
+// reference's sums.
+@group(1) @binding(0)
+var<storage, read> stripe_table: array<f32>;
+
 const NO_ROW: u32 = 0xffffffffu;
 
 // Whether to use the LA table.
@@ -408,14 +413,14 @@ fn stripe_pass(sums: StripeSum, m: u32, stride: u32, full: vec2f, w: vec2f, k: i
     if stride > 1u {
         let start = m - stride;
         let level = countTrailingZeros(stride) - 1u;
-        let decay = stripe_table_at(2u * level);
+        let decay = stripe_table[2u * level];
         before = vec2f(
             fma(
                 decay,
-                sums.sum - stripe_table_at(STRIPE_RUNS + start),
-                stripe_table_at(STRIPE_RUNS + start + stride - 1u),
+                sums.sum - stripe_table[STRIPE_RUNS + start],
+                stripe_table[STRIPE_RUNS + start + stride - 1u],
             ),
-            fma(decay, sums.weight, stripe_table_at(2u * level + 1u)),
+            fma(decay, sums.weight, stripe_table[2u * level + 1u]),
         );
     }
     var landed = full;

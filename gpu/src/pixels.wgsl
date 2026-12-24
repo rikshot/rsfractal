@@ -4,6 +4,9 @@
 // Whether to track dz/dc.
 override SHADED: bool;
 
+// Whether to sum the stripe average.
+override STRIPED: bool;
+
 struct Region {
     origin: vec2u,
     size: vec2u,

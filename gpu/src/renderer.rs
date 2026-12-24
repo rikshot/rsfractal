@@ -386,7 +386,7 @@ impl Variant {
     }
 
     fn constants(&self) -> Vec<(&'static str, f64)> {
-        let mut constants = vec![("SHADED", self.shaded)];
+        let mut constants = vec![("SHADED", self.shaded), ("STRIPED", self.striped)];
         if let Loop::Perturbed { interior, scale } = self.path {
             constants.extend([
                 ("WATCHED", interior),
@@ -662,6 +662,8 @@ pub struct MandelbrotRenderer {
     region: wgpu::Buffer,
     taken: wgpu::Buffer,
     perturbation: Option<PerturbationBuffers>,
+    /// Bound while stripes are off, because the shader always declares the table.
+    no_stripes: wgpu::BindGroup,
     stripes: Option<StripeBuffers>,
     colour_pipeline: wgpu::RenderPipeline,
     colour_layout: wgpu::BindGroupLayout,
@@ -883,8 +885,8 @@ pub struct Accumulation {
 /// Built on first use, or by [`MandelbrotRenderer::precompile`].
 struct Pipelines {
     device: wgpu::Device,
-    /// Indexed by perturbed, then striped.
-    modules: [[OnceLock<wgpu::ShaderModule>; 2]; 2],
+    /// Indexed by perturbed.
+    modules: [OnceLock<wgpu::ShaderModule>; 2],
     direct_layout: wgpu::BindGroupLayout,
     perturbation_layout: wgpu::BindGroupLayout,
     stripe_layout: wgpu::BindGroupLayout,
@@ -963,12 +965,10 @@ impl Pipelines {
 
     fn build(&self, variant: Variant) -> wgpu::ComputePipeline {
         let perturbed = variant.path != Loop::Direct;
-        let module = self.modules[perturbed as usize][variant.striped as usize].get_or_init(|| {
-            let source = match (perturbed, variant.striped) {
-                (false, false) => shader_source!("common.wgsl", "no_stripes.wgsl", "pixels.wgsl"; "mandelbrot.wgsl"),
-                (false, true) => shader_source!("common.wgsl", "stripes.wgsl", "pixels.wgsl"; "mandelbrot.wgsl"),
-                (true, false) => shader_source!("common.wgsl", "no_stripes.wgsl", "pixels.wgsl"; "perturbation.wgsl"),
-                (true, true) => shader_source!("common.wgsl", "stripes.wgsl", "pixels.wgsl"; "perturbation.wgsl"),
+        let module = self.modules[perturbed as usize].get_or_init(|| {
+            let source = match perturbed {
+                false => shader_source!("common.wgsl", "pixels.wgsl"; "mandelbrot.wgsl"),
+                true => shader_source!("common.wgsl", "pixels.wgsl"; "perturbation.wgsl"),
             };
             fractal_module(&self.device, source)
         });
@@ -978,7 +978,7 @@ impl Pipelines {
         };
         // The stripe table is only for runs, which the direct loop doesn't
         // have.
-        let stripes = (perturbed && variant.striped).then_some(&self.stripe_layout);
+        let stripes = perturbed.then_some(&self.stripe_layout);
         let groups = [Some(view), stripes, Some(&self.work_layout)];
         compute_pipeline(&self.device, module, "iterate", &groups, &variant.constants())
     }
@@ -1090,6 +1090,11 @@ impl MandelbrotRenderer {
         );
 
         let pipelines = Arc::new(Pipelines::new(device));
+        let no_stripes = bind_group(
+            device,
+            &pipelines.stripe_layout,
+            &[storage(device, queue, &[0; 4]).as_entire_binding()],
+        );
         let params_buffer = uniform_buffer("direct uniforms", uniform_size::<Params>());
 
         let fragment_layout = |bindings: &[_]| layout(device, wgpu::ShaderStages::FRAGMENT, bindings);
@@ -1144,6 +1149,7 @@ impl MandelbrotRenderer {
                 Usage::STORAGE | Usage::COPY_DST,
             ),
             perturbation: None,
+            no_stripes,
             stripes: None,
             histogram: Histogram::new(device, Arc::clone(&pipelines)),
             pipelines,
@@ -1397,11 +1403,11 @@ impl MandelbrotRenderer {
             LoopParams::Direct(_) => (&self.params_buffer, &self.bind_group, None),
             LoopParams::Perturbation(_) => {
                 let orbit = self.perturbation.as_ref().expect("the view's orbit, synced");
-                let stripes = uniforms
-                    .variant
-                    .striped
-                    .then(|| &self.stripes.as_ref().expect("its stripe table, synced").bind_group);
-                (&self.perturbation_params_buffer, &orbit.bind_group, stripes)
+                let stripes = match uniforms.variant.striped {
+                    true => &self.stripes.as_ref().expect("its stripe table, synced").bind_group,
+                    false => &self.no_stripes,
+                };
+                (&self.perturbation_params_buffer, &orbit.bind_group, Some(stripes))
             }
         };
         let region = region.unwrap_or_else(|| {
