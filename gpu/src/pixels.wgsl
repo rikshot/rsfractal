@@ -17,6 +17,9 @@ fn density_of(stripes: Stripes) -> u32 {
     return DENSITY;
 }
 
+// Whether this is the inner view of another, which goes on from each pixel's last z.
+override WITHIN: bool;
+
 struct Region {
     origin: vec2u,
     size: vec2u,
@@ -28,7 +31,7 @@ var<uniform> region: Region;
 // Whether to iterate the points listed by carry.wgsl, not a region's pixels.
 override LISTED: bool;
 
-// Whether to iterate only the pixels that alone.wgsl left out.
+// Whether to iterate only the pixels that the pass before left out.
 override STRAYS: bool;
 
 struct Work {
@@ -118,17 +121,22 @@ fn keep(
     iterations: u32,
     norm_sq: f32,
     z: vec2f,
-    stripes: Stripes,
-    sums: StripeSum,
+    stripes: f32,
     d: Dzdc,
     distance: Distance,
 ) {
     var escape = vec2u(NOT_ESCAPED, 0u);
     var extra = vec4u(0u);
+    if WITHIN {
+        escape = vec2u(select(NOT_ESCAPED, iterations, escaped), bitcast<u32>(d.e));
+        textureStore(escapes_out, pixel, vec4u(escape, 0u, 0u));
+        textureStore(extra_out, pixel, bitcast<vec4u>(vec4f(z, d.v)));
+        return;
+    }
     if escaped {
         escape = vec2u(iterations, bitcast<u32>(norm_sq));
         if STRIPED {
-            extra.x = plane_bits(stripe_average(stripes, sums, norm_sq));
+            extra.x = plane_bits(stripes);
         }
         if SHADED {
             let normal = relief_normal(z, d);

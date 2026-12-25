@@ -94,7 +94,7 @@ fn iterate() {
             o.least = select(1.0, 0.0, norm_sq(o.w) < LEAST_START_SQ);
             if SHADED {
                 let e = start.k - params.scale_exponent;
-                o.at.dz = dz_normalise(Dzdc(start.slope, e, dz_unit(e)));
+                o.at.dz = dz_from(start.slope, e);
             }
             done = o.least == 0.0;
         }
@@ -158,7 +158,7 @@ fn iterate() {
             } else {
                 let distance = Distance(params.distance_scale, params.distance_bias);
                 // Escaping on the last iteration counts as reaching the cap.
-                keep(pixel, escaped && n < cap, n, o.at.size, o.at.full, params.stripes, stripe_new(), o.at.dz, distance);
+                keep(pixel, escaped && n < cap, n, o.at.size, o.at.full, 0.0, o.at.dz, distance);
             }
         }
     }

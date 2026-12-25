@@ -51,10 +51,18 @@ fn horner(first: vec2u, u: vec2f) -> vec2f {
     return two_of_start(q, first, 0u, u);
 }
 
+fn tiles_of_starts() -> vec2u {
+    return textureDimensions(starts) / vec2u(TERMS + 2u, 1u);
+}
+
+// The tile of a point in pixels. Points just outside belong to the tiles at the edge.
+fn tile_of(at: vec2f) -> vec2u {
+    return min(vec2u(max(at / TILE, vec2f(0.0))), tiles_of_starts() - 1u);
+}
+
 // `PerturbationBasis::head`, for a point in pixels.
 fn start_of(at: vec2f) -> Start {
-    let tiles = textureDimensions(starts) / vec2u(TERMS + 2u, 1u);
-    let cell = min(vec2u(max(at / TILE, vec2f(0.0))), tiles - 1u);
+    let cell = tile_of(at);
     let first = vec2u(cell.x * (TERMS + 2u), cell.y);
     let head = textureLoad(starts, first, 0);
     let more = textureLoad(starts, first + vec2u(1u, 0u), 0);

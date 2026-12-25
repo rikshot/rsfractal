@@ -35,6 +35,11 @@ impl Default for Dzdc {
 }
 
 impl Dzdc {
+    /// `u`, as a number and a power of two.
+    pub(crate) fn parts(&self) -> ([f32; 2], i32) {
+        (self.v, self.e)
+    }
+
     /// The last `z` recorded.
     pub fn z(&self) -> [f32; 2] {
         [0.5 * self.twice_z[0], 0.5 * self.twice_z[1]]
@@ -115,6 +120,7 @@ impl Dzdc {
 /// `∂z/∂c` as a loop carries it, or `()` in a frame without shading, so that its loops compile to plain code.
 pub(crate) trait Track: Copy + Default {
     const ON: bool;
+    fn of(dz: Dzdc) -> Self;
     fn start(&mut self, v: [f32; 2], e: i32);
     fn at(&mut self, z: [f32; 2]);
     fn at_scaled(&mut self, twice_z: [f32; 2], exponent: i32);
@@ -127,6 +133,7 @@ pub(crate) trait Track: Copy + Default {
 
 impl Track for () {
     const ON: bool = false;
+    fn of(_: Dzdc) -> Self {}
     fn start(&mut self, _: [f32; 2], _: i32) {}
     fn at(&mut self, _: [f32; 2]) {}
     fn at_scaled(&mut self, _: [f32; 2], _: i32) {}
@@ -141,6 +148,10 @@ impl Track for () {
 
 impl Track for Dzdc {
     const ON: bool = true;
+
+    fn of(dz: Dzdc) -> Self {
+        dz
+    }
 
     #[inline(always)]
     fn start(&mut self, v: [f32; 2], e: i32) {

@@ -234,7 +234,15 @@ try {
     home: "",
     seahorse: "#re=-0.7436439&im=0.1318259&zoom=1e-3&iter=2000",
     deep: "#re=-1.7490812690237&im=0.00000000000001&zoom=1e-10&iter=5000",
+    minibrot:
+      "#re=0x0.0000000000000000000000017466595f4d91671a8d33457f7c49ebed26b9306f197e5bac4488af5a8b1f6b0225b6faae" +
+      "&im=0x1.000000000000000000000000e93978729a6b8e52c2e0094eb60e92c65639b2d9a55d9266770cc20af8304c72a4&zoom=3.7e-61&iter=8100",
     striped: "#re=-0.7436439&im=0.1318259&zoom=1e-2&iter=1000&stripes=4&blend=0.6&memory=24&relief=1",
+    "deep-striped": "#re=-0.7436439&im=0.1318259&zoom=1e-9&iter=5000&stripes=5&blend=0.6&memory=24",
+    // Its pixels jump over the returns of a bent minibrot.
+    "minibrot-edge":
+      "#re=-0x0.be5f709482354fe77e50a24354af4b39c988c026b90325fdab" +
+      "&im=0x0.21bf55d4fd8c2b56d22b1ecf97d5634f11740f7b5be85308a3&zoom=2.986e-12&iter=23400",
   };
   for (const [name, fragment] of Object.entries(VIEWS)) {
     await page.open("about:blank");

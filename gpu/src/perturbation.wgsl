@@ -495,7 +495,7 @@ fn iterate() {
                 full = fma(vec2f(at_k.s), w, z);
                 if SHADED {
                     let e = start.k - k0;
-                    dz = dz_normalise(Dzdc(start.slope, e, dz_unit(e)));
+                    dz = dz_from(start.slope, e);
                 }
                 if WATCHED {
                     watch.next = max(CONTRACTION_START, 2u << firstLeadingBit(n));
@@ -736,7 +736,11 @@ fn iterate() {
         }
         if done {
             let distance = Distance(params.distance_scale, params.distance_bias);
-            keep(pixel, escaped, n, full_norm_sq, full, params.stripes, sums, dz, distance);
+            var stripes = 0.0;
+            if STRIPED {
+                stripes = stripe_average(params.stripes, sums, full_norm_sq);
+            }
+            keep(pixel, escaped, n, full_norm_sq, full, stripes, dz, distance);
         }
     }
 }

@@ -52,7 +52,7 @@ const POSITION_BATCH: usize = 64;
 
 /// Makes all NaNs the same one, so that none is mistaken for a marker.
 #[inline]
-fn position_bits(position: f32) -> u32 {
+pub(crate) fn position_bits(position: f32) -> u32 {
     if position.is_nan() { f32::NAN } else { position }.to_bits()
 }
 
@@ -267,12 +267,19 @@ impl<'a, D: Track, S: Stripe> BoundaryScanner<'a, D, S> {
         }
     }
 
-    /// Returns how many pixels it iterated.
-    pub(crate) fn run(mut self) -> usize {
+    /// Returns how many pixels it iterated. With `sketched`, only those still [`UNSET`] need work.
+    pub(crate) fn run(mut self, sketched: bool) -> usize {
         let width = self.mandelbrot.width;
         let Tile { x0, x1, y0, y1 } = self.tile;
-        for index in self.tile.interior(width) {
-            self.store(index, UNSET);
+        if sketched {
+            let unset = |index: usize| self.peek(index) == UNSET;
+            if !(y0..y1).any(|y| (y * width + x0..y * width + x1).any(unset)) {
+                return 0;
+            }
+        } else {
+            for index in self.tile.interior(width) {
+                self.store(index, UNSET);
+            }
         }
 
         // Every outline that enters the tile crosses its edge, so start where the edge

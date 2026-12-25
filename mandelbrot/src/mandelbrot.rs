@@ -11,26 +11,49 @@ use serde::{Deserialize, Serialize};
 use strum::{Display, EnumString};
 
 use crate::antialias::encode_sum;
-use crate::boundary_scanner::{BoundaryScanner, CAPPED, ESCAPED, Shaded, Tile, UNSET, opaque};
+use crate::boundary_scanner::{BoundaryScanner, CAPPED, ESCAPED, Shaded, Tile, UNSET, opaque, position_bits};
 use crate::cancel::{Cancel, Cancelled, check};
-use crate::float::{self, fma, norm_sq};
+use crate::float::{self, flush, fma, norm_sq};
 use crate::histogram::{Bins, HistogramMode, Quantiles, plane_bits};
-use crate::jumps::{JumpKey, Jumping, Jumps, LEAST_BAILOUT, Limits};
+use crate::jump_lanes::{self, Pixel};
+use crate::jumps::{JumpKey, Jumping, Jumps, LEAST_BAILOUT, Limits, off_of};
 use crate::kept::unless_taken;
 use crate::la::LaTable;
+use crate::ladder::{Ladder, Out};
+use crate::lanes::{self, Found, Point};
 use crate::palette::{self, Palette};
 use crate::perturbation::{
-    DetailIterations, LoopTally, PINNED_BAILOUT, ReferenceOrbit, complex_from_f64, compute_orbit,
+    DetailIterations, LoopTally, PINNED_BAILOUT, ReferenceOrbit, cmul, complex_from_f64, compute_orbit,
     compute_reference_orbit, detail_iterations_f64, fixed_scale, iterate_carrying, iterate_tallied, needs_perturbation,
     required_precision_bits, scale_by, scale_exponent_for, tally_perturbation, test_orbit_f64, to_f64_parts,
 };
+use crate::returns::{self, Map, Places};
 use crate::series::{Grid, Head, Loops, Shallow, Starts};
 use crate::shading::{Dzdc, Shading, ShadingParams, Track};
 use crate::stripes::{self, Stripe, StripeFrame, StripeTable, Stripes};
 use crate::vector::Vector;
+use crate::wide;
 
-/// Pixels per work-stealing chunk of a Smooth frame.
-const RUN: usize = 1 << 8;
+/// Pixels per work-stealing chunk of a Smooth frame. Enough to keep [`lanes`] busy.
+const RUN: usize = 1 << 12;
+
+/// Fast leaves a pixel for tracing after this many steps, or this many times the jumps that pixels take on average.
+const LATE_STEPS: usize = 8192;
+const LATE_JUMPS: u32 = 8;
+
+/// How long [`Mandelbrot::sample_many`] stays with a pixel before it is late.
+#[derive(Clone, Copy)]
+struct Patience {
+    steps: usize,
+    jumps: u32,
+}
+
+impl Patience {
+    const ENDLESS: Self = Self {
+        steps: usize::MAX,
+        jumps: u32::MAX,
+    };
+}
 
 /// The direct loop saves `z` about this often, in iterations, to detect cycles.
 const CYCLE_CHECK: usize = 20;
@@ -228,6 +251,8 @@ impl PerturbationBasis {
             spread: starts.spread,
             offset: self.jump_offset,
             limits: self.jump_limits,
+            out: None,
+            stripes: starts.stripes.get(tile),
         });
         (start.skip > 0).then_some(Head { start, u, jumping })
     }
@@ -272,7 +297,10 @@ impl DirectStarts {
 
 pub(crate) enum Sampler<'a> {
     Direct(ViewBasis, Option<DirectStarts>),
+    Returning(Places, &'a Map),
     Perturbed(&'a ReferenceOrbit, PerturbationBasis, Option<&'a LaTable>),
+    /// Pixels go through an inner view first.
+    Nested(&'a Inner, Box<Sampler<'a>>, &'a ReferenceOrbit, PerturbationBasis),
 }
 
 /// Must stay out of line: inlined next to the plain loop, LLVM vectorises `w` across both and the
@@ -318,8 +346,31 @@ const TABLE_PAYS: f64 = 0.4;
 const TABLE_COST: u64 = 3;
 
 /// What a pass over the BLA table and one over the LA rows cost next to jumps, in exact steps.
-const RUN_COST: u64 = 5;
-const ROW_COST: u64 = 16;
+const PASS_COSTS: [u64; 2] = [5, 16];
+
+/// The same beside a minibrot, where the numbers carry an exponent and a few pixels take many passes.
+const PASS_COSTS_BY_MINIBROT: [u64; 2] = [45, 70];
+
+/// What a step costs that adds up stripes, in the steps that do so after a jump.
+const STRIPED_STEP_COST: u64 = 3;
+
+/// The view jumps over returns if its pixels make at least this many on average. A table takes a while to make.
+const LEAST_RETURNS: u64 = 40;
+
+/// Views with stripes jump if their budget is this many times the steps that matter to an average.
+const STRIPES_FORGET: usize = 4;
+
+/// Inner views of fewer returns don't jump: making the table would take longer.
+const LEAST_NESTED: usize = 1000;
+
+/// More than any pixel costs, but few enough to add up.
+const FAR_TOO_MUCH: u64 = 1 << 40;
+
+/// What jumping costs a pixel at first, in exact steps.
+const JUMPING_COST: u64 = 20;
+
+/// What it costs a pixel to leave a minibrot for the jumps, in exact steps.
+const LEAVING_COST: u64 = 30;
 
 /// The LA rows are used if they need at least this many times fewer passes.
 const ROWS_PAY: u64 = 2;
@@ -330,6 +381,11 @@ const WIDEST_WITH_STARTS: f64 = 1.0 / 128.0;
 /// Side of the pixel grid that [`Mandelbrot::weigh_jumps`] samples, and the most steps from a pixel's start.
 const JUMP_SAMPLE: usize = 8;
 const JUMP_SAMPLE_STEPS: usize = 1 << 13;
+
+/// Whether a sample that jumps at this cost is faster than the steps it would need.
+fn beats_steps((cost, steps): (u64, u64)) -> bool {
+    10 * (cost + (JUMP_SAMPLE * JUMP_SAMPLE) as u64 * JUMPING_COST) < 13 * steps
+}
 
 /// Side of the pixel grid that [`Mandelbrot::weigh_tables`] samples.
 const TABLE_SAMPLE: usize = 4;
@@ -422,6 +478,24 @@ pub struct Mandelbrot {
     reference: Option<Reference>,
     #[serde(skip)]
     perturbation_active: bool,
+    /// It is the [`Inner::view`] of another.
+    #[serde(skip)]
+    nested: bool,
+    /// For an inner view of a bent minibrot. Its positions are then from the reference's.
+    #[serde(skip)]
+    map: Option<Arc<Map>>,
+    /// For such a view, if they pay.
+    #[serde(skip)]
+    over_returns: Option<OverReturns>,
+}
+
+/// The jumps over returns that a view last had, and the key for which it was decided whether they pay.
+#[derive(Clone, Debug)]
+struct OverReturns {
+    of: Arc<Map>,
+    key: JumpKey,
+    pays: bool,
+    jumps: Option<Arc<Jumps>>,
 }
 
 #[derive(Clone, Debug)]
@@ -436,10 +510,77 @@ struct Reference {
     jumps: Option<Arc<Jumps>>,
     /// The view for which [`Mandelbrot::weigh_jumps`] last decided, and whether they pay.
     weighed: Option<(JumpsWeighed, bool)>,
+    /// Whether the view had stripes when it was decided if it uses its table.
+    striped: bool,
+    inner: Option<Inner>,
 }
 
-/// What the decision to jump depends on: the table, and the zoom's exponent.
-type JumpsWeighed = (JumpKey, i32);
+/// Beside a minibrot: see [`crate::ladder`].
+#[derive(Clone, Debug)]
+pub struct Inner {
+    pub ladder: Arc<Ladder>,
+    pub view: Box<Mandelbrot>,
+    /// [`Ladder::origin`]
+    origin: CBig,
+}
+
+/// Where a pixel leaves the inner view. `before` is the outer view's iterations up to its last return, or `usize::MAX` if
+/// it never leaves. `out` is `None` then, or if the ladder has no rung for it.
+struct Left {
+    before: usize,
+    out: Option<Out>,
+}
+
+impl Inner {
+    /// `basis` is that of the view around it.
+    fn leave(&self, within: &Sampler, basis: &PerturbationBasis, x: f32, y: f32) -> Left {
+        let (_, returns, dz) = self.view.sample_carrying::<Dzdc, ()>(within, x, y, &mut ());
+        if returns >= self.view.max_iterations {
+            return Left {
+                before: usize::MAX,
+                out: None,
+            };
+        }
+        let before = returns * self.ladder.period as usize;
+        let jumps = basis.starts.as_ref().zip(basis.jumps.as_ref());
+        let out = jumps.and_then(|(starts, jumps)| {
+            let d = (basis.at(x, y), basis.scale_exponent);
+            let spread = (starts.spread - 2 * starts.power, basis.jump_limits.landing);
+            self.ladder.leave(dz.z(), dz.parts(), d, spread, jumps.key.layout())
+        });
+        Left {
+            before,
+            out: out.map(|out| Out {
+                n: out.n + before,
+                ..out
+            }),
+        }
+    }
+}
+
+impl Left {
+    /// Where the pixel goes on. Without its jumps it follows the reference all the way, which is slow but exact.
+    fn head<'a>(&self, basis: &'a PerturbationBasis, x: f32, y: f32) -> Option<Head<'a>> {
+        let head = basis.head(x, y)?;
+        let jumping = head.jumping.zip(self.out).map(|(jumping, out)| Jumping {
+            out: Some(out),
+            ..jumping
+        });
+        Some(Head { jumping, ..head })
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct JumpSample {
+    tally: LoopTally,
+    /// Whether a pixel ran out of the sample's budget.
+    stopped: bool,
+    /// [`Mandelbrot::striped_steps`]
+    steps: u64,
+}
+
+/// What the decision to jump depends on: the table, the zoom's exponent, and whether there are stripes.
+type JumpsWeighed = (JumpKey, i32, bool);
 
 /// CPU only. The GPU always iterates every pixel.
 #[derive(Debug, Clone, Copy, PartialEq, Display, EnumString, Serialize, Deserialize)]
@@ -545,8 +686,8 @@ impl Mandelbrot {
     fn basis_for(&self, half: (f64, f64), viewport_width: f64, viewport_height: f64, jitter: (f64, f64)) -> ViewBasis {
         let [step_x, step_y, corner] = self.frame_for(half, viewport_width, viewport_height, jitter);
         ViewBasis {
-            step_x: [step_x.0 as f32, step_x.1 as f32],
-            step_y: [step_y.0 as f32, step_y.1 as f32],
+            step_x: [flush(step_x.0 as f32), flush(step_x.1 as f32)],
+            step_y: [flush(step_y.0 as f32), flush(step_y.1 as f32)],
             origin: [self.position.x + corner.0 as f32, self.position.y + corner.1 as f32],
         }
     }
@@ -583,11 +724,11 @@ impl Mandelbrot {
             size: (viewport_width as usize, viewport_height as usize),
         };
         let centre = [self.position.x as f64, self.position.y as f64];
-        let starts = Shallow::of(centre, self.max_iterations).starts(self.bailout, &grid)?;
+        let starts = Shallow::of(centre, self.max_iterations, self.bailout).starts(&grid)?;
         Some(DirectStarts {
             starts,
-            step_x: step_x.map(|part| part as f32),
-            step_y: step_y.map(|part| part as f32),
+            step_x: step_x.map(|part| flush(part as f32)),
+            step_y: step_y.map(|part| flush(part as f32)),
             scale_exponent,
         })
     }
@@ -857,6 +998,22 @@ impl Mandelbrot {
         viewport_height: f64,
         jitter: (f64, f64),
     ) -> Sampler<'_> {
+        if let Some(orbit) = self.active_orbit()
+            && let Some(inner) = self.inner()
+        {
+            let basis = self.perturbation_basis_for(half, viewport_width, viewport_height, jitter);
+            if basis.jumps.is_some() {
+                // Exactly the inner view's own for a whole frame, as the GPU has it.
+                let (own, part) = (inner.view.zoom, (half.0 / self.zoom.x, half.1 / self.zoom.y));
+                let half = (own.x * part.0, own.y * part.1);
+                let within = inner.view.sampler_for(half, viewport_width, viewport_height, jitter);
+                return Sampler::Nested(inner, Box::new(within), orbit, basis);
+            }
+        }
+        if let Some(map) = &self.map {
+            let places = self.places_for(map, half, viewport_width, viewport_height, jitter);
+            return Sampler::Returning(places, map);
+        }
         match self.active_orbit() {
             Some(orbit) => Sampler::Perturbed(
                 orbit,
@@ -870,6 +1027,43 @@ impl Mandelbrot {
         }
     }
 
+    fn places_for(
+        &self,
+        map: &Map,
+        half: (f64, f64),
+        viewport_width: f64,
+        viewport_height: f64,
+        jitter: (f64, f64),
+    ) -> Places {
+        let [step_x, step_y, corner] = self.frame_for(half, viewport_width, viewport_height, jitter);
+        let [x, y] = self.centre_f64().unwrap_or_default();
+        let grid = Grid::of(
+            [step_x, step_y, (x + corner.0, y + corner.1)],
+            half,
+            viewport_width,
+            viewport_height,
+        );
+        let radius = half.0.hypot(half.1);
+        let over_returns = self.over_returns.as_ref().filter(|over| over.pays);
+        let jumps = over_returns.and_then(|over| over.jumps.as_ref());
+        let jumps = jumps.filter(|jumps| map.jumps_serve(jumps, [x, y], radius));
+        Places::of(map, &grid, self.max_iterations, jumps)
+    }
+
+    pub fn map(&self) -> Option<&Arc<Map>> {
+        self.map.as_ref()
+    }
+
+    /// The [`Map`] of an inner view that has one, and its pixels.
+    pub fn returns(&self, jitter: (f64, f64)) -> Option<(&Arc<Map>, Places)> {
+        let (width, height) = (self.width as f64, self.height as f64);
+        let map = self.map.as_ref()?;
+        Some((
+            map,
+            self.places_for(map, (self.zoom.x, self.zoom.y), width, height, jitter),
+        ))
+    }
+
     fn frame_sampler(&self, jitter: (f64, f64)) -> Sampler<'_> {
         let (width, height) = (self.width as f64, self.height as f64);
         self.sampler_for((self.zoom.x, self.zoom.y), width, height, jitter)
@@ -880,6 +1074,83 @@ impl Mandelbrot {
     fn sample(&self, sampler: &Sampler, x: f32, y: f32) -> (f32, usize) {
         let (norm_sq, iterations, ()) = self.sample_carrying::<(), ()>(sampler, x, y, &mut ());
         (norm_sq, iterations)
+    }
+
+    /// Iterates these pixels in any order. False if the view or what it tracks needs them one by one.
+    fn sample_many<D: Track, S: Stripe>(
+        &self,
+        sampler: &Sampler,
+        indices: std::ops::Range<usize>,
+        patience: Patience,
+        mut done: impl FnMut(usize, Found),
+    ) -> bool {
+        if D::ON || S::ON {
+            return false;
+        }
+        match sampler {
+            Sampler::Direct(basis, starts) => {
+                let mut points = Vec::with_capacity(indices.len());
+                for index in indices {
+                    let (x, y) = pixel_centre(index, self.width);
+                    let c = basis.at(x, y);
+                    if Self::is_interior(&c) {
+                        done(index, Found::Inside);
+                        continue;
+                    }
+                    let start = starts
+                        .as_ref()
+                        .map_or_else(DirectStart::default, |starts| starts.at::<()>(x, y));
+                    points.push(Point {
+                        index,
+                        c: [c.re, c.im],
+                        z: start.z,
+                        iterations: start.iterations,
+                    });
+                }
+                lanes::iterate(
+                    points.into_iter(),
+                    self.max_iterations,
+                    self.bailout,
+                    patience.steps,
+                    done,
+                );
+            }
+            Sampler::Perturbed(_, basis, None) if basis.jumps.is_some() => {
+                let table = basis.jumps.as_ref().expect("just seen");
+                let pixels = indices.map(|index| {
+                    let (x, y) = pixel_centre(index, self.width);
+                    let head = basis.head(x, y).expect("a view that jumps has every start");
+                    let jumping = head.jumping.expect("the view's");
+                    Pixel {
+                        index,
+                        u: head.u,
+                        off: off_of((basis.at(x, y), basis.scale_exponent), basis.jump_offset),
+                        jumping,
+                    }
+                });
+                let (limits, cap) = (basis.jump_limits, self.max_iterations);
+                jump_lanes::run(
+                    table,
+                    pixels,
+                    limits,
+                    cap,
+                    self.bailout,
+                    patience.jumps,
+                    |index, found| {
+                        let found = found.unwrap_or_else(|| {
+                            let (x, y) = pixel_centre(index, self.width);
+                            match self.sample(sampler, x, y) {
+                                (norm_sq, n) if n < cap => Found::Escaped(norm_sq, n),
+                                _ => Found::Inside,
+                            }
+                        });
+                        done(index, found);
+                    },
+                );
+            }
+            _ => return false,
+        }
+        true
     }
 
     /// Also tracks `∂z/∂c` if `D` does, and adds the pixel's stripes to `stripes`.
@@ -900,6 +1171,30 @@ impl Mandelbrot {
                 };
                 let (z, iterations, dz) = self.iterate_with::<D, S>(&basis.at(x, y), start, stripes);
                 (norm_sq(z.re, z.im), iterations, dz)
+            }
+            Sampler::Returning(places, map) => {
+                let mut dz = Dzdc::default();
+                let (norm_sq, returns) = map.iterate(places, x, y, self.max_iterations, &mut dz);
+                (norm_sq, returns, D::of(dz))
+            }
+            Sampler::Nested(inner, within, orbit, basis) => {
+                let mut dz = D::default();
+                let left = inner.leave(within, basis, x, y);
+                if left.before >= self.max_iterations {
+                    return (0.0, self.max_iterations, dz);
+                }
+                let (norm_sq, iterations) = iterate_carrying(
+                    orbit,
+                    basis.at(x, y),
+                    basis.scale_exponent,
+                    self.max_iterations,
+                    self.bailout,
+                    &mut (),
+                    (&mut dz, stripes),
+                    (),
+                    left.head(basis, x, y),
+                );
+                (norm_sq, iterations, dz)
             }
             Sampler::Perturbed(orbit, basis, rows) => {
                 let mut dz = D::default();
@@ -1033,6 +1328,17 @@ impl Mandelbrot {
             .enumerate()
             .try_for_each(|(block, (escape, extra))| {
                 check(cancel)?;
+                let first = block * RUN;
+                let indices = first..first + escape.len();
+                let several = self.sample_many::<D, S>(&sampler, indices, Patience::ENDLESS, |index, found| {
+                    escape[index - first] = match found {
+                        Found::Escaped(norm_sq, iterations) => [iterations as u32, norm_sq.to_bits()],
+                        _ => [NOT_ESCAPED, 0],
+                    };
+                });
+                if several {
+                    return Ok(());
+                }
                 for (offset, escape) in escape.iter_mut().enumerate() {
                     let beside;
                     (*escape, beside) = pixel(block * RUN + offset);
@@ -1239,7 +1545,21 @@ impl Mandelbrot {
             .enumerate()
             .try_for_each(|(block, pixels)| {
                 check(cancel)?;
-                for (offset, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let pixels = pixels.as_chunks_mut::<4>().0;
+                let first = block * RUN;
+                let several = self.sample_many::<D, S>(
+                    &sampler,
+                    first..first + pixels.len(),
+                    Patience::ENDLESS,
+                    |index, found| {
+                        let (norm_sq, iterations) = found.counted(self.max_iterations);
+                        pixels[index - first] = self.shade(&lut, &shading, norm_sq, iterations, None, &start);
+                    },
+                );
+                if several {
+                    return Ok(());
+                }
+                for (offset, pixel) in pixels.iter_mut().enumerate() {
                     let (x, y) = pixel_centre(block * RUN + offset, self.width);
                     let mut stripes = start;
                     let (norm_sq, iterations, dz) = self.sample_carrying::<D, S>(&sampler, x, y, &mut stripes);
@@ -1299,6 +1619,48 @@ impl Mandelbrot {
         Ok(())
     }
 
+    /// Fills `frame` as far as pixels can be iterated side by side, and returns how many it finished. It leaves those that
+    /// take far longer than most [`UNSET`], as they are probably inside. `None` if the view needs them one by one.
+    fn sketch<D: Track, S: Stripe>(
+        &self,
+        sampler: &Sampler,
+        frame: &mut [u32],
+        cancel: Option<&Cancel>,
+    ) -> Result<Option<usize>, Cancelled> {
+        let patience = Patience {
+            // Tracing goes one by one, so it has to save a lot.
+            steps: match self.max_iterations <= 4 * LATE_STEPS {
+                true => usize::MAX,
+                false => LATE_STEPS,
+            },
+            jumps: match sampler {
+                Sampler::Perturbed(_, basis, _) if basis.jumps.is_some() => {
+                    let tally = self.sample_jumps(basis).tally;
+                    LATE_JUMPS * (1 + tally.jumps / tally.pixels.max(1)) as u32
+                }
+                _ => 0,
+            },
+        };
+        frame
+            .par_chunks_mut(RUN)
+            .enumerate()
+            .map(|(block, frame)| {
+                check(cancel)?;
+                let (first, mut finished) = (block * RUN, 0);
+                let indices = first..first + frame.len();
+                let several = self.sample_many::<D, S>(sampler, indices, patience, |index, found| {
+                    frame[index - first] = match found {
+                        Found::Escaped(norm_sq, n) => position_bits(self.palette_position(norm_sq, n)),
+                        Found::Inside => CAPPED,
+                        Found::Late => UNSET,
+                    };
+                    finished += (found != Found::Late) as usize;
+                });
+                Ok(several.then_some(finished))
+            })
+            .try_reduce(|| Some(0), |a, b| Ok(a.zip(b).map(|(a, b)| a + b)))
+    }
+
     /// Fills `frame` with [`CAPPED`] and palette positions (or, with `D` on, shaded colours), and
     /// returns how many pixels were iterated.
     fn trace<D: Track, S: Stripe>(
@@ -1325,20 +1687,25 @@ impl Mandelbrot {
             })
             .filter(|tile| tile.x0 < tile.x1 && tile.y0 < tile.y1)
             .collect();
+        let known = self.sketch::<D, S>(&sampler, frame, cancel)?;
         let frame = AtomicU32::from_mut_slice(frame);
         // Tiles read their shared edges, so clear all of them first. Each tile clears its own
         // interior.
-        tiles.par_iter().for_each(|tile| {
-            tile.edge(width)
-                .for_each(|index| frame[index].store(UNSET, Ordering::Relaxed))
-        });
+        if known.is_none() {
+            tiles.par_iter().for_each(|tile| {
+                tile.edge(width)
+                    .for_each(|index| frame[index].store(UNSET, Ordering::Relaxed))
+            });
+        }
         tiles
             .par_iter()
             .map(|&tile| {
                 check(cancel)?;
-                Ok(BoundaryScanner::<D, S>::new(self, &sampler, frame, shaded, start, tile).run())
+                let scanner = BoundaryScanner::<D, S>::new(self, &sampler, frame, shaded, start, tile);
+                Ok(scanner.run(known.is_some()))
             })
             .try_reduce(|| 0, |a, b| Ok(a + b))
+            .map(|traced| traced + known.unwrap_or(0))
     }
 
     /// Main cardioid or period-2 disc. Must match `mandelbrot.wgsl`, including the fused
@@ -1449,6 +1816,8 @@ impl Mandelbrot {
             stale: false,
             jumps,
             weighed: None,
+            striped: false,
+            inner: None,
         });
     }
 
@@ -1472,17 +1841,19 @@ impl Mandelbrot {
 
     /// For [`Self::adopt_reference`] on another copy of this view.
     pub fn reference_update(&self) -> Option<ReferenceUpdate> {
-        Some(ReferenceUpdate {
-            orbit: self.active_orbit()?.clone(),
-            search: self.reference.as_ref()?.search.clone(),
-            jumps: self.reference.as_ref()?.jumps.clone(),
-        })
+        let reference = self.reference.clone().filter(|_| self.perturbation_active);
+        reference.map(ReferenceUpdate)
     }
 
     /// As [`Self::offer_reference`], but keeps the search, so that a later budget rise can extend
     /// the orbit.
     pub fn adopt_reference(&mut self, update: ReferenceUpdate) {
-        self.take_up(update.orbit, update.search, update.jumps);
+        let reference = update.0;
+        self.reference = Some(Reference {
+            offset: self.offset_of(&reference.orbit.center),
+            stale: false,
+            ..reference
+        });
     }
 
     /// The palette coordinate `t` of an escaped pixel. [`Mapping::Linear`] handles the fraction
@@ -1626,16 +1997,13 @@ impl Mandelbrot {
         if !self.update_high_precision_position() {
             // Keep the high-precision centre for zooming back in.
             self.perturbation_active = false;
+            self.update_over_returns(true);
             return Ok(());
         }
 
         match self.measure_reference() {
             Upkeep::None => {}
-            Upkeep::Table(max_delta) => {
-                let reference = self.reference_mut();
-                reference.orbit = Arc::new(reference.orbit.with_bla(max_delta));
-                self.weigh_tables();
-            }
+            Upkeep::Table(max_delta) => self.make_table(max_delta),
             Upkeep::Replace => {
                 if !self.extend_reference(cancel)? {
                     self.find_and_compute_reference(cancel)?;
@@ -1646,79 +2014,328 @@ impl Mandelbrot {
             self.reference_mut().jumps = Some(Jumps::of(&key));
         }
         self.perturbation_active = true;
+        self.follow_inner(Mandelbrot::update_perturbation_state);
         self.weigh_jumps();
+        // If the view no longer jumps, it needs its table back.
+        if let Upkeep::Table(max_delta) = self.measure_reference() {
+            self.make_table(max_delta);
+        }
         Ok(())
+    }
+
+    /// Brings the jumps over returns in step with the view. Returns whether they are still to be made, unless it may
+    /// `make` them.
+    fn update_over_returns(&mut self, make: bool) -> bool {
+        let radius = self.zoom.x.hypot(self.zoom.y);
+        let tau = self.centre_f64().unwrap_or_default();
+        let Some((map, key)) = self.map.clone().and_then(|map| {
+            let key = map.jump_key(tau, radius)?;
+            Some((map, key))
+        }) else {
+            self.over_returns = None;
+            return false;
+        };
+        let last = self.over_returns.take().filter(|over| Arc::ptr_eq(&over.of, &map));
+        let mut over = match last {
+            Some(over) if over.key == key => over,
+            last => OverReturns {
+                pays: self.returns_to_jump(&map) >= LEAST_RETURNS,
+                jumps: last.and_then(|over| over.jumps),
+                of: map.clone(),
+                key,
+            },
+        };
+        let has = |over: &OverReturns| over.jumps.as_ref().is_some_and(|jumps| jumps.key == key);
+        if over.pays && !has(&over) {
+            let jumps = if make {
+                Some(map.make_jumps(&key))
+            } else {
+                map.kept_jumps(&key)
+            };
+            // Until then the last ones may still serve.
+            over.jumps = jumps.or(over.jumps);
+        }
+        let outstanding = over.pays && !has(&over);
+        self.over_returns = Some(over);
+        outstanding
+    }
+
+    /// The returns that a pixel makes from its start on, on average.
+    fn returns_to_jump(&self, map: &Map) -> u64 {
+        let (width, height) = (self.width as f64, self.height as f64);
+        let half = (self.zoom.x, self.zoom.y);
+        let places = self.places_for(map, half, width, height, PIXEL_CENTRE);
+        let made = |(x, y)| map.returns_made(&places, x, y, self.max_iterations) as u64;
+        let returns = self.sample_points(JUMP_SAMPLE).map(made);
+        returns.sum::<u64>() / (JUMP_SAMPLE * JUMP_SAMPLE) as u64
+    }
+
+    fn make_table(&mut self, max_delta: f64) {
+        let reference = self.reference_mut();
+        reference.orbit = Arc::new(reference.orbit.with_bla(max_delta));
+        self.weigh_tables();
     }
 
     /// Jumps wherever it can, even if it doesn't pay. Until the view next changes much.
     #[cfg(any(test, feature = "testing"))]
     pub fn always_jump(&mut self) {
-        let exponent = self.scale_exponent().div_euclid(3);
+        let jumps = self.reference.as_ref().and_then(|reference| reference.jumps.clone());
+        let weighed = jumps.map(|jumps| (self.weighed_as(jumps.key), true));
         if let Some(reference) = &mut self.reference {
-            reference.weighed = reference.jumps.as_ref().map(|jumps| ((jumps.key, exponent), true));
+            reference.weighed = weighed;
+            if let Some(inner) = &mut reference.inner {
+                inner.view.always_jump();
+            }
         }
     }
 
-    /// The passes of a few pixels that jump.
-    fn sample_jumps(&self, basis: &PerturbationBasis) -> LoopTally {
+    /// Jumps without the inner view, as if this weren't by a minibrot. Until the view next changes much.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn leave_out_inner(&mut self) {
+        self.reference_mut().inner = None;
+        self.always_jump();
+    }
+
+    /// Uses the table even if jumping is faster. Until the next [`Self::update_perturbation_state`].
+    #[cfg(any(test, feature = "testing"))]
+    pub fn keep_table(&mut self) {
+        let reference = self.reference.as_ref().expect("drawn by perturbation");
+        let orbit = reference.orbit.with_bla(self.max_delta(reference.offset));
+        self.offer_reference(&Arc::new(orbit.with_rows()));
+    }
+
+    /// The middles of `side` times `side` equal parts of the view, in pixels.
+    fn sample_points(&self, side: usize) -> impl ParallelIterator<Item = (f32, f32)> {
+        let part = [self.width, self.height].map(|size| size as f32 / side as f32);
+        (0..side * side).into_par_iter().map(move |index| {
+            let (x, y) = pixel_centre(index, side);
+            (x * part[0], y * part[1])
+        })
+    }
+
+    /// What a few pixels do that jump.
+    fn sample_jumps(&self, basis: &PerturbationBasis) -> JumpSample {
         let Some(reference) = &self.reference else {
-            return LoopTally::default();
+            return JumpSample::default();
         };
-        let spread = [self.width, self.height].map(|side| side as f32 / JUMP_SAMPLE as f32);
         let budget = self.max_iterations.min(JUMP_SAMPLE_STEPS);
-        (0..JUMP_SAMPLE * JUMP_SAMPLE)
-            .into_par_iter()
-            .map(|index| {
-                let (x, y) = pixel_centre(index, JUMP_SAMPLE);
-                let (x, y) = (x * spread[0], y * spread[1]);
+        self.sample_points(JUMP_SAMPLE)
+            .map(|(x, y)| {
                 let head = basis.head(x, y);
                 let budget = budget + head.map_or(0, |head| head.start.skip as usize);
                 let (orbit, d) = (&reference.orbit, basis.at(x, y));
-                tally_perturbation(orbit, d, basis.scale_exponent, budget, self.bailout, head, false).1
+                let (_, tally) = tally_perturbation(orbit, d, basis.scale_exponent, budget, self.bailout, head, false);
+                let stopped = tally.iterations >= budget as u64 && budget < self.max_iterations;
+                let striped = head.filter(|_| self.stripes.enabled);
+                JumpSample {
+                    tally,
+                    stopped,
+                    steps: striped.map_or(0, |head| self.striped_steps(head, &tally)),
+                }
             })
-            .reduce(LoopTally::default, |a, b| a.merge(&b))
+            .reduce(JumpSample::default, |a, b| JumpSample {
+                tally: a.tally.merge(&b.tally),
+                stopped: a.stopped || b.stopped,
+                steps: a.steps + b.steps,
+            })
     }
 
-    /// Lets the view jump instead of using its table of `cost` a pixel, in exact steps, if that is faster.
-    fn jump_instead_of_table(&mut self, cost: u64) -> bool {
+    /// The steps that a pixel makes for its stripes after it has jumped: see [`Jumps::run_striped`].
+    fn striped_steps(&self, head: Head, tally: &LoopTally) -> u64 {
+        let count = tally.iterations;
+        let last = count.saturating_sub(self.stripes.steps() as u64);
+        let start = head.jumping.filter(|jumping| jumping.cell.head as u64 > last);
+        match start.and_then(|jumping| jumping.stripes) {
+            Some(start) => count.saturating_sub(start.after as u64),
+            // From half a jump before the last ones, on average.
+            None => count - last + tally.jump_iterations / (2 * tally.jumps.max(1)),
+        }
+    }
+
+    /// Lets the view jump, if that is faster than so many passes a pixel over its table or its LA rows.
+    fn jump_instead_of_table(&mut self, passes: u64, rows: bool) -> bool {
         let Some(key) = self.jump_key() else { return false };
         let reference = self.reference_mut();
         let tabled = reference.orbit.clone();
         reference.orbit = Arc::new(tabled.for_jumps());
         let jumps = Jumps::of(&key);
-        let view = (key, self.scale_exponent().div_euclid(3));
+        let view = self.weighed_as(key);
         let reference = self.reference_mut();
         (reference.jumps, reference.weighed) = (Some(jumps), Some((view, true)));
-        let basis = self.perturbation_basis();
+        self.update_inner(Self::update_perturbation_state);
+        let (cost, _) = self.weigh_inner();
         let pixels = (JUMP_SAMPLE * JUMP_SAMPLE) as u64;
-        let pays = basis.jumps.is_some() && self.sample_jumps(&basis).jump_cost() < cost * pixels;
+        let costs = match self.inner() {
+            Some(_) => PASS_COSTS_BY_MINIBROT,
+            None => PASS_COSTS,
+        };
+        let pays = cost < costs[rows as usize] * passes * pixels;
         if !pays {
             let reference = self.reference_mut();
-            (reference.orbit, reference.weighed) = (tabled, None);
+            (reference.orbit, reference.weighed, reference.inner) = (tabled, None, None);
         }
         pays
+    }
+
+    /// As [`Self::weigh_sample`], but drops the inner view if pixels jump faster without it.
+    fn weigh_inner(&mut self) -> (u64, u64) {
+        let with = self.weigh_sample(&self.perturbation_basis());
+        let Some(inner) = self.reference_mut().inner.take() else {
+            return with;
+        };
+        let basis = self.perturbation_basis();
+        let JumpSample { tally, stopped, .. } = self.sample_jumps(&basis);
+        let without = (tally.jump_cost(), tally.made());
+        if basis.jumps.is_some() && (!stopped && without.0 < with.0 || !beats_steps(with)) {
+            return without;
+        }
+        self.reference_mut().inner = Some(inner);
+        with
+    }
+
+    /// What a few pixels cost that jump, in exact steps, and the steps they would need.
+    fn weigh_sample(&self, basis: &PerturbationBasis) -> (u64, u64) {
+        let Some(inner) = self.inner() else {
+            if basis.jumps.is_none() {
+                return (FAR_TOO_MUCH, 0);
+            }
+            let JumpSample { tally, steps, .. } = self.sample_jumps(basis);
+            if self.stripes.enabled {
+                // It jumps twice.
+                return (2 * tally.jump_cost() + steps, STRIPED_STEP_COST * tally.iterations);
+            }
+            return (tally.jump_cost(), tally.made());
+        };
+        let within = inner.view.frame_sampler(PIXEL_CENTRE);
+        let orbit = &self.reference.as_ref().expect("has an inner view").orbit;
+        self.sample_points(JUMP_SAMPLE)
+            .map(|(x, y)| {
+                let left = inner.leave(&within, basis, x, y);
+                if left.before >= self.max_iterations {
+                    let cost = inner.view.max_iterations as u64 * inner.ladder.cost();
+                    return (cost, self.max_iterations as u64);
+                }
+                // Its neighbours are too close for f32, or there is no rung for it and it has to start over.
+                if left.out.is_none_or(|out| out.coarse) {
+                    return (FAR_TOO_MUCH, 0);
+                }
+                let returns = left.before as u64 / inner.ladder.period as u64;
+                let (d, k) = (basis.at(x, y), basis.scale_exponent);
+                let budget = self.max_iterations.min(left.before + JUMP_SAMPLE_STEPS);
+                let head = left.head(basis, x, y);
+                let (_, tally) = tally_perturbation(orbit, d, k, budget, self.bailout, head, false);
+                let cost = returns * inner.ladder.cost() + LEAVING_COST + tally.jump_cost();
+                (cost, tally.iterations)
+            })
+            .reduce(|| (0, 0), |a, b| (a.0.saturating_add(b.0), a.1 + b.1))
+    }
+
+    /// The inner view, if this one is drawn through it.
+    pub fn inner(&self) -> Option<&Inner> {
+        let reference = self.reference.as_ref().filter(|_| !self.stripes.enabled)?;
+        reference.inner.as_ref()
+    }
+
+    /// After a change of the view.
+    fn follow_inner(&mut self, update: impl FnOnce(&mut Self)) {
+        if self.inner().is_some() {
+            self.update_inner(update);
+            if self.inner().is_none() {
+                self.reference_mut().weighed = None;
+            }
+        }
+    }
+
+    /// How far apart the pixels are.
+    fn pixel(&self) -> f64 {
+        2.0 * self.zoom.x / self.width.max(1) as f64
+    }
+
+    /// If the view is by a minibrot.
+    fn ladder(&self) -> Option<Arc<Ladder>> {
+        // The steps before a pixel leaves the minibrot would be missing from its stripes.
+        if self.stripes.enabled {
+            return None;
+        }
+        self.jump_key()?;
+        let reference = self.reference.as_ref()?;
+        reference.orbit.ladder(self.max_delta(reference.offset), self.pixel())
+    }
+
+    /// Brings the inner view in step with this one, or drops it if there is none any more. `update` is for its reference.
+    fn update_inner(&mut self, update: impl FnOnce(&mut Self)) {
+        let ladder = self.ladder();
+        let pixel = self.pixel();
+        let Some(reference) = &self.reference else { return };
+        let Some(ladder) = ladder else {
+            self.reference_mut().inner = None;
+            return;
+        };
+        let (by_c, exponent) = ladder.by_c;
+        let across = |v: (f64, f64)| cmul(by_c, [v.0, v.1].map(|part| wide::ldexp(part, exponent)));
+        let centre = across((-reference.offset.0, -reference.offset.1));
+        let size = across((self.zoom.x, 0.0));
+        let zoom = size[0].hypot(size[1]);
+        if !zoom.is_normal() {
+            self.reference_mut().inner = None;
+            return;
+        }
+        let precision = required_precision_bits(zoom);
+        let old = reference.inner.as_ref();
+        let kept = old.filter(|old| Arc::ptr_eq(&old.ladder, &ladder) && old.origin.precision() >= precision);
+        let origin = kept.map_or_else(
+            // Enough for a while of zooming in.
+            || ladder.origin(&reference.orbit.center, precision + 128),
+            |kept| kept.origin.clone(),
+        );
+        let mut view = old.map(|old| old.view.clone()).unwrap_or_else(|| {
+            Box::new(Mandelbrot {
+                nested: true,
+                ..Self::default()
+            })
+        });
+        view.stripes.enabled = false;
+        view.set_resolution(self.width, self.height);
+        view.rotation = self.rotation + by_c[1].atan2(by_c[0]);
+        view.bailout = match &ladder.map {
+            Some(_) => returns::BAILOUT,
+            None => ladder.bailout(pixel),
+        };
+        view.max_iterations = self.max_iterations / ladder.period as usize + 1;
+        view.set_zoom(zoom);
+        view.set_centre(match &ladder.map {
+            Some(_) => complex_from_f64(centre[0], centre[1], origin.precision()),
+            None => &origin + complex_from_f64(centre[0], centre[1], origin.precision()),
+        });
+        view.map = ladder.map.clone();
+        update(&mut view);
+        self.reference_mut().inner = Some(Inner { ladder, view, origin });
     }
 
     /// Decides whether pixels jump, by the passes of a few of them. Where many have to follow the reference first, just
     /// stepping is faster.
     fn weigh_jumps(&mut self) {
-        let Some(reference) = &self.reference else { return };
-        let Some(jumps) = reference.jumps.as_ref().filter(|_| self.may_jump()) else {
-            return;
-        };
-        let view = (jumps.key, self.scale_exponent().div_euclid(3));
-        if reference.weighed.is_some_and(|(of, _)| of == view) {
-            return;
+        let Some(view) = self.weighing_due() else { return };
+        if self.inner().is_none() {
+            self.update_inner(Self::update_perturbation_state);
         }
         self.reference_mut().weighed = Some((view, true));
-        let basis = self.perturbation_basis();
-        if basis.jumps.is_none() {
-            // Without it the view gets the starts for following the reference.
-            self.reference_mut().weighed = Some((view, false));
-            return;
-        }
-        let tally = self.sample_jumps(&basis);
-        self.reference_mut().weighed = Some((view, tally.jump_cost() < tally.made()));
+        let pays = beats_steps(self.weigh_inner());
+        // Without them the view gets the starts for following the reference.
+        self.reference_mut().weighed = Some((view, pays));
+    }
+
+    /// What the decision depends on.
+    fn weighed_as(&self, key: JumpKey) -> JumpsWeighed {
+        (key, self.scale_exponent().div_euclid(3), self.stripes.enabled)
+    }
+
+    /// The view for which it hasn't been decided yet.
+    fn weighing_due(&self) -> Option<JumpsWeighed> {
+        let reference = self.reference.as_ref()?;
+        let jumps = reference.jumps.as_ref().filter(|_| self.may_jump())?;
+        let view = self.weighed_as(jumps.key);
+        reference.weighed.is_none_or(|(of, _)| of != view).then_some(view)
     }
 
     /// The view's [`Jumps`], if it can use them and its reference has others or none.
@@ -1735,12 +2352,20 @@ impl Mandelbrot {
         orbit.is_some_and(|orbit| orbit.bla.levels() == 0 && orbit.paying_rows().is_none()) && self.jump_key().is_some()
     }
 
-    /// The table of jumps for this view. Jumps don't add up stripes.
+    /// The table of jumps for this view. With stripes a pixel only steps at its end, if they forget the rest.
     fn jump_key(&self) -> Option<JumpKey> {
-        if self.stripes.enabled || !(LEAST_BAILOUT..=PINNED_BAILOUT).contains(&self.bailout) {
+        if self.nested && self.max_iterations < LEAST_NESTED
+            || self.stripes.enabled && STRIPES_FORGET * self.stripes.steps() > self.max_iterations
+            || !(LEAST_BAILOUT..=PINNED_BAILOUT).contains(&self.table_bailout())
+        {
             return None;
         }
-        JumpKey::of(self.centre_f64()?, self.max_delta((0.0, 0.0)), self.bailout)
+        JumpKey::of(self.centre_f64()?, self.max_delta((0.0, 0.0)), self.table_bailout())
+    }
+
+    /// In an inner view pixels escape without the table.
+    fn table_bailout(&self) -> f32 {
+        if self.nested { LEAST_BAILOUT } else { self.bailout }
     }
 
     fn centre_f64(&self) -> Option<[f64; 2]> {
@@ -1756,7 +2381,7 @@ impl Mandelbrot {
     pub fn update_perturbation_state_deferred(&mut self) -> bool {
         if !self.update_high_precision_position() {
             self.perturbation_active = false;
-            return false;
+            return self.update_over_returns(false);
         }
         let mut outstanding = !matches!(self.measure_reference(), Upkeep::None);
         if let Some(key) = self.jumps_due() {
@@ -1766,8 +2391,14 @@ impl Mandelbrot {
             }
         }
         self.perturbation_active = self.reference.is_some();
+        self.follow_inner(|inner| outstanding |= inner.update_perturbation_state_deferred());
+        // A new inner view needs a reference.
+        if self.weighing_due().is_some() && self.inner().is_none() && self.ladder().is_some() {
+            return true;
+        }
         self.weigh_jumps();
-        outstanding
+        // If the view no longer jumps, it needs its table back.
+        outstanding || !matches!(self.measure_reference(), Upkeep::None)
     }
 
     pub fn reference_job(&self) -> ReferenceJob {
@@ -1786,7 +2417,7 @@ impl Mandelbrot {
     /// Computes no orbit.
     fn update_high_precision_position(&mut self) -> bool {
         let center = [self.position.x as f64, self.position.y as f64];
-        if !needs_perturbation((self.zoom.x, self.zoom.y), self.width, center) {
+        if self.map.is_some() || !self.nested && !needs_perturbation((self.zoom.x, self.zoom.y), self.width, center) {
             return false;
         }
 
@@ -1814,7 +2445,11 @@ impl Mandelbrot {
     fn reference_upkeep(&self) -> Option<((f64, f64), Upkeep)> {
         let (
             Some(Reference {
-                orbit, stale, weighed, ..
+                orbit,
+                stale,
+                weighed,
+                striped,
+                ..
             }),
             Some(hp),
         ) = (&self.reference, &self.high_precision_position)
@@ -1840,9 +2475,9 @@ impl Mandelbrot {
         if max_delta > orbit.bla.max_delta {
             return Some((offset, Upkeep::Table(max_delta)));
         }
-        // A view that jumped instead of using a table, but no longer does.
+        // The view no longer jumps, or its stripes were switched, so it may need its table.
         let jumps = self.may_jump() && weighed.is_none_or(|(_, pays)| pays);
-        if orbit.jumps_instead && !jumps {
+        if (orbit.jumps_instead || *striped != self.stripes.enabled) && !jumps {
             return Some((offset, Upkeep::Table(max_delta)));
         }
         Some((offset, Upkeep::None))
@@ -1864,34 +2499,35 @@ impl Mandelbrot {
         // The loops iterate w, where δ = 2^k·w.
         let scale_exponent = scale_exponent_for(half.0.abs().max(half.1.abs()));
         let unscale = float::pow2(-scale_exponent);
-        let narrow = |(re, im): (f64, f64)| [(re * unscale) as f32, (im * unscale) as f32];
+        // The GPU flushes subnormals, and even those can tip a tie.
+        let narrow = |(re, im): (f64, f64)| [re, im].map(|part| flush((part * unscale) as f32));
 
-        let scaled = |(re, im): (f64, f64)| [re * unscale, im * unscale];
-        let grid = Grid {
-            k0: scale_exponent,
-            step_x: scaled(step_x),
-            step_y: scaled(step_y),
-            origin: scaled(origin),
-            size: (viewport_width as usize, viewport_height as usize),
-        };
-        let reference = self.reference.as_ref().filter(|_| !self.stripes.enabled);
+        let grid = Grid::of([step_x, step_y, origin], half, viewport_width, viewport_height);
+        let reference = self.reference.as_ref();
         let serves = |jumps: &&Arc<Jumps>| {
             let centre = self.centre_f64();
-            centre.is_some_and(|centre| jumps.key.holds(centre, half.0.hypot(half.1), self.bailout))
+            centre.is_some_and(|centre| jumps.key.holds(centre, half.0.hypot(half.1), self.table_bailout()))
         };
         let jumps = reference
             .filter(|reference| reference.weighed.is_none_or(|(_, pays)| pays))
+            // Stripes were turned on, and it isn't decided yet whether to jump without the inner view.
+            .filter(|reference| reference.inner.is_none() || !self.stripes.enabled)
             .and_then(|reference| reference.jumps.as_ref())
             .filter(|_| self.may_jump())
             .filter(serves);
-        let jump_limits = Limits::of(viewport_width);
+        let jump_limits = Limits::of(viewport_width, self.nested);
         let loops = match jumps {
+            Some(_) if self.inner().is_some() => Loops::Leaving,
             Some(_) => Loops::Jumping {
                 landing: jump_limits.landing,
+                stripes: self.stripes.setup(self.bailout),
             },
             None => Loops::Following,
         };
-        let starts = reference.and_then(|reference| reference.orbit.starts(&grid, self.max_iterations, loops));
+        // Without jumps stripes need every step.
+        let starts = reference
+            .filter(|_| jumps.is_some() || !self.stripes.enabled)
+            .and_then(|reference| reference.orbit.starts(&grid, self.max_iterations, (loops, self.nested)));
         let jumps = jumps
             .filter(|_| starts.as_ref().is_some_and(|starts| starts.complete()))
             .cloned();
@@ -1959,22 +2595,17 @@ impl Mandelbrot {
     /// With a reference inside the set the BLA table always stays, for the few pixels by the edge
     /// of the component that run for tens of thousands of iterations.
     fn weigh_tables(&mut self) {
+        self.reference_mut().striped = self.stripes.enabled;
         let orbit = self.reference_mut().orbit.clone();
         if orbit.bla.levels() == 0 {
             return;
         }
         let has_rows = !orbit.la_table().rows.is_empty();
         let basis = self.perturbation_basis();
-        let spread = [self.width, self.height].map(|side| side as f32 / TABLE_SAMPLE as f32);
         let (k, budget, bailout) = (basis.scale_exponent, self.max_iterations, self.bailout);
         let sample = |rows: bool| {
-            (0..TABLE_SAMPLE * TABLE_SAMPLE)
-                .into_par_iter()
-                .map(|index| {
-                    let (x, y) = pixel_centre(index, TABLE_SAMPLE);
-                    let (x, y) = (x * spread[0], y * spread[1]);
-                    tally_perturbation(&orbit, basis.at(x, y), k, budget, bailout, basis.head(x, y), rows).1
-                })
+            self.sample_points(TABLE_SAMPLE)
+                .map(|(x, y)| tally_perturbation(&orbit, basis.at(x, y), k, budget, bailout, basis.head(x, y), rows).1)
                 .reduce(LoopTally::default, |a, b| a.merge(&b))
         };
         let runs = sample(false);
@@ -1991,11 +2622,8 @@ impl Mandelbrot {
             self.reference_mut().orbit = Arc::new(orbit.without_bla());
             return;
         }
-        let cost = match rows_pay {
-            true => ROW_COST * with_rows.passes,
-            false => RUN_COST * runs.passes,
-        };
-        if self.jump_instead_of_table(cost / (TABLE_SAMPLE * TABLE_SAMPLE) as u64) {
+        let passes = if rows_pay { with_rows.passes } else { runs.passes };
+        if self.jump_instead_of_table(passes / (TABLE_SAMPLE * TABLE_SAMPLE) as u64, rows_pay) {
             return;
         }
         if rows_pay {
@@ -2187,11 +2815,7 @@ impl ReferenceJob {
     }
 }
 
-pub struct ReferenceUpdate {
-    orbit: Arc<ReferenceOrbit>,
-    search: Option<Search>,
-    jumps: Option<Arc<Jumps>>,
-}
+pub struct ReferenceUpdate(Reference);
 
 /// Lets [`Mandelbrot::extend_reference`] tell whether searching again would pick the same winner.
 #[derive(Clone, Debug)]
@@ -2412,6 +3036,9 @@ impl Default for Mandelbrot {
             high_precision_position: None,
             reference: None,
             perturbation_active: false,
+            nested: false,
+            map: None,
+            over_returns: None,
         }
     }
 }
@@ -2421,7 +3048,7 @@ mod tests {
     use super::*;
     use crate::gamut;
     use crate::nucleus::{ball_period, nucleus};
-    use crate::testing::{RABBIT, SEAHORSE, distance_errors, ready, same_orbit, state};
+    use crate::testing::{RABBIT, SEAHORSE, distance_errors, inside, ready, same_orbit, state, tabled};
 
     fn smooth(m: &Mandelbrot) -> Vec<u8> {
         let smooth = Mandelbrot {
@@ -2917,6 +3544,132 @@ mod tests {
         );
     }
 
+    /// Through the inner view and up the ladder, against every step in f64.
+    #[test]
+    fn pixels_leave_a_minibrot_where_the_steps_do() {
+        // The second time next to the minibrot and closer, where neighbours stay together.
+        for (name, closer) in [("minibrot60", 1.0), ("minibrot298", 1.0), ("minibrot60", 0.02)] {
+            let mut m = ready(name, 160, 90);
+            m.zoom_toward_offset((-0.7 * m.zoom.x, -0.6 * m.zoom.y), closer);
+            m.update_perturbation_state();
+            let inner = m.inner().expect("beside a minibrot");
+            let sampler = inner.view.frame_sampler(PIXEL_CENTRE);
+            let (orbit, basis) = (m.active_orbit().unwrap(), m.perturbation_basis());
+            let k0 = 2f64.powi(basis.scale_exponent);
+            let starts = basis.starts.as_ref().unwrap();
+            let layout = basis.jumps.as_ref().unwrap().key.layout();
+            let z = |i: usize| orbit.precise_value(i);
+            let (mut left, mut sloped, mut worst, mut worst_slope) = (0, 0, 0.0f64, 0.0f64);
+            for index in (0..160 * 90).step_by(37) {
+                let (x, y) = pixel_centre(index, m.width);
+                let (_, returns, leaving) = inner.view.sample_carrying::<Dzdc, ()>(&sampler, x, y, &mut ());
+                if returns >= inner.view.max_iterations {
+                    continue;
+                }
+                let d = (basis.at(x, y), basis.scale_exponent);
+                let spread = (starts.spread - 2 * starts.power, basis.jump_limits.landing);
+                let out = inner
+                    .ladder
+                    .leave(leaving.z(), leaving.parts(), d, spread, layout)
+                    .expect("a way out");
+                let n = returns * inner.ladder.period as usize + out.n;
+                let dc = basis.at(x, y).map(|part| part as f64 * k0);
+                let (mut d, mut slope, mut m, mut full) = ([0.0; 2], ([0.0; 2], 0), 0, [0.0; 2]);
+                for _ in 0..n {
+                    let (re, im) = (2.0 * full[0], 2.0 * full[1]);
+                    let next = cmul([re, im], slope.0);
+                    slope.0 = [next[0] + 2f64.powi(-slope.1), next[1]];
+                    if slope.0[0].hypot(slope.0[1]) > 1e100 {
+                        slope = (slope.0.map(|part| part * 2f64.powi(-300)), slope.1 + 300);
+                    }
+                    let at = z(m);
+                    let step = cmul([2.0 * at[0] + d[0], 2.0 * at[1] + d[1]], d);
+                    d = [step[0] + dc[0], step[1] + dc[1]];
+                    m += 1;
+                    let at = z(m);
+                    full = [at[0] + d[0], at[1] + d[1]];
+                    if full[0].hypot(full[1]) < d[0].hypot(d[1]) || m + 1 >= orbit.values.len() {
+                        (d, m) = (full, 0);
+                    }
+                }
+                let at = [0, 1].map(|part| out.at.0[part] as f64 + out.at.1[part] as f64);
+                let off = (at[0] - full[0]).hypot(at[1] - full[1]);
+                let apart = slope.0[0].hypot(slope.0[1]) * 2f64.powi(slope.1) * pixel_distance(&basis, k0);
+                let scale = 2f64.powi(out.slope.1 - slope.1);
+                let slope_off = [0, 1].map(|part| out.slope.0[part] as f64 * scale - slope.0[part]);
+                let slope_off = slope_off[0].hypot(slope_off[1]) / slope.0[0].hypot(slope.0[1]);
+                (left, worst) = (left + 1, worst.max(off / apart));
+                // Where neighbours are far apart, the slope isn't a pixel's own.
+                if apart < 0.1 * at[0].hypot(at[1]) {
+                    (sloped, worst_slope) = (sloped + 1, worst_slope.max(slope_off));
+                }
+            }
+            assert!(left > 100 && worst < 1e-3, "{name}: {left} left, off by {worst} pixels");
+            assert!(
+                worst_slope < 1e-4 && (closer == 1.0 || sloped > 100),
+                "{name}: {sloped}, {worst_slope}"
+            );
+        }
+    }
+
+    fn pixel_distance(basis: &PerturbationBasis, k0: f64) -> f64 {
+        k0 * (basis.d_step_x[0] as f64).hypot(basis.d_step_x[1] as f64)
+    }
+
+    /// On views that iterate directly, that jump, and that do neither.
+    #[test]
+    fn pixels_side_by_side_get_what_they_would_one_by_one() {
+        let mut kinds = [0; 3];
+        let zooms = [2.0, 1e-2, 1e-3, 2e-5, 3e-6, 1e-8, 1e-11, 1e-16, 1e-30];
+        for (zoom, rotation) in zooms.into_iter().flat_map(|zoom| [(zoom, 0.0), (zoom, 0.6)]) {
+            let mut m = ready("deep10", 160, 90);
+            m.set_centre(m.centre());
+            m.rotation = rotation;
+            m.max_iterations = 5000;
+            m.set_zoom(zoom);
+            m.update_perturbation_state();
+            m.always_jump();
+            let sampler = m.frame_sampler(PIXEL_CENTRE);
+            let mut found = vec![None; m.width * m.height];
+            let all = 0..found.len();
+            let several = m.sample_many::<(), ()>(&sampler, all, Patience::ENDLESS, |index, result| {
+                assert!(found[index].replace(result).is_none(), "{index} came twice");
+            });
+            kinds[if !several { 2 } else { m.perturbation_active() as usize }] += 1;
+            for (index, found) in found.into_iter().enumerate().filter(|_| several) {
+                let (x, y) = pixel_centre(index, m.width);
+                let (norm_sq, iterations) = m.sample(&sampler, x, y);
+                let (got, n) = found.expect("every pixel comes back").counted(m.max_iterations);
+                assert_eq!(n, iterations, "{zoom:e}, pixel {index}");
+                assert!(
+                    n >= m.max_iterations || got.to_bits() == norm_sq.to_bits(),
+                    "{zoom:e}, pixel {index}"
+                );
+            }
+        }
+        assert!(kinds[0] >= 4 && kinds[1] >= 6, "{kinds:?}");
+    }
+
+    /// As a window does it: the inner view comes with the reference, and follows the zoom.
+    #[test]
+    fn a_deferred_minibrot_gets_its_inner_view() {
+        let ready = ready("minibrot60", 64, 36);
+        let mut m = state("minibrot60");
+        m.set_resolution(64, 36);
+        assert!(m.update_perturbation_state_deferred());
+        m.adopt_reference(m.reference_job().run(None).unwrap());
+        assert!(!m.update_perturbation_state_deferred() && m.inner().is_some());
+        assert_eq!(m.escape_data(), ready.escape_data());
+        for _ in 0..40 {
+            m.zoom_toward_offset((0.0, 0.0), 0.9);
+            if m.update_perturbation_state_deferred() {
+                m.adopt_reference(m.reference_job().run(None).unwrap());
+                assert!(!m.update_perturbation_state_deferred());
+            }
+            assert!(m.inner().is_some(), "zoom {:e}", m.zoom.x);
+        }
+    }
+
     /// The minibrot's filaments are thinner than a pixel, so no outline from the frame's edge
     /// reaches it.
     #[test]
@@ -2937,7 +3690,14 @@ mod tests {
         let inside = (0..side * side).filter(|&i| black(&b, i)).count();
         assert!(inside > 50, "{inside}");
         assert_eq!(a, b);
-        let iterated = trace(&fast, &mut vec![UNSET; side * side]);
+        // Shaded pixels go one by one, so there it pays not to iterate them.
+        let shaded = Shaded {
+            lut: &fast.smooth_lut(),
+            params: fast.shading_params(),
+        };
+        let mut frame = vec![UNSET; side * side];
+        let traced = fast.trace::<Dzdc, ()>(&mut frame, PIXEL_CENTRE, &shaded, (), None);
+        let iterated = traced.unwrap();
         assert!(iterated + inside / 2 < side * side, "{iterated} iterated");
     }
 
@@ -3136,16 +3896,17 @@ mod tests {
 
     #[test]
     fn a_table_whose_runs_cover_little_is_dropped() {
-        let levels = |name: &str| {
+        let levels = |name: &str, stripes: bool| {
             let mut m = state(name);
+            m.stripes.enabled = stripes;
             m.update_perturbation_state();
             m.active_orbit().unwrap().bla.levels()
         };
-        // The table stays beside a minibrot, where each period shrinks the corrections again, and
-        // around a reference inside the set.
-        assert_eq!(levels("deep45_i"), 0);
-        assert!(levels("deep_interior") > 0);
-        assert!(levels("minibrot60") > 0);
+        assert_eq!(levels("deep45_i", false), 0);
+        // It stays around a reference inside the set, and beside a minibrot if there can't be an inner view.
+        assert!(levels("deep_interior", false) > 0);
+        assert!(levels("minibrot60", true) > 0);
+        assert_eq!(levels("minibrot60", false), 0);
     }
 
     #[test]
@@ -3362,7 +4123,7 @@ mod tests {
         assert!(m.reference_job().run(Some(&cancel)).is_none());
         let mut fresh = m.clone();
         fresh.update_perturbation_state();
-        assert_eq!(wanted.orbit.values, fresh.active_orbit().unwrap().values);
+        assert_eq!(wanted.0.orbit.values, fresh.active_orbit().unwrap().values);
 
         let mut turned = fresh.clone();
         turned.rotation = 1.0;
@@ -3402,6 +4163,11 @@ mod tests {
         fn pass(&mut self, _: usize, _: usize, _: impl FnOnce() -> [f32; 2]) {
             self.0.cancel();
         }
+        fn steps(&self) -> usize {
+            0
+        }
+        fn start(&mut self, _: [f32; 2]) {}
+        fn end(&mut self, _: f32) {}
         fn average(&self, _: f32) -> f32 {
             0.0
         }
@@ -3503,7 +4269,7 @@ mod tests {
         assert!(m.active_orbit().is_none(), "drawn directly meanwhile");
         let wanted = in_place(&m);
         let update = m.reference_job().run(None).unwrap();
-        assert_eq!(update.orbit.values, wanted.active_orbit().unwrap().values);
+        assert_eq!(update.0.orbit.values, wanted.active_orbit().unwrap().values);
         m.adopt_reference(update);
         assert!(!m.update_perturbation_state_deferred(), "nothing left to do");
         assert_eq!(m.reference_offset(), wanted.reference_offset());
@@ -3695,6 +4461,145 @@ mod tests {
         assert_eq!(wild.stripes.memory, Stripes::default().memory);
     }
 
+    /// The GPU gets the inner view's own frame. A height that is off in its last digit can start a tile elsewhere.
+    #[test]
+    fn a_frame_sees_its_inner_view_as_that_sees_itself() {
+        let mut m = ready("minibrot60", 96, 54);
+        for _ in 0..40 {
+            m.set_zoom(0.93 * m.zoom.x);
+            m.update_perturbation_state();
+            let sampler = m.frame_sampler(PIXEL_CENTRE);
+            let Sampler::Nested(inner, within, ..) = &sampler else {
+                panic!("beside a minibrot");
+            };
+            let own = inner.view.frame_sampler(PIXEL_CENTRE);
+            let (Sampler::Perturbed(_, a, _), Sampler::Perturbed(_, b, _)) = (&**within, &own) else {
+                panic!("a deep one");
+            };
+            let starts = [a, b].map(|basis| Arc::as_ptr(basis.starts.as_ref().unwrap()));
+            assert_eq!(starts[0], starts[1], "zoom {:e}", m.zoom.x);
+        }
+    }
+
+    /// The GPU takes them for zero.
+    #[test]
+    fn a_hardly_turned_view_has_no_subnormal_steps() {
+        for (name, zoom) in [("deep10", 1e-10), ("deep10", 1e-3), ("deep10", 1.0)] {
+            let mut m = ready(name, 96, 54);
+            (m.rotation, m.zoom) = (1e-38, Vector::new(zoom, zoom * 0.5625));
+            let basis = m.view_basis();
+            let deep = m.perturbation_basis();
+            let steps = [basis.step_x, basis.step_y, deep.d_step_x, deep.d_step_y];
+            assert!(steps.iter().flatten().all(|step| !step.is_subnormal()), "{zoom:e}");
+        }
+    }
+
+    /// The point of a minibrot of this period where its own `i` is, which has detail at any depth.
+    fn preperiodic(near: &CBig, period: usize, precision: usize) -> CBig {
+        let number = |re: f64| complex_from_f64(re, 0.0, precision);
+        let (one, two) = (number(1.0), number(2.0));
+        let mut c = with_precision(near.clone(), precision);
+        // Newton's method on z₃ₚ + zₚ = 0.
+        for _ in 0..14 {
+            let (mut z, mut slope) = (c.clone(), one.clone());
+            let mut sum = (number(0.0), number(0.0));
+            for n in 2..=3 * period {
+                slope = &two * &z * &slope + &one;
+                z = &z * &z + &c;
+                if n == period || n == 3 * period {
+                    sum = (sum.0 + &z, sum.1 + &slope);
+                }
+            }
+            c = with_precision(&c - sum.0 / sum.1, precision);
+        }
+        c
+    }
+
+    /// Far below a minibrot's size, where its bend is too small for f64.
+    #[test]
+    fn deep_inside_a_minibrot_pixels_escape_when_they_should() {
+        let near = inside("minibrot60", [0.0, 1.0], 1e-3, 300, (64, 36)).centre();
+        let centre = preperiodic(&near, 81, 1200);
+        for zoom in [1e-150, 1e-200, 1e-280] {
+            let mut m = Mandelbrot::default();
+            m.set_resolution(64, 36);
+            m.set_centre(centre.clone());
+            m.set_zoom(zoom);
+            m.max_iterations = 800 * 81;
+            m.update_perturbation_state();
+            let mut tabled = m.clone();
+            tabled.keep_table();
+            let [counts, expected] = [&m, &tabled].map(|m| m.escape_frame().escape);
+            let off = counts.iter().zip(&expected).filter(|(a, b)| a[0].abs_diff(b[0]) > 2);
+            assert!(off.count() < counts.len() / 50, "zoom {zoom:e}");
+        }
+    }
+
+    /// The shortest memory still joins the bands of equal counts smoothly.
+    #[test]
+    fn stripes_that_only_remember_one_step_are_like_those_of_hardly_more() {
+        let mut m = Mandelbrot::default();
+        m.set_resolution(192, 108);
+        m.max_iterations = 5000;
+        m.set_centre(complex_from_f64(-0.7334772262591661, 0.18438355317089106, 120));
+        m.set_zoom(8.805384687000462e-13);
+        let [one, more] = [1.0, 1.0002].map(|memory| {
+            (m.stripes.enabled, m.stripes.memory) = (true, memory);
+            m.update_perturbation_state();
+            assert!(m.perturbation_basis().jumps.is_some());
+            m.escape_frame()
+        });
+        let of = |frame: &EscapeFrame, i: usize| f32::from_bits(frame.extra.as_ref().unwrap()[i][0]);
+        let off = (0..one.escape.len())
+            .filter(|&i| one.escape[i] == more.escape[i] && (of(&one, i) - of(&more, i)).abs() > 0.02);
+        assert_eq!(off.count(), 0);
+    }
+
+    #[test]
+    fn a_lower_bailout_draws_as_if_it_had_always_been() {
+        let mut m = Mandelbrot {
+            position: Vector::new(-0.745, 0.2),
+            ..Mandelbrot::default()
+        };
+        m.set_resolution(160, 90);
+        m.set_zoom(1e-3);
+        m.bailout = 65536.0;
+        m.escape_frame();
+        m.bailout = 4.0;
+        let after = m.escape_frame().escape;
+        // Another view, so that nothing is kept.
+        let mut other = m.clone();
+        other.position = Vector::new(0.1, 0.1);
+        other.escape_frame();
+        assert!(after == m.escape_frame().escape);
+    }
+
+    #[test]
+    fn turning_stripes_on_or_off_is_like_opening_the_view_that_way() {
+        let means = |m: &Mandelbrot| {
+            let table = m.active_orbit().unwrap().bla.levels();
+            (table, m.perturbation_basis().jumps.is_some(), m.inner().is_some())
+        };
+        for name in ["minibrot60", "minibrot6", "deep10"] {
+            let mut m = ready(name, 96, 54);
+            for enabled in [true, false, true] {
+                m.stripes.enabled = enabled;
+                let mut deferred = m.clone();
+                m.update_perturbation_state();
+                while deferred.update_perturbation_state_deferred() {
+                    let reference = deferred.reference_job().run(None).expect("not cancelled");
+                    deferred.adopt_reference(reference);
+                }
+                let mut opened = state(name);
+                opened.set_resolution(96, 54);
+                opened.stripes.enabled = enabled;
+                opened.update_perturbation_state();
+                let turned = [means(&m), means(&deferred)];
+                assert_eq!(turned, [means(&opened); 2], "{name}, stripes {enabled}");
+            }
+        }
+    }
+
     /// Runs sum the reference's stripe terms in place of the pixel's, so the averages agree only
     /// approximately.
     #[test]
@@ -3708,6 +4613,7 @@ mod tests {
                 memory: 8.0,
             };
             m.update_perturbation_state();
+            m.keep_table();
             let orbit = m.active_orbit().unwrap().clone();
             assert!(orbit.bla.levels() > 4);
             let mut stepped = m.clone();
@@ -3869,7 +4775,7 @@ mod tests {
     /// `z`.
     #[test]
     fn the_distance_through_runs_is_the_exact_loops_beside_a_deep_minibrot() {
-        let (errors, tally) = distance_errors(&ready("minibrot298", 48, 27), false, 7);
+        let (errors, tally) = distance_errors(&tabled("minibrot298", 48, 27), false, 7);
         assert!(tally.runs_taken() > 0);
         assert!(errors.len() > 50, "{}", errors.len());
         let (median, worst) = (errors[errors.len() / 2], errors[errors.len() - 1]);

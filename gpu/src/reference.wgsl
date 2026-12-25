@@ -25,6 +25,8 @@ struct PerturbationParams {
     // `Starts::power` and `Starts::spread`.
     power: i32,
     start_spread: i32,
+    // `Stripes::steps`
+    stripe_steps: u32,
 }
 
 @group(0) @binding(0)
@@ -55,5 +57,5 @@ fn exact_step(reference_z: vec2f, z: vec2f, w: vec2f, d: vec2f) -> vec2f {
 
 fn finish(pixel: vec2u, escaped: bool, n: u32, size: f32, z: vec2f, dz: Dzdc) {
     let distance = Distance(params.distance_scale, params.distance_bias);
-    keep(pixel, escaped, n, size, z, params.stripes, stripe_new(), dz, distance);
+    keep(pixel, escaped, n, size, z, 0.0, dz, distance);
 }

@@ -1,9 +1,13 @@
 //! Test helpers, shared with the other crates through the `testing` feature.
 
-use crate::mandelbrot::{Mandelbrot, pixel_centre};
-use crate::perturbation::{BlaTable, LoopTally, OrbitValue, ReferenceOrbit, iterate_carrying, orbit_f64, split_pair};
+use crate::mandelbrot::{Mandelbrot, pixel_centre, with_precision};
+use crate::nucleus::{ball_period, nucleus};
+use crate::perturbation::{
+    BlaTable, LoopTally, OrbitValue, ReferenceOrbit, cmul, complex_from_f64, iterate_carrying, norm_sqr_f64, orbit_f64,
+    required_precision_bits, split_pair, to_f64_parts,
+};
 use crate::shading::Dzdc;
-use crate::wide::Cx;
+use crate::wide::{self, Cx};
 
 /// In Seahorse Valley. Escapes at iteration 3088.
 pub const SEAHORSE: (f64, f64) = (-0.743643887037151, 0.131825904205330);
@@ -126,6 +130,50 @@ pub fn state(name: &str) -> Mandelbrot {
 pub fn ready(name: &str, width: usize, height: usize) -> Mandelbrot {
     let mut m = state(name);
     m.set_resolution(width, height);
+    m.update_perturbation_state();
+    m
+}
+
+/// [`ready`], but drawn with its table even if jumping is faster.
+pub fn tabled(name: &str, width: usize, height: usize) -> Mandelbrot {
+    let mut m = ready(name, width, height);
+    m.keep_table();
+    m
+}
+
+/// The view of `width` around `centre`, but inside the minibrot of the state `name`.
+pub fn inside(name: &str, centre: [f64; 2], width: f64, max_iterations: usize, size: (usize, usize)) -> Mandelbrot {
+    let mut m = ready(name, size.0, size.1);
+    let ladder = m.inner().expect("beside a minibrot").ladder.clone();
+    let (by_c, exponent) = ladder.by_c;
+    let norm = norm_sqr_f64(by_c);
+    let back = |v: [f64; 2]| cmul(v, [by_c[0] / norm, -by_c[1] / norm]).map(|part| wide::ldexp(part, -exponent));
+    let zoom = back([width, 0.0]);
+    let zoom = zoom[0].hypot(zoom[1]);
+    let bits = required_precision_bits(zoom) + 64;
+    let wanted = complex_from_f64(centre[0], centre[1], bits);
+    let mut c = with_precision(m.active_orbit().unwrap().center().clone(), bits);
+    for _ in 0..8 {
+        let step = back(to_f64_parts(&(&wanted - ladder.origin(&c, bits))));
+        c += complex_from_f64(step[0], step[1], bits);
+    }
+    m.set_centre(c);
+    m.set_zoom(zoom);
+    m.max_iterations = max_iterations * ladder.period as usize;
+    m.update_perturbation_state();
+    m
+}
+
+/// The view of `width` around the lowest-period minibrot within `radius` of `near`, with a budget of so many periods.
+pub fn minibrot(near: [f64; 2], radius: f64, width: f64, periods: usize, size: (usize, usize)) -> Mandelbrot {
+    let near = complex_from_f64(near[0], near[1], required_precision_bits(width) + 64);
+    let period = ball_period(&near, radius, 100_000).expect("a minibrot");
+    let nucleus = nucleus(&near, period).expect("its nucleus");
+    let mut m = Mandelbrot::default();
+    m.set_resolution(size.0, size.1);
+    m.set_centre(nucleus.c);
+    m.set_zoom(width);
+    m.max_iterations = periods * nucleus.period;
     m.update_perturbation_state();
     m
 }

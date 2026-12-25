@@ -105,7 +105,7 @@ fn iterate() {
                     iterations = start.n;
                     if SHADED {
                         let e = start.k - params.scale_exponent;
-                        o.dz = dz_normalise(Dzdc(start.slope, e, dz_unit(e)));
+                        o.dz = dz_from(start.slope, e);
                     }
                 }
             }
@@ -164,7 +164,11 @@ fn iterate() {
         done = done || escaped || iterations >= params.max_iterations;
         if done {
             let distance = Distance(params.distance_scale, params.distance_bias);
-            keep(pixel, escaped, iterations, norm, o.z, params.stripes, o.sums, o.dz, distance);
+            var stripes = 0.0;
+            if STRIPED {
+                stripes = stripe_average(params.stripes, o.sums, norm);
+            }
+            keep(pixel, escaped, iterations, norm, o.z, stripes, o.dz, distance);
         }
     }
 }

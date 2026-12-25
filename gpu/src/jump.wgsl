@@ -26,6 +26,7 @@ fn iterate() {
     var spread: Spread;
     var dz: Dzdc;
     var size: f32;
+    var z: vec2f;
     var state = ESCAPED;
 
     loop {
@@ -39,13 +40,31 @@ fn iterate() {
                 continue;
             }
             off = off_of(pixel);
-            place = start_place(pixel);
-            n = 0u;
-            spread = Spread(1.0, params.start_spread);
-            if SHADED {
-                dz = dz_first();
-            }
             state = JUMPING;
+            if NESTED {
+                let entered = entered_from_inner(pixel);
+                let left = entered.left;
+                place = place_of(left.at, off);
+                n = left.n;
+                spread = entered.spread;
+                if SHADED {
+                    dz = dz_from(left.slope, left.slope_e);
+                }
+                if entered.inside || n >= cap {
+                    n = cap;
+                    size = 0.0;
+                    state = INSIDE;
+                } else if n == 0u {
+                    state = LOST;
+                }
+            } else {
+                place = start_place(pixel);
+                n = 0u;
+                spread = Spread(1.0, params.start_spread);
+                if SHADED {
+                    dz = dz_first();
+                }
+            }
         }
         for (var i = 0u; i < ROUNDS && state == JUMPING; i++) {
             // Loaded in one go, as loading its parts one by one would wait for memory each time.
@@ -59,6 +78,16 @@ fn iterate() {
             }
             let landed = jump(cell, entry.u);
             if n > 0u && steps > 0u && (cell.head & ESCAPES) != 0u {
+                if WITHIN {
+                    z = 0.5 * place.twice;
+                    var at = Point(z, norm_sq(z), dz);
+                    n += step_out(&at, fma(vec2f(S), moved_c(pixel), reference[1]), cap - n);
+                    z = at.z;
+                    size = at.size;
+                    dz = at.dz;
+                    state = select(INSIDE, ESCAPED, size > params.bailout);
+                    break;
+                }
                 let escape = escape_from(cell, landed);
                 if SHADED {
                     dz = dz_across(dz, escape.slope, entry);
@@ -70,7 +99,8 @@ fn iterate() {
             }
             let within = times(spread, norm_sq(entry.across));
             let next = times(within, growth(cell, entry.u));
-            let lands = next.exponent >= params.landing || (cell.base == NEXT_TO_ZERO && n > 0u);
+            let landing = landing_at(base_of(cell), landed.value);
+            let lands = next.exponent >= select(params.landing, least_spread(landing), n > 0u);
             if steps == 0u || within.exponent < params.apart || !lands {
                 state = LOST;
                 break;
@@ -85,12 +115,12 @@ fn iterate() {
                 state = INSIDE;
                 break;
             }
-            place = place_of(settled(base_of(cell), landed.value), off);
+            place = place_on(landing, off);
         }
         if state == LOST {
             stray(pixel);
         } else if state != JUMPING {
-            finish(pixel, state == ESCAPED && n < cap, n, size, vec2f(1.0, 0.0), dz);
+            finish(pixel, state == ESCAPED && n < cap, n, size, select(vec2f(1.0, 0.0), z, WITHIN), dz);
         }
     }
 }

@@ -1,4 +1,4 @@
-// The loop for the pixels that jump.wgsl leaves out. While a pixel is too close to its neighbours to
+// The loop for the pixels that jump.wgsl and striped.wgsl leave out. While a pixel is too close to its neighbours to
 // jump, it follows the reference in exact steps. Must match `Jumps::run` in jumps.rs bit for bit.
 //
 // The few pixels that come too close to the reference for the scale used here are left to
@@ -11,31 +11,13 @@ var<storage, read> tails: array<vec2f>;
 // Jumps, and fours of exact steps, between checks for a finished pixel.
 const JUMPS: u32 = 8u;
 const STEPS: u32 = 8u;
+const STRIPE_STEPS: u32 = 16u;
 
 // The point z + tail + S*w.
 fn split_near(z: vec2f, tail: vec2f, w: vec2f) -> Split {
-    let whole = floor(z * (1.0 / WIDTH)) + 0.5;
-    let off = fma(-whole, vec2f(WIDTH), z);
-    return settled(whole * WIDTH, fma(vec2f(S), w, off + tail));
-}
-
-// z^2 + c. What the bases alone give is exact.
-fn squared(z: Split, c: Split) -> Split {
-    let b = z.base;
-    let r = z.rest;
-    let b2 = 2.0 * b;
-    let exact = vec2f(fma(b.x, b.x, fma(-b.y, b.y, c.base.x)), fma(b2.x, b.y, c.base.y));
-    let moved = vec2f(
-        fma(b2.x, r.x, fma(-b2.y, r.y, fma(r.x - r.y, r.x + r.y, c.rest.x))),
-        fma(b2.x, r.y, fma(b2.y, r.x, fma(2.0 * r.x, r.y, c.rest.y))),
-    );
-    return settled(exact, moved);
-}
-
-struct Point {
-    z: vec2f,
-    size: f32,
-    dz: Dzdc,
+    let whole = floor(z * pow2(-WIDTH)) + 0.5;
+    let off = fma(-whole, vec2f(pow2(WIDTH)), z);
+    return settled(whole * pow2(WIDTH), fma(vec2f(S), w, off + tail));
 }
 
 struct Orbit {
@@ -47,6 +29,14 @@ struct Orbit {
     spread: Spread,
     // The least |w|^2 so far.
     least: f32,
+}
+
+// How a pixel escaped, while it goes the same way once more for its stripes.
+struct Escaped {
+    n: u32,
+    size: f32,
+    z: vec2f,
+    dz: Dzdc,
 }
 
 fn advance(o: ptr<function, Orbit>, d: vec2f) {
@@ -94,6 +84,13 @@ fn iterate() {
     var phase: u32;
     var n: u32;
     var done = true;
+    // With stripes a pixel goes its way twice. `again`: it is about to start over. `last`: the step from
+    // which its stripes count. `adding`: it is summing them, step by step.
+    var again = false;
+    var last: u32;
+    var adding = false;
+    var found: Escaped;
+    var path: Path;
 
     loop {
         if done {
@@ -107,42 +104,79 @@ fn iterate() {
                 continue;
             }
             d = moved_c(pixel);
-            let place = start_place(pixel);
-            let cell = cell_at(place.word);
-            let landed = jump(cell, place.square);
-            o.spread = times(Spread(1.0, params.start_spread), growth(cell, place.square));
+            last = 0xffffffffu;
+        }
+        if done || again {
             o.least = 1.0;
-            apart = o.spread.exponent >= params.landing;
             phase = 0u;
-            if apart {
-                n = cell.head;
+            if NESTED {
+                let entered = entered_from_inner(pixel);
+                let left = entered.left;
+                n = left.n;
+                apart = true;
+                o.spread = entered.spread;
                 if SHADED {
-                    o.at.dz = dz_across(dz_first(), landed.slope, Entry(place.square, place.twice, vec2f(0.0, 0.0)));
+                    o.at.dz = dz_from(left.slope, left.slope_e);
                 }
-                let at = settled(base_of(cell), landed.value);
-                o.w = at.base;
-                o.origin = at.rest;
-                o.at.z = at.base + at.rest;
+                o.w = left.at.base;
+                o.origin = left.at.rest;
+                o.at.z = left.at.base + left.at.rest;
+                // Those without a rung are for perturbation.wgsl.
+                o.least = select(1.0, 0.0, n == 0u);
             } else {
-                let start = start_of(centre_of(pixel));
-                n = start.n;
-                o.spread = Spread(1.0, start.spread);
-                if SHADED {
-                    let e = start.k - params.scale_exponent;
-                    o.at.dz = dz_normalise(Dzdc(start.slope, e, dz_unit(e)));
+                let place = start_place(pixel);
+                let cell = cell_at(place.word);
+                let landed = jump(cell, place.square);
+                o.spread = times(Spread(1.0, params.start_spread), growth(cell, place.square));
+                apart = o.spread.exponent >= params.landing;
+                if apart {
+                    n = cell.head;
+                    if SHADED {
+                        o.at.dz = dz_across(dz_first(), landed.slope, Entry(place.square, place.twice, vec2f(0.0, 0.0)));
+                    }
+                    let at = settled(base_of(cell), landed.value);
+                    o.w = at.base;
+                    o.origin = at.rest;
+                    o.at.z = at.base + at.rest;
+                } else {
+                    let start = start_of(centre_of(pixel));
+                    n = start.n;
+                    o.spread = Spread(1.0, start.spread);
+                    if SHADED {
+                        let e = start.k - params.scale_exponent;
+                        o.at.dz = dz_from(start.slope, e);
+                    }
+                    o.w = scaled(start.w, start.k - PINNED);
+                    o.m = start.m;
+                    o.origin = reference[o.m];
+                    o.at.z = fma(vec2f(S), o.w, o.origin);
+                    o.least = select(1.0, 0.0, norm_sq(o.w) < LEAST_START_SQ);
                 }
-                o.w = scaled(start.w, start.k - PINNED);
-                o.m = start.m;
-                o.origin = reference[o.m];
-                o.at.z = fma(vec2f(S), o.w, o.origin);
-                o.least = select(1.0, 0.0, norm_sq(o.w) < LEAST_START_SQ);
             }
             ready = max(o.spread.exponent, params.landing);
             o.at.size = norm_sq(o.at.z);
             done = o.least == 0.0;
+            if STRIPED && !done && n > last {
+                done = !has_stripe_start(pixel);
+                o.least = select(1.0, 0.0, done);
+                path = path_from_start(pixel);
+                adding = true;
+            }
+            again = false;
+        }
+        if STRIPED && adding {
+            if done || step_path(&path, STRIPE_STEPS, d, found.n) {
+                if !done {
+                    drawn(slot);
+                    finish_path(pixel, path, found.n, found.size, found.z, found.dz);
+                }
+                done = true;
+                adding = false;
+            }
+            continue;
         }
         var escaped = false;
-        for (var i = 0u; i < JUMPS && !done && n < cap; i++) {
+        for (var i = 0u; i < JUMPS && !done && n < min(cap, last); i++) {
             var at = Split(o.w, o.origin);
             if !apart {
                 if phase > 0u || o.spread.exponent < ready {
@@ -155,7 +189,16 @@ fn iterate() {
             let cell = cell_at(place.word);
             let entry = entered(place, cell, off);
             let steps = select(0u, cell.head & STEP_BITS, place.word != NOWHERE);
+            if STRIPED && last <= cap && steps > 0u && ((cell.head & ESCAPES) != 0u || n + steps > last) {
+                adding = true;
+                break;
+            }
             if steps > 0u && (cell.head & ESCAPES) != 0u {
+                if WITHIN {
+                    n += step_out(&o.at, fma(vec2f(S), d, reference[1]), cap - n);
+                    escaped = o.at.size > bailout;
+                    break;
+                }
                 let escape = escape_from(cell, jump(cell, entry.u));
                 if SHADED {
                     o.at.dz = dz_across(o.at.dz, escape.slope, entry);
@@ -171,10 +214,12 @@ fn iterate() {
             let lossy = apart && exponent_of(o.at.size) > o.spread.exponent + REBASED;
             let steps_exactly = next.exponent >= params.landing && (steps == 0u || lossy);
             var jumps = false;
+            let landed = jump(cell, entry.u);
+            let landed_on = landing_at(base_of(cell), landed.value);
             if steps > 0u {
                 let inside = times(o.spread, norm_sq(entry.across));
                 let landing = times(inside, growth(cell, entry.u));
-                let lands = landing.exponent >= params.landing || cell.base == NEXT_TO_ZERO;
+                let lands = landing.exponent >= least_spread(landed_on);
                 jumps = inside.exponent >= params.apart && lands;
                 if jumps {
                     next = landing;
@@ -193,11 +238,10 @@ fn iterate() {
             o.spread = next;
             apart = true;
             if jumps {
-                let landed = jump(cell, entry.u);
                 if SHADED {
                     o.at.dz = dz_across(o.at.dz, landed.slope, entry);
                 }
-                at = settled(base_of(cell), landed.value);
+                at = landed_on.at;
                 n += steps;
             } else {
                 if SHADED {
@@ -215,11 +259,11 @@ fn iterate() {
                 break;
             }
         }
-        for (var i = 0u; i < STEPS && !apart && !done && !escaped && n < cap; i++) {
+        for (var i = 0u; i < STEPS && !apart && !done && !escaped && !adding && n < min(cap, last); i++) {
             if phase == 0u && o.spread.exponent >= ready {
                 break;
             }
-            if phase == 0u && min(cap - n, orbit_len - 1u - o.m) >= 4u {
+            if phase == 0u && min(min(cap, last) - n, orbit_len - 1u - o.m) >= 4u {
                 // Four steps between tests for an escape, as in alone.wgsl.
                 advance(&o, d);
                 let first = o.at;
@@ -260,6 +304,18 @@ fn iterate() {
             if o.m + 1u >= orbit_len {
                 rebase(&o);
             }
+        }
+        if STRIPED && !done && (adding || n >= last) {
+            // The next jump would pass where the last steps begin.
+            path = path_from(select(o.w, o.at.z * S_INVERSE, apart), select(o.m, 0u, apart), n, vec2f(0.0, 0.0));
+            adding = true;
+            continue;
+        }
+        if STRIPED && escaped && n < cap && o.least >= LEAST_SQ {
+            found = Escaped(n, o.at.size, o.at.z, o.at.dz);
+            last = n - min(n, params.stripe_steps);
+            again = true;
+            continue;
         }
         done = done || escaped || n >= cap;
         if done {

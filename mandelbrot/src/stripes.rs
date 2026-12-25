@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::float::{self, flush, fma, recip};
 use crate::mandelbrot::{held, wrap};
-use crate::perturbation::{OrbitValue, cmul, orbit_exponent};
+use crate::perturbation::{OrbitValue, PINNED, cmul, orbit_exponent};
 use crate::wide::ldexp;
 
 pub const STRIPE_DENSITY_RANGE: RangeInclusive<u32> = 1..=32;
@@ -51,6 +51,15 @@ impl Stripes {
         self.memory = held(self.memory, STRIPE_MEMORY_RANGE, defaults.memory);
     }
 
+    /// The steps before an escape that its average is made of. The older ones add less than half a palette entry.
+    pub fn steps(&self) -> usize {
+        const LEFT_OUT: f64 = 1.0 / (1u32 << 13) as f64;
+        let beta = 1.0 - 1.0 / self.memory as f64;
+        let steps = if beta > 0.0 { LEFT_OUT.ln() / beta.ln() } else { 0.0 };
+        // An average is drawn between those with and without the last step.
+        (steps.ceil() as usize).max(2)
+    }
+
     pub fn setup(&self, bailout: f32) -> Option<StripeSetup> {
         self.enabled.then(|| {
             let alpha = 1.0 / self.memory;
@@ -59,6 +68,7 @@ impl Stripes {
                 alpha,
                 beta: 1.0 - alpha,
                 offset: 1.0 + float::escape_fraction(bailout),
+                steps: self.steps(),
             }
         })
     }
@@ -71,6 +81,8 @@ pub struct StripeSetup {
     pub beta: f32,
     /// `1 + log2(½·log2 bailout)`. An escape's smooth fraction is this minus `log2(½·log2 |z|²)`.
     pub offset: f32,
+    /// [`Stripes::steps`]
+    pub steps: usize,
 }
 
 /// `1/√x` to about 5e-6. Must match `stripe_rsqrt` in `common.wgsl`.
@@ -131,6 +143,12 @@ pub(crate) trait Stripe: Copy + Sync {
     /// Adds `stride` iterations from reference index `from`, ending at `z`, which may be scaled by a positive factor.
     fn pass(&mut self, from: usize, stride: usize, z: impl FnOnce() -> [f32; 2]);
     fn average(&self, norm_sq: f32) -> f32;
+    /// [`Stripes::steps`]
+    fn steps(&self) -> usize;
+    /// Goes on from a sum and its weight.
+    fn start(&mut self, sums: [f32; 2]);
+    /// The sum is of a path of its own, which ended at this `|z|²`.
+    fn end(&mut self, norm_sq: f32);
 }
 
 impl Stripe for () {
@@ -141,6 +159,11 @@ impl Stripe for () {
     fn average(&self, _: f32) -> f32 {
         0.0
     }
+    fn steps(&self) -> usize {
+        0
+    }
+    fn start(&mut self, _: [f32; 2]) {}
+    fn end(&mut self, _: f32) {}
 }
 
 pub(crate) struct StripeFrame {
@@ -163,6 +186,8 @@ pub(crate) struct StripeSum<'a> {
     weight: f32,
     sum_before: f32,
     weight_before: f32,
+    /// From [`Stripe::end`].
+    end: Option<f32>,
 }
 
 impl<'a> StripeSum<'a> {
@@ -174,6 +199,7 @@ impl<'a> StripeSum<'a> {
             weight: 0.0,
             sum_before: 0.0,
             weight_before: 0.0,
+            end: None,
         }
     }
 }
@@ -214,7 +240,19 @@ impl Stripe for StripeSum<'_> {
 
     #[inline(always)]
     fn average(&self, norm_sq: f32) -> f32 {
-        stripe_average(&self.setup, self.sums(), norm_sq)
+        stripe_average(&self.setup, self.sums(), self.end.unwrap_or(norm_sq))
+    }
+
+    fn steps(&self) -> usize {
+        self.setup.steps
+    }
+
+    fn start(&mut self, sums: [f32; 2]) {
+        [self.sum, self.weight] = sums;
+    }
+
+    fn end(&mut self, norm_sq: f32) {
+        self.end = Some(norm_sq);
     }
 
     #[inline(always)]
@@ -296,6 +334,72 @@ impl StripeTable {
     pub fn values(&self) -> &[f32] {
         &self.values
     }
+}
+
+/// The constant one included.
+pub const STRIPE_TERMS: usize = 8;
+
+/// Where the pixels of a tile start adding up their stripes if they escape soon after they start to jump. They are close
+/// together there, and share all terms until then.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct StripeStart {
+    /// Their distance from the reference over `2^PINNED`, as a series across the tile.
+    pub terms: [[f32; 2]; STRIPE_TERMS],
+    /// The sum so far, and its weight.
+    pub sums: [f32; 2],
+    /// One more than the steps so far, or 0 if there is no such place.
+    pub after: u32,
+    /// The index in the reference there.
+    pub index: u32,
+}
+
+impl StripeStart {
+    /// The latest step in `back` that can serve. `back[i]` is `i + 1` steps before the tile's start, which is `n` steps in.
+    pub(crate) fn find(n: usize, back: &[TileStep], setup: &StripeSetup) -> Self {
+        /// The error of the shared terms.
+        const SHARED: f64 = 1.0 / (1u32 << 13) as f64;
+        let (alpha, beta, density) = (setup.alpha as f64, setup.beta as f64, setup.density as f64);
+        // How far the terms are off that the pixels would share, by how much they count at the tile's start.
+        let mut off = 0.0;
+        let mut found = None;
+        for (at, step) in back.iter().enumerate().rev() {
+            off += alpha * beta.powi(at as i32 + 1) * (density * step.size).min(1.0);
+            if off <= SHARED && step.whole {
+                found = Some(at);
+            }
+        }
+        let Some(at) = found else { return Self::default() };
+        let after = n - at;
+        let shared = back[at..]
+            .iter()
+            .take(setup.steps)
+            .rev()
+            .filter(|step| step.z != [0.0; 2]);
+        let sums = shared.fold([0.0, 0.0], |[sum, weight], step| {
+            let term = 0.5 + 0.5 * (density * step.z[1].atan2(step.z[0])).sin();
+            [beta * sum + alpha * term, beta * weight + alpha]
+        });
+        Self {
+            terms: std::array::from_fn(|j| back[at].terms[j].map(|part| flush(ldexp(part, -PINNED) as f32))),
+            sums: sums.map(|part| part as f32),
+            after: after as u32,
+            index: back[at].index,
+        }
+    }
+}
+
+/// A step of a tile: its distance from the reference as a series, and its centre's `z`.
+pub(crate) struct TileStep {
+    /// One more than pixels evaluate.
+    pub terms: [[f64; 2]; STRIPE_TERMS + 1],
+    pub z: [f64; 2],
+    /// Half the tile's width, over `|z|`.
+    pub size: f64,
+    /// Whether the terms without the last stand for all of the tile.
+    pub whole: bool,
+    /// In the reference.
+    pub index: u32,
 }
 
 /// [`stripe_term`] in f64. The value may be below f64's range, so its parts are scaled first.

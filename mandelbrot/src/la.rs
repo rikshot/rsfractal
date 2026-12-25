@@ -634,7 +634,7 @@ mod tests {
     use crate::perturbation::{
         LoopTally, ReferenceOrbit, complex_from_f64, compute_reference_orbit, tally_perturbation, test_orbit_f64,
     };
-    use crate::testing::{RABBIT, close, distance_errors, orbit_of, ready, state};
+    use crate::testing::{RABBIT, close, distance_errors, orbit_of, ready, state, tabled};
 
     fn stages_of(values: &[OrbitValue], options: &LaOptions) -> (Vec<Vec<Acc>>, Vec<bool>) {
         build_stages(values.len(), &|i| Cx::from_orbit(&values[i]), options)
@@ -1051,7 +1051,7 @@ mod tests {
     /// At 3e-298 a row's `A` and `B` differ by hundreds of orders of magnitude.
     #[test]
     fn the_distance_through_rows_is_the_exact_loops_beside_a_deep_minibrot() {
-        let (errors, tally) = distance_errors(&ready("minibrot298", 48, 27), true, 5);
+        let (errors, tally) = distance_errors(&tabled("minibrot298", 48, 27), true, 5);
         assert!(tally.rows > 1000, "{}", tally.rows);
         assert!(errors.len() > 50, "{}", errors.len());
         let (median, worst) = (errors[errors.len() / 2], errors[errors.len() - 1]);
@@ -1100,6 +1100,7 @@ mod tests {
         assert!(!serde_json::to_string(&m).unwrap().contains("linear_approximation"));
         m.set_resolution(32, 18);
         m.update_perturbation_state();
+        m.keep_table();
         assert!(m.linear_table().is_some());
         let on = m.escape_data();
         m.linear_approximation = false;

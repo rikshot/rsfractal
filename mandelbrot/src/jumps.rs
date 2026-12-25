@@ -8,25 +8,22 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use rayon::prelude::*;
 
+use crate::cells::{DEEP, Layout, Split, UNIT, WIDE, power};
 use crate::float::{self, chebyshev, cmul_flushed, exponent_f64, flush, fma, frexp_exponent, ldexp, norm_sq, pow2};
 use crate::kept::unless_taken;
+use crate::ladder::Out;
 use crate::perturbation::{PINNED, Tally, cmul, scale_by};
+use crate::returns::MOST;
 use crate::series::{Head, horner, stepped};
 use crate::shading::Track;
-
-/// Along each side of the square, which has to hold every point that doesn't escape, so `|z| ≤ 2`. As `f(-z) = f(z)`, only
-/// the upper half is stored. The table has to fit the GPU's cache.
-pub const CELLS: usize = 528;
+use crate::stripes::{Stripe, StripeStart};
 
 pub const JUMP_TERMS: usize = 8;
 
 const ORDER: usize = JUMP_TERMS + 2;
 
-/// A cell's side. A power of two, for exact arithmetic.
-const WIDTH: f32 = 1.0 / 128.0;
-
-/// Half a side of the square.
-pub(crate) const EXTENT: f64 = CELLS as f64 / 2.0 * WIDTH as f64;
+/// Half a side of the smallest table's largest square.
+pub(crate) const EXTENT: f64 = 2.0625;
 
 /// The largest error of a jump.
 const TOLERANCE: f64 = 1.0 / (1u32 << 25) as f64;
@@ -38,7 +35,7 @@ const LONGEST: u32 = 1024;
 pub const RUNGS: usize = 45;
 
 /// The square of a point next to zero, moved by its `c`, is below `2^WIDEST_RUNG`.
-const WIDEST_RUNG: i32 = -8;
+pub(crate) const WIDEST_RUNG: i32 = -8;
 
 /// log2 of the range of `c` that a table serves. With a wider one its jumps are too short, and a narrower one doesn't
 /// make them longer.
@@ -61,6 +58,11 @@ const SHIFT_TOLERANCE: f64 = 1.0 / (1u32 << 17) as f64;
 const REACH_OF_STEPS: i32 = -24;
 const REACH_STEP: i32 = 3;
 
+/// The layout of tables with so many words of [`Shift`] a cell.
+pub fn layout_for(shift_words: usize) -> &'static Layout {
+    if shift_words == MORE_SHIFT_WORDS { &WIDE } else { &DEEP }
+}
+
 /// When pixels may jump, as exponents of the squared distance between neighbours.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Limits {
@@ -68,21 +70,24 @@ pub struct Limits {
     pub apart: i32,
     /// The least distance to land with, in the plane: a point is held to a fixed precision.
     pub landing: i32,
+    /// Whether pixels escape step by step, for an inner view, which needs `z` itself.
+    pub steps_out: bool,
 }
 
 impl Limits {
     /// Keeps the rounding below what following the reference would add up to, which is less in a small view.
-    pub(crate) fn of(width: f64) -> Self {
-        let smaller = (2.0 * (WIDE / width.max(1.0)).log2()).ceil().max(0.0) as i32;
+    pub(crate) fn of(width: f64, steps_out: bool) -> Self {
+        let smaller = (2.0 * (FULL_WIDTH / width.max(1.0)).log2()).ceil().max(0.0) as i32;
         Self {
             apart: -24 + smaller,
             landing: -36 + smaller,
+            steps_out,
         }
     }
 }
 
 /// The width of a view in pixels from which on the limits stay the same.
-const WIDE: f64 = 2560.0;
+const FULL_WIDTH: f64 = 2560.0;
 
 /// `2^PINNED`, the scale of the exact steps, as in `alone.wgsl`.
 const S: f32 = 1.0 / (1u32 << -PINNED) as f32;
@@ -95,17 +100,14 @@ const LEAST_START_SQ: f32 = 1.0 / (1u64 << 52) as f32;
 const REBASED: i32 = 23;
 
 /// How much wider a pixel's spread has to get before trying a jump again.
-const PATIENCE: i32 = 4;
+pub(crate) const PATIENCE: i32 = 4;
 
 const KEPT: usize = 4;
 
 /// The parts of a cell's `head`.
-const STEP_BITS: u32 = 0x7FF;
-const ESCAPES: u32 = 0x800;
-const SCALE: u32 = 0xFFFF_F000;
-
-/// The `base` of a cell that lands next to zero, which leaves a point all its bits.
-const NEXT_TO_ZERO: u32 = 0x8000_8000;
+pub(crate) const STEP_BITS: u32 = 0x7FF;
+pub(crate) const ESCAPES: u32 = 0x800;
+pub(crate) const SCALE: u32 = 0xFFFF_F000;
 
 /// Below this bailout `log |z|` doesn't double exactly enough.
 pub(crate) const LEAST_BAILOUT: f32 = 4096.0;
@@ -114,7 +116,7 @@ pub(crate) const LEAST_BAILOUT: f32 = 4096.0;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct JumpKey {
     pub(crate) c: [f64; 2],
-    reach: i32,
+    pub(crate) reach: i32,
     bailout: f32,
 }
 
@@ -138,6 +140,11 @@ impl JumpKey {
         })
     }
 
+    /// How the table divides the plane.
+    pub fn layout(&self) -> &'static Layout {
+        layout_for(self.shift_words())
+    }
+
     /// The words of each cell's [`Shift`] in the table.
     pub fn shift_words(&self) -> usize {
         if self.reach <= REACH_OF_DEEP {
@@ -156,9 +163,6 @@ impl JumpKey {
     }
 }
 
-/// A point as the centre of a cell near it and the rest, which gives it more bits than one f32.
-type Split = ([f32; 2], [f32; 2]);
-
 /// What a pixel needs to jump, besides its place in its tile.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Jumping<'a> {
@@ -171,6 +175,10 @@ pub(crate) struct Jumping<'a> {
     /// From the jumps' `c` to the reference.
     pub offset: [f32; 2],
     pub limits: Limits,
+    /// Where the pixel left a minibrot, if it comes from an inner view.
+    pub out: Option<Out>,
+    /// If the view has stripes.
+    pub stripes: Option<&'a StripeStart>,
 }
 
 /// `f` applied `steps` times is `base + rest + Σ termsⱼ·u^j`.
@@ -184,19 +192,20 @@ pub(crate) struct Jumping<'a> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
 pub struct Cell {
-    /// `base` in half cells from `-32768`, 16 bits a part.
-    base: u32,
+    /// `base` in units of `2^UNIT` from `-32768`, 16 bits a part.
+    pub(crate) base: u32,
     /// The steps, whether all of the cell escapes, and the scale: see [`STEP_BITS`]. Without steps the cell can't be used.
     /// For the start of a tile, all of it is the steps.
-    head: u32,
-    rest: [f32; 2],
-    terms: [[f32; 2]; JUMP_TERMS],
+    pub(crate) head: u32,
+    pub(crate) rest: [f32; 2],
+    pub(crate) terms: [[f32; 2]; JUMP_TERMS],
 }
 
 #[derive(Debug, PartialEq)]
 pub struct Jumps {
     pub key: JumpKey,
-    /// The cells row by row, from the real axis up, and then the rungs. Each may have its [`Shift`] after it.
+    /// The largest square's cells row by row, from the real axis up, then the rungs, then the smaller squares. Each may
+    /// have its [`Shift`] after it.
     pub words: Vec<[u32; 4]>,
 }
 
@@ -206,22 +215,22 @@ pub struct Jumps {
 /// so what the series of `h` leaves out isn't magnified.
 #[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
-struct Shift {
+pub(crate) struct Shift {
     /// The coefficients of `δ·u^j` and `δ²·u^j`.
-    first: [[f32; 2]; 4],
-    second: [[f32; 2]; 2],
+    pub(crate) first: [[f32; 2]; 4],
+    pub(crate) second: [[f32; 2]; 2],
     /// Those of `δ·u⁴`, `δ²·u²`, `δ²·u³` and `δ³`. Only the widest tables have them.
-    more: [[f32; 2]; 4],
+    pub(crate) more: [[f32; 2]; 4],
 }
 
-const CELL_WORDS: usize = size_of::<Cell>() / size_of::<[u32; 4]>();
+pub(crate) const CELL_WORDS: usize = size_of::<Cell>() / size_of::<[u32; 4]>();
 
 /// A cell, where in it to jump from, and how far a move of `z` and one of `c` move that.
-struct Place<'a> {
-    cell: &'a Cell,
-    u: [f32; 2],
-    across: [f32; 2],
-    by_c: [f32; 2],
+pub(crate) struct Place<'a> {
+    pub(crate) cell: &'a Cell,
+    pub(crate) u: [f32; 2],
+    pub(crate) across: [f32; 2],
+    pub(crate) by_c: [f32; 2],
 }
 
 /// The last few tables, some of which may still be in the making.
@@ -238,8 +247,13 @@ impl Jumps {
 
     /// Takes some milliseconds unless the table is kept. In a browser, not for the main thread.
     pub(crate) fn of(key: &JumpKey) -> Arc<Self> {
-        let build = || Arc::new(Self::build_apart(key));
+        let build = || Arc::new(Self::build_apart(key, None));
         Self::making(key).map_or_else(build, |making| making.get_or_init(build).clone())
+    }
+
+    /// For the returns of a bent minibrot, where a step is a return.
+    pub(crate) fn of_returns(key: &JumpKey, bend: &Bend) -> Arc<Self> {
+        Arc::new(Self::build_apart(key, Some(bend)))
     }
 
     /// Where the table is or will be. `None` if another thread has the list right now.
@@ -258,37 +272,44 @@ impl Jumps {
 
     /// Apart from the threads that work on a frame, which would have to wait for all of it.
     #[cfg(not(target_arch = "wasm32"))]
-    fn build_apart(key: &JumpKey) -> Self {
+    fn build_apart(key: &JumpKey, bend: Option<&Bend>) -> Self {
         static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
         let pool = POOL.get_or_init(|| {
             let threads = std::thread::available_parallelism().map_or(1, |threads| threads.get().div_ceil(2));
             rayon::ThreadPoolBuilder::new().num_threads(threads).build().ok()
         });
         match pool {
-            Some(pool) => pool.install(|| Self::build(key)),
-            None => Self::build(key),
+            Some(pool) => pool.install(|| Self::build(key, bend)),
+            None => Self::build(key, bend),
         }
     }
 
     #[cfg(target_arch = "wasm32")]
-    fn build_apart(key: &JumpKey) -> Self {
-        Self::build(key)
+    fn build_apart(key: &JumpKey, bend: Option<&Bend>) -> Self {
+        Self::build(key, bend)
     }
 
-    fn build(key: &JumpKey) -> Self {
-        let width = WIDTH as f64;
+    fn build(key: &JumpKey, bend: Option<&Bend>) -> Self {
         let stride = CELL_WORDS + key.shift_words();
-        let mut words = vec![[0; 4]; (CELLS * CELLS / 2 + RUNGS) * stride];
+        let layout = key.layout();
+        let (large, small) = (layout.large(), layout.small());
+        let mut words = vec![[0; 4]; (large + RUNGS + layout.levels * small) * stride];
         words.par_chunks_mut(stride).enumerate().for_each(|(index, words)| {
-            let (cell, shift) = if let Some(rung) = index.checked_sub(CELLS * CELLS / 2) {
-                Cell::build(key, [0.0; 2], pow2(WIDEST_RUNG - rung as i32))
-            } else {
-                let (x, y) = (index % CELLS, index / CELLS);
-                let at = [(x as f64 + 0.5) * width - EXTENT, (y as f64 + 0.5) * width];
+            let around = |index: usize, cells: usize, level: i32| {
+                let width = pow2(layout.width_at(level));
+                let (x, y) = (index % cells, index / cells);
+                let at = [(x as f64 + 0.5 - 0.5 * cells as f64) * width, (y as f64 + 0.5) * width];
                 // A corner is √2 half widths from the centre.
                 let half = 0.5 * width;
                 let square = half * (2.0 * at[0].hypot(at[1]) + 2f64.sqrt() * half);
-                Cell::build(key, at, square + pow2(key.reach) / 2f64.sqrt())
+                Cell::build(key, bend, at, square + pow2(key.reach) / 2f64.sqrt())
+            };
+            let (cell, shift) = if index < large {
+                around(index, layout.cells, -1)
+            } else if let Some(index) = index.checked_sub(large + RUNGS) {
+                around(index % small, layout.near_cells, (index / small) as i32)
+            } else {
+                Cell::build(key, bend, [0.0; 2], pow2(WIDEST_RUNG - (index - large) as i32))
             };
             let (first, second) = words.split_at_mut(CELL_WORDS);
             first.copy_from_slice(bytemuck::cast_slice(&[cell]));
@@ -311,36 +332,31 @@ impl Jumps {
             spread,
             offset,
             limits,
+            out,
             ..
         }: Jumping,
         (d0, k0): ([f32; 2], i32),
-        max_iterations: usize,
-        bailout: f32,
+        (max_iterations, bailout, last): (usize, f32, usize),
         tally: &mut T,
         dz: &mut D,
-    ) -> Option<(f32, usize)> {
+    ) -> Option<End> {
         let d = d0.map(|part| scale_by(part, k0 - PINNED));
-        let c = split_near(reference[1], tails[1], d);
-        let off = [0, 1].map(|part| flush(fma(S, d[part], offset[part])));
+        let layout = self.key.layout();
+        let c = split_near(layout, reference[1], tails[1], d);
+        let off = off_of((d0, k0), offset);
 
         // The first jump takes all of a tile's pixels from zero to where it ends.
         let unit = u.map(|part| ldexp(part, power));
+        let pixels = spread - 2 * power;
         let mut n = cell.head as usize;
-        let mut at = cell.jump(unit);
+        let mut at = cell.jump(layout, unit);
         let mut z = [0, 1].map(|part| at.0[part] + at.1[part]);
-        let mut spread = Spread {
-            mantissa: 1.0,
-            exponent: spread,
-        }
-        .times(cell.growth(unit));
+        let mut spread = Spread::of(spread).times(cell.growth(unit));
         // Whether the pixel jumps, or follows the reference: z = from + S·w.
         let mut apart = spread.exponent >= limits.landing;
         if !apart {
             n = start.skip as usize;
-            spread = Spread {
-                mantissa: 1.0,
-                exponent: start.spread,
-            };
+            spread = Spread::of(start.spread);
         }
         // The spread from which to try a jump, and the exact steps since the last test for it. The GPU makes them four
         // at a time.
@@ -350,7 +366,7 @@ impl Jumps {
         let mut from = reference[m];
         if !apart {
             z = [0, 1].map(|part| flush(fma(S, w[part], from[part])));
-            if norm_sq(w[0], w[1]) < LEAST_START_SQ {
+            if out.is_none() && norm_sq(w[0], w[1]) < LEAST_START_SQ {
                 return None;
             }
         }
@@ -362,18 +378,75 @@ impl Jumps {
                 dz.start(start.slope(u), start.exponent - k0);
             }
         }
+        if let Some(Out {
+            n: before,
+            at: left,
+            slope,
+            ..
+        }) = out
+        {
+            (n, at) = (before, left);
+            let ([re, im], exponent) = slope;
+            spread = Spread::of(pixels + 2 * (exponent + k0)).times(norm_sq(re, im));
+            apart = true;
+            z = [0, 1].map(|part| at.0[part] + at.1[part]);
+            size = norm_sq(z[0], z[1]);
+            if D::ON {
+                dz.start([re, im], exponent);
+            }
+        }
+        if n > last {
+            return Some(End::Later);
+        }
+        let before = |apart: bool, z: [f32; 2], (w, m): ([f32; 2], usize), n: usize| match apart {
+            true => Some(End::Before {
+                w: z.map(|part| part * S_INVERSE),
+                m: 0,
+                n,
+            }),
+            false => Some(End::Before { w, m, n }),
+        };
         while n < max_iterations {
+            if n >= last {
+                return before(apart, z, (w, m), n);
+            }
             let trying = !apart && phase == 0 && spread.exponent >= ready;
             if trying {
-                at = split_near(from, tails[m], w);
+                at = split_near(layout, from, tails[m], w);
             }
             let (mut steps, mut jumping) = (1, apart);
             if apart || trying {
-                // In the smooth region outside it doesn't matter how close the neighbours are.
-                if let Some(found) = self.escape((at, off), n, max_iterations, bailout, tally, dz) {
-                    return Some(found);
-                }
                 let place = self.cell(at, off, D::ON);
+                if last < usize::MAX
+                    && let Some(Place { cell, .. }) = &place
+                    && (cell.head & ESCAPES != 0 || n + (cell.head & STEP_BITS) as usize > last)
+                {
+                    return before(apart, z, (w, m), n);
+                }
+                // In the smooth region outside it doesn't matter how close the neighbours are.
+                if let Some(Place { cell, u, across, by_c }) = &place
+                    && cell.head & ESCAPES != 0
+                {
+                    if limits.steps_out {
+                        let c = [0, 1].map(|part| flush(fma(S, d[part], reference[1][part])));
+                        while n < max_iterations && size <= bailout {
+                            dz.at(z);
+                            dz.step();
+                            let [re, im] = z;
+                            z = [flush(fma(re - im, re + im, c[0])), flush(fma(2.0 * re, im, c[1]))];
+                            size = norm_sq(z[0], z[1]);
+                            tally.jump(1, true);
+                            n += 1;
+                        }
+                        dz.at(z);
+                        return Some(End::Done(size, n));
+                    }
+                    let (steps, size, slope) = cell.escape(*u, bailout, D::ON);
+                    dz.jump(slope, *across, *by_c);
+                    dz.at([1.0, 0.0]);
+                    tally.jump(steps, true);
+                    return Some(End::Done(size, (n + steps).min(max_iterations)));
+                }
                 let mut next = spread.times(4.0 * size);
                 // A single step rounds as little as holding the point does.
                 let steps_exactly = next.exponent >= limits.landing
@@ -381,7 +454,9 @@ impl Jumps {
                 let place = place.filter(|Place { cell, u, across, .. }| {
                     let inside = spread.times(norm_sq(across[0], across[1]));
                     let landing = inside.times(cell.growth(*u));
-                    let lands = landing.exponent >= limits.landing || cell.base == NEXT_TO_ZERO;
+                    let (base, _) = cell.jump(layout, *u);
+                    let size = chebyshev(base[0], base[1]);
+                    let lands = landing.exponent >= least_spread(layout, size, limits.landing);
                     let jumps = inside.exponent >= limits.apart && lands;
                     if jumps {
                         next = landing;
@@ -404,14 +479,14 @@ impl Jumps {
                     if D::ON {
                         dz.jump(cell.slope(u), across, by_c);
                     }
-                    at = cell.jump(u);
+                    at = cell.jump(layout, u);
                     steps = (cell.head & STEP_BITS) as usize;
                 } else {
                     if D::ON {
                         dz.at(z);
                         dz.step();
                     }
-                    at = squared(at, c);
+                    at = layout.squared(at, c);
                 }
                 z = [0, 1].map(|part| at.0[part] + at.1[part]);
                 size = norm_sq(z[0], z[1]);
@@ -443,54 +518,106 @@ impl Jumps {
             tally.jump(steps, jumping);
             if size > bailout {
                 dz.at(z);
-                return Some((size, n.min(max_iterations)));
+                return Some(End::Done(size, n.min(max_iterations)));
             }
         }
-        Some((0.0, max_iterations))
+        Some(End::Done(0.0, max_iterations))
     }
 
-    /// Finishes a pixel whose cell escapes.
-    #[inline(always)]
-    fn escape<T: Tally, D: Track>(
+    /// [`Self::run`] with stripes, whose sum needs every step, but only the last ones matter. So a pixel jumps until it
+    /// escapes, then once more, to where those begin.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_striped<T: Tally, D: Track, P: Stripe>(
         &self,
-        (at, off): (Split, [f32; 2]),
-        n: usize,
-        max_iterations: usize,
-        bailout: f32,
+        orbit: (&[[f32; 2]], &[[f32; 2]]),
+        head: Head,
+        jumping: Jumping,
+        (d0, k0): ([f32; 2], i32),
+        budget: (usize, f32),
         tally: &mut T,
-        dz: &mut D,
+        (dz, stripes): (&mut D, &mut P),
     ) -> Option<(f32, usize)> {
-        let Place { cell, u, across, by_c } = self
-            .cell(at, off, D::ON)
-            .filter(|place| place.cell.head & ESCAPES != 0)?;
-        let (steps, size, slope) = cell.escape(u, bailout, D::ON);
-        dz.jump(slope, across, by_c);
-        dz.at([1.0, 0.0]);
-        tally.jump(steps, true);
-        Some((size, (n + steps).min(max_iterations)))
+        let (max_iterations, bailout) = budget;
+        let run = |last, tally: &mut T, dz: &mut D| {
+            let place = (d0, k0);
+            self.run(orbit, head, jumping, place, (max_iterations, bailout, last), tally, dz)
+        };
+        let End::Done(size, count) = run(usize::MAX, tally, dz)? else {
+            return None;
+        };
+        if count >= max_iterations {
+            return Some((size, count));
+        }
+        let (mut w, mut m, mut n) = match run(count.saturating_sub(stripes.steps()), tally, &mut D::default())? {
+            End::Before { w, m, n } => (w, m, n),
+            _ => {
+                let start = jumping.stripes.filter(|start| start.after > 0)?;
+                stripes.start(start.sums);
+                let (last, terms) = start.terms.split_last().expect("at least one");
+                let w = terms.iter().rev().fold(*last, |sum, term| along(head.u, sum, *term));
+                (w.map(flush), start.index as usize, start.after as usize - 1)
+            }
+        };
+        let (reference, _) = orbit;
+        let d = d0.map(|part| scale_by(part, k0 - PINNED));
+        let mut from = reference[m];
+        let mut z = [0, 1].map(|part| flush(fma(S, w[part], from[part])));
+        // The path may escape a little sooner or later than before.
+        let until = max_iterations.min(count + stripes.steps());
+        loop {
+            let t = [flush(from[0] + z[0]), flush(from[1] + z[1])];
+            w = [
+                flush(fma(t[0], w[0], fma(-t[1], w[1], d[0]))),
+                flush(fma(t[0], w[1], fma(t[1], w[0], d[1]))),
+            ];
+            (m, n) = (m + 1, n + 1);
+            from = reference[m];
+            z = [0, 1].map(|part| flush(fma(S, w[part], from[part])));
+            let norm = norm_sq(z[0], z[1]);
+            stripes.pass(0, 1, || z);
+            tally.jump(1, false);
+            if norm > bailout || n >= until {
+                stripes.end(norm);
+                return Some((size, count));
+            }
+            if norm < norm_sq(w[0], w[1]) * (S * S) || m + 1 >= reference.len() {
+                (w, m, from) = (z.map(|part| part * S_INVERSE), 0, [0.0; 2]);
+            }
+        }
+    }
+
+    /// For tests: the steps of the jump from `z`, where it lands, and the slope across `z` and across the cell.
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn landing(&self, z: [f64; 2], off: [f32; 2]) -> Option<(usize, [f64; 2], ([f64; 2], [f64; 2]))> {
+        let layout = self.key.layout();
+        let base = z.map(|part| part as f32);
+        let rest = [0, 1].map(|part| (z[part] - base[part] as f64) as f32);
+        let Place { cell, u, across, .. } = self.cell(layout.settled(base, rest), off, true)?;
+        if cell.head & ESCAPES != 0 {
+            return None;
+        }
+        let (base, rest) = cell.jump(layout, u);
+        let slope = cell.slope(u).map(f64::from);
+        let landed = [0, 1].map(|part| base[part] as f64 + rest[part] as f64);
+        Some((
+            (cell.head & STEP_BITS) as usize,
+            landed,
+            (cmul(slope, across.map(f64::from)), slope),
+        ))
     }
 
     /// Where to jump from. `off` is the pixel's `c` from the table's. Without `slopes` it leaves out what only shading
     /// needs.
     #[inline(always)]
-    fn cell(&self, at: Split, off: [f32; 2], slopes: bool) -> Option<Place<'_>> {
+    pub(crate) fn cell(&self, at: Split, off: [f32; 2], slopes: bool) -> Option<Place<'_>> {
+        let layout = self.key.layout();
         let (base, [x, y]) = at;
         // z² less the base's square, plus the rest of c.
         let twice = [fma(2.0, base[0], x), fma(2.0, base[1], y)];
         let square = along([x, y], twice, off);
-        let index = if base == [0.0; 2] {
-            let rung = WIDEST_RUNG - frexp_exponent(chebyshev(square[0], square[1]));
-            CELLS * CELLS / 2 + Some(rung.max(0) as usize).filter(|rung| *rung < RUNGS)?
-        } else {
-            let cells = CELLS as f32;
-            // Below the real axis a point uses the cell of its opposite.
-            let sign = if base[1] < 0.0 { -1.0 } else { 1.0 };
-            let [x, y] = base.map(|part| fma(sign * part, 1.0 / WIDTH, 0.5 * cells));
-            if !(x >= 0.0 && x < cells && y < cells) {
-                return None;
-            }
-            (y as usize - CELLS / 2) * CELLS + x as usize
-        };
+        let index = index_of(layout, base, square)?;
         let stride = CELL_WORDS + self.key.shift_words();
         let (cell, shift) = self.words[index * stride..][..stride].split_at(CELL_WORDS);
         let cell: &Cell = &bytemuck::cast_slice(cell)[0];
@@ -513,6 +640,17 @@ impl Jumps {
         words[..shift.len()].copy_from_slice(shift);
         Some(bytemuck::cast::<_, Shift>(words).applied(place, off, slopes))
     }
+}
+
+/// Where [`Jumps::run`] ends.
+pub(crate) enum End {
+    /// `|z|²` at the escape, or 0, and the steps until then.
+    Done(f32, usize),
+    /// After `n` steps, before the next jump would pass the last step it may make. The pixel is at `S·w` from the
+    /// reference's index `m`.
+    Before { w: [f32; 2], m: usize, n: usize },
+    /// Its tile starts later than that.
+    Later,
 }
 
 impl Shift {
@@ -561,10 +699,34 @@ struct Motion {
     third: [f64; 2],
 }
 
+/// What a return of a bent minibrot adds to `ζ² + c'`: polynomials in `ζ²`, for the table's `c'`, and the first three
+/// coefficients of how they change with `c'`.
+pub(crate) struct Bend {
+    /// For the first return of a jump, of which the cell gives `ζ² + c'`, not `ζ²`.
+    pub first: [Polynomial; 4],
+    /// For the others, with the change of `c'` itself.
+    pub later: [Polynomial; 4],
+    /// How far from zero a point may be before it leaves.
+    pub within: f64,
+}
+
+/// By the power.
+pub(crate) type Polynomial = [[f64; 2]; MOST + 1];
+
+/// The first `N` terms of the polynomial of a series, whose constant term comes first.
+fn composed<const N: usize>(polynomial: &Polynomial, series: &[[f64; 2]]) -> [[f64; 2]; N] {
+    let degree = polynomial.iter().rposition(|term| *term != [0.0; 2]);
+    (0..=degree.unwrap_or(0)).rev().fold([[0.0; 2]; N], |sum, power| {
+        let mut sum: [_; N] = product(&sum, series);
+        sum[0] = add(sum[0], polynomial[power]);
+        sum
+    })
+}
+
 /// The first terms of a series in `u`.
 type Short = [[f64; 2]; 6];
 
-fn add(a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
+pub(crate) fn add(a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
     [a[0] + b[0], a[1] + b[1]]
 }
 
@@ -578,7 +740,8 @@ fn product<const N: usize>(a: &[[f64; 2]], b: &[[f64; 2]]) -> [[f64; 2]; N] {
     std::array::from_fn(|n| (0..=n).fold([0.0; 2], |sum, j| add(sum, cmul(a[j], b[n - j]))))
 }
 
-fn over(v: [f64; 2]) -> [f64; 2] {
+/// `1/v`
+pub(crate) fn over(v: [f64; 2]) -> [f64; 2] {
     let norm = v[0] * v[0] + v[1] * v[1];
     [v[0] / norm, -v[1] / norm]
 }
@@ -674,6 +837,39 @@ impl Motion {
         self.third = add(self.third, three);
     }
 
+    /// [`Self::step`] to an `F` that a pixel's `δ` moves by `δ·q + δ²·r + δ³·t`, with `q` and `r` series in `u`.
+    fn step_by<const N: usize>(&mut self, terms: &[[f64; 2]; N], q: &Short, r: &[[f64; 2]; 5], t: [f64; 2]) -> bool {
+        if self.words == 0 {
+            self.first[0] = add(self.first[0], cmul(q[0], over(terms[0])));
+            return self.size() <= SHIFT_TOLERANCE;
+        }
+        // `h` grows by the `e` with `F'·e + F''·e²/2 + F‴·e³/6 = δ·q + δ²·r + δ³·t`, all at `u + h`. That is
+        // `δ·a + δ²·b + δ³·d`, which the old `h` moves.
+        let slope: Short = std::array::from_fn(|j| times(terms[j], (j + 1) as f64));
+        let bend: [_; 5] = std::array::from_fn(|j| times(terms[j + 1], ((j + 1) * (j + 2)) as f64));
+        let one = inverse(&slope);
+        let a: Short = product(q, &one);
+        let a_sq: [_; 5] = product(&a, &a);
+        let bent: [_; 5] = product(&bend, &a_sq);
+        let left: [_; 5] = std::array::from_fn(|j| add(r[j], times(bent[j], -0.5)));
+        let b: [_; 5] = product(&left, &one);
+        let cubic = add(cmul(bend[0], cmul(a[0], b[0])), cmul(terms[2], cmul(a[0], a_sq[0])));
+        let d = cmul(one[0], add(t, times(cubic, -1.0)));
+
+        let a_slope: [_; 5] = std::array::from_fn(|j| times(a[j + 1], (j + 1) as f64));
+        let moved: [_; 5] = product(&a_slope, &self.first);
+        let (k, m) = (self.first[0], self.second[0]);
+        let three = add(add(cmul(a[1], m), cmul(a[2], cmul(k, k))), add(cmul(b[1], k), d));
+        for (sum, term) in self.first.iter_mut().zip(a) {
+            *sum = add(*sum, term);
+        }
+        for (j, sum) in self.second.iter_mut().take(5).enumerate() {
+            *sum = add(*sum, add(moved[j], b[j]));
+        }
+        self.third = add(self.third, three);
+        self.left_out() <= SHIFT_TOLERANCE
+    }
+
     /// How much larger the terms that a jump drops can be where the shift takes a point.
     fn farther(&self) -> f64 {
         (1.0 + self.size() / std::f64::consts::SQRT_2).powi(JUMP_TERMS as i32 + 1)
@@ -714,33 +910,31 @@ impl Cell {
     /// The points `z + Σ termsⱼ·u^j`, `steps` steps in.
     pub(crate) fn new(z: [f64; 2], steps: u32, terms: [[f64; 2]; JUMP_TERMS]) -> Self {
         let narrow = |v: [f64; 2]| v.map(|part| flush(part as f32));
-        // In half cells, like `settled`.
-        let next_to_zero = z[0].abs().max(z[1].abs()) < WIDTH as f64;
-        let halves = z.map(|part| {
-            if next_to_zero {
-                0.0
-            } else {
-                2.0 * (part / WIDTH as f64).floor() + 1.0
-            }
-        });
+        // Any base near the point will do, as it settles where the jump lands.
+        let [re, im] = z.map(|part| part as f32);
+        let base = DEEP.settled([re, im], [0.0; 2]).0.map(|part| part as f64);
+        let halves = base.map(|part| part * pow2(-UNIT));
         let place = halves.map(|part| (part as i32 + 32768) as u32);
         Self {
             base: place[0] | place[1] << 16,
             head: steps,
-            rest: narrow([0, 1].map(|part| z[part] - halves[part] * 0.5 * WIDTH as f64)),
+            rest: narrow([0, 1].map(|part| z[part] - base[part])),
             terms: terms.map(narrow),
         }
     }
 
     /// The cell around `at`, whose points the first step takes at most `√2·half` from where it takes `at`.
-    fn build(key: &JumpKey, at: [f64; 2], half: f64) -> (Self, Shift) {
+    fn build(key: &JumpKey, bend: Option<&Bend>, at: [f64; 2], half: f64) -> (Self, Shift) {
         let scale = f32::from_bits(((1.0 / half) as f32).to_bits() & SCALE);
         let after = [
             (at[0] - at[1]) * (at[0] + at[1]) + key.c[0],
             2.0 * at[0] * at[1] + key.c[1],
         ];
         let half = 1.0 / scale as f64;
-        let (cell, shift) = Self::escaping(key, after, half).unwrap_or_else(|| Self::series(key, after, half));
+        let (cell, shift) = match bend {
+            Some(bend) => Self::returning(key, bend, at, half),
+            None => Self::escaping(key, after, half).unwrap_or_else(|| Self::series(key, after, half)),
+        };
         let head = cell.head | scale.to_bits();
         (Self { head, ..cell }, shift)
     }
@@ -750,9 +944,10 @@ impl Cell {
         let mut terms = [[0.0; 2]; ORDER];
         terms[0][0] = half;
         let mut motion = Motion::new(key);
+        let extent = key.layout().extent();
         let (mut radius, mut widest) = (size([half, half]), half);
         let mut found = <(Self, Shift)>::default();
-        if z[0].abs().max(z[1].abs()) + radius <= EXTENT {
+        if z[0].abs().max(z[1].abs()) + radius <= extent {
             found.0 = Self::new(z, 1, std::array::from_fn(|j| terms[j]));
         }
         for steps in 2..=LONGEST {
@@ -770,7 +965,7 @@ impl Cell {
             let farther = motion.farther();
             let dropped = sizes[JUMP_TERMS..].iter().sum::<f64>() * farther;
             radius = sizes.iter().sum::<f64>();
-            if !(dropped <= TOLERANCE && moved && z[0].abs().max(z[1].abs()) + radius <= EXTENT) {
+            if !(dropped <= TOLERANCE && moved && z[0].abs().max(z[1].abs()) + radius <= extent) {
                 break;
             }
             // Land where the pixels are far apart, unless they only ever get closer.
@@ -779,6 +974,47 @@ impl Cell {
             if 2.0 * width >= widest || steps == LONGEST {
                 found = (Self::new(z, steps, std::array::from_fn(|j| terms[j])), motion.shift());
             }
+        }
+        found
+    }
+
+    /// [`Self::series`] for returns, which end before any point could leave.
+    fn returning(key: &JumpKey, bend: &Bend, at: [f64; 2], half: f64) -> (Self, Shift) {
+        let mut motion = Motion::new(key);
+        let mut widest = 0.0;
+        let mut found = <(Self, Shift)>::default();
+        // ζ² as a series, the constant term first. The first return starts from that.
+        let mut square = [[0.0; 2]; ORDER + 1];
+        (square[0], square[1][0]) = (cmul(at, at), half);
+        for steps in 1..=LONGEST {
+            let [own, by_c, by_c2, by_c3] = if steps == 1 { &bend.first } else { &bend.later };
+            let bent = composed::<{ ORDER + 1 }>(own, &square);
+            let mut next: [_; ORDER + 1] = std::array::from_fn(|j| add(square[j], bent[j]));
+            next[0] = add(next[0], key.c);
+            let (z, terms): (_, [_; ORDER]) = (next[0], std::array::from_fn(|j| next[j + 1]));
+
+            let sizes: [f64; ORDER] = std::array::from_fn(|j| size(terms[j]) * POWERS[j + 1]);
+            let moved = motion.step_by(
+                &terms,
+                &composed::<6>(by_c, &square),
+                &composed::<5>(by_c2, &square),
+                composed::<1>(by_c3, &square)[0],
+            );
+            let dropped = sizes[JUMP_TERMS..].iter().sum::<f64>() * motion.farther();
+            let radius = sizes.iter().sum::<f64>();
+            if !(dropped <= TOLERANCE && moved && size(z) + radius <= bend.within) {
+                break;
+            }
+            let width = size(terms[0]);
+            widest = width.max(widest);
+            if 2.0 * width >= widest || steps == LONGEST {
+                found = (Self::new(z, steps, std::array::from_fn(|j| terms[j])), motion.shift());
+            }
+            // Squaring a cell with zero in it would fold it over.
+            if size(z) < 2.0 * radius {
+                break;
+            }
+            square = product(&next, &next);
         }
         found
     }
@@ -841,7 +1077,7 @@ impl Cell {
     /// For a cell that escapes: the steps until the point does, `|z|²` then, and `∂z/∂z` across them, turned so that the
     /// last `z` is a positive number.
     #[inline(always)]
-    fn escape(&self, u: [f32; 2], bailout: f32, slope: bool) -> (usize, f32, [f32; 2]) {
+    pub(crate) fn escape(&self, u: [f32; 2], bailout: f32, slope: bool) -> (usize, f32, [f32; 2]) {
         let log = float::log2(bailout);
         let [log_then, _] = along(u, horner(&self.terms, u), self.rest);
         // How often the logarithm has doubled since the escape, and what it was then.
@@ -860,21 +1096,21 @@ impl Cell {
     }
 
     #[inline(always)]
-    fn jump(&self, u: [f32; 2]) -> Split {
-        let base = [self.base & 0xFFFF, self.base >> 16].map(|place| (place as f32 - 32768.0) * (0.5 * WIDTH));
-        settled(base, along(u, horner(&self.terms, u), self.rest))
+    pub(crate) fn jump(&self, layout: &Layout, u: [f32; 2]) -> Split {
+        let base = [self.base & 0xFFFF, self.base >> 16].map(|place| (place as f32 - 32768.0) * power(UNIT));
+        layout.settled(base, along(u, horner(&self.terms, u), self.rest))
     }
 
     /// How far a jump takes neighbours apart in units of `u`, squared. The slope of the first two terms will do.
     #[inline(always)]
-    fn growth(&self, u: [f32; 2]) -> f32 {
+    pub(crate) fn growth(&self, u: [f32; 2]) -> f32 {
         let slope = along(u, self.terms[1].map(|part| 2.0 * part), self.terms[0]);
         norm_sq(slope[0], slope[1])
     }
 
     /// The series' slope.
     #[inline(always)]
-    fn slope(&self, u: [f32; 2]) -> [f32; 2] {
+    pub(crate) fn slope(&self, u: [f32; 2]) -> [f32; 2] {
         let terms: [_; JUMP_TERMS] = std::array::from_fn(|j| self.terms[j].map(|part| (j + 1) as f32 * part));
         horner(&terms, u)
     }
@@ -882,64 +1118,75 @@ impl Cell {
 
 /// `c0 + u·c1`
 #[inline(always)]
-fn along(u: [f32; 2], c1: [f32; 2], c0: [f32; 2]) -> [f32; 2] {
+pub(crate) fn along(u: [f32; 2], c1: [f32; 2], c0: [f32; 2]) -> [f32; 2] {
     [
         flush(fma(u[0], c1[0], fma(-u[1], c1[1], c0[0]))),
         flush(fma(u[0], c1[1], fma(u[1], c1[0], c0[1]))),
     ]
 }
 
+/// A pixel's `c` from the table's, for its `d0·2^k0` from the reference.
+#[inline(always)]
+pub(crate) fn off_of((d0, k0): ([f32; 2], i32), offset: [f32; 2]) -> [f32; 2] {
+    [0, 1].map(|part| flush(fma(S, scale_by(d0[part], k0 - PINNED), offset[part])))
+}
+
 /// The point `z + tail + S·w`.
 #[inline(always)]
-fn split_near(z: [f32; 2], tail: [f32; 2], w: [f32; 2]) -> Split {
-    let whole = z.map(|part| (part * (1.0 / WIDTH)).floor() + 0.5);
-    let off = [0, 1].map(|part| fma(-whole[part], WIDTH, z[part]));
-    settled(
-        whole.map(|part| part * WIDTH),
+fn split_near(layout: &Layout, z: [f32; 2], tail: [f32; 2], w: [f32; 2]) -> Split {
+    let width = power(layout.width);
+    let whole = z.map(|part| (part * power(-layout.width)).floor() + 0.5);
+    let off = [0, 1].map(|part| fma(-whole[part], width, z[part]));
+    layout.settled(
+        whole.map(|part| part * width),
         [0, 1].map(|part| flush(fma(S, w[part], off[part] + tail[part]))),
     )
 }
 
-/// The same point with the base of its own cell. Next to zero that is zero, which leaves the rest all its bits.
-///
-/// The rest has to be the result of an fma, or the shader compiler could regroup the sums.
+/// The cell around a point, if there is one. Next to zero that is a rung, by the size of its `square`.
 #[inline(always)]
-fn settled(base: [f32; 2], rest: [f32; 2]) -> Split {
-    let z = [0, 1].map(|part| base[part] + rest[part]);
-    if chebyshev(z[0], z[1]) < WIDTH {
-        return ([0.0; 2], z);
+pub(crate) fn index_of(layout: &Layout, base: [f32; 2], square: [f32; 2]) -> Option<usize> {
+    if base == [0.0; 2] {
+        let rung = WIDEST_RUNG - frexp_exponent(chebyshev(square[0], square[1]));
+        return Some(layout.large() + Some(rung.max(0) as usize).filter(|rung| *rung < RUNGS)?);
     }
-    let whole = z.map(|part| (part * (1.0 / WIDTH)).floor() + 0.5);
-    // By how many half cells the base moves.
-    let moved = [0, 1].map(|part| fma(base[part], 2.0 / WIDTH, -2.0 * whole[part]));
-    (
-        whole.map(|part| part * WIDTH),
-        [0, 1].map(|part| fma(moved[part], 0.5 * WIDTH, rest[part])),
-    )
+    let (level, index) = layout.index_of(base)?;
+    Some(match level < 0 {
+        true => index,
+        false => layout.large() + RUNGS + level as usize * layout.small() + index,
+    })
 }
 
-/// `z² + c`. What the bases alone give is exact.
+/// The least spread to land with this far from zero: a smaller cell holds a point more precisely, and next to zero
+/// anything will do.
 #[inline(always)]
-fn squared(([bx, by], [rx, ry]): Split, (c_base, c_rest): Split) -> Split {
-    let (bx2, by2) = (2.0 * bx, 2.0 * by);
-    let exact = [fma(bx, bx, fma(-by, by, c_base[0])), fma(bx2, by, c_base[1])];
-    let moved = [
-        flush(fma(bx2, rx, fma(-by2, ry, fma(rx - ry, rx + ry, c_rest[0])))),
-        flush(fma(bx2, ry, fma(by2, rx, fma(2.0 * rx, ry, c_rest[1])))),
-    ];
-    settled(exact, moved)
+pub(crate) fn least_spread(layout: &Layout, size: f32, landing: i32) -> i32 {
+    if size < power(layout.finest()) {
+        return i32::MIN;
+    }
+    landing + 2 * (layout.width_at(layout.level_of(size)) - PRECISE)
 }
+
+/// The width of the cells that [`Limits::landing`] is for.
+const PRECISE: i32 = -7;
 
 /// The square of a pixel's distance from its neighbours in the plane, as `mantissa·2^exponent`.
 #[derive(Clone, Copy)]
-struct Spread {
-    mantissa: f32,
-    exponent: i32,
+pub(crate) struct Spread {
+    pub mantissa: f32,
+    pub exponent: i32,
 }
 
 impl Spread {
+    pub(crate) fn of(exponent: i32) -> Self {
+        Self {
+            mantissa: 1.0,
+            exponent,
+        }
+    }
+
     #[inline(always)]
-    fn times(self, growth: f32) -> Self {
+    pub(crate) fn times(self, growth: f32) -> Self {
         let bits = (self.mantissa * growth).to_bits();
         Self {
             mantissa: f32::from_bits(bits & 0x007F_FFFF | 0x3F80_0000),
@@ -967,7 +1214,7 @@ mod tests {
     fn tables() -> &'static [Jumps] {
         static TABLES: OnceLock<Vec<Jumps>> = OnceLock::new();
         TABLES.get_or_init(|| {
-            let of = |radius| Jumps::build(&JumpKey::of([-0.7436439, 0.1318259], radius, BAILOUT).unwrap());
+            let of = |radius| Jumps::build(&JumpKey::of([-0.7436439, 0.1318259], radius, BAILOUT).unwrap(), None);
             [1e-5, 1e-8, 1e-20].map(of).into()
         })
     }
@@ -985,10 +1232,10 @@ mod tests {
     }
 
     /// A point as the loops hold it.
-    fn split(z: [f64; 2]) -> Split {
+    fn split(jumps: &Jumps, z: [f64; 2]) -> Split {
         let base = z.map(|part| part as f32);
         let rest = [0, 1].map(|part| (z[part] - base[part] as f64) as f32);
-        settled(base, rest)
+        jumps.key.layout().settled(base, rest)
     }
 
     fn whole((base, rest): Split) -> [f64; 2] {
@@ -1019,7 +1266,7 @@ mod tests {
         for jumps in tables() {
             let (mut jumped, mut longest) = (0, 0);
             for (z, off, c) in cases(jumps, 4000) {
-                let Some(place) = jumps.cell(split(z), off, true) else {
+                let Some(place) = jumps.cell(split(jumps, z), off, true) else {
                     continue;
                 };
                 if place.cell.head & ESCAPES != 0 {
@@ -1030,7 +1277,7 @@ mod tests {
                 // What the shift leaves out is in units of the cell, so it grows with the jump.
                 let slope = place.cell.slope(place.u).map(|part| part as f64);
                 let allowed = 2.0 * TOLERANCE + (SHIFT_TOLERANCE + 1e-6) * size(slope);
-                let missed = apart(whole(place.cell.jump(place.u)), exact);
+                let missed = apart(whole(place.cell.jump(jumps.key.layout(), place.u)), exact);
                 assert!(missed <= allowed, "{z:?} by {steps}: {missed:e} of {allowed:e}");
 
                 let across = cmul(slope, place.across.map(|part| part as f64));
@@ -1057,7 +1304,7 @@ mod tests {
             let mut escaped = 0;
             for (z, off, c) in cases(jumps, 4000) {
                 let Some(place) = jumps
-                    .cell(split(z), off, true)
+                    .cell(split(jumps, z), off, true)
                     .filter(|place| place.cell.head & ESCAPES != 0)
                 else {
                     continue;
@@ -1078,11 +1325,30 @@ mod tests {
         }
     }
 
+    /// Where the squares of cells meet, and on the borders between cells.
+    #[test]
+    fn points_on_an_edge_jump_as_well_as_others() {
+        for jumps in tables() {
+            for edge in (1..=12).flat_map(|k| [pow2(-k), -pow2(-k)]) {
+                for other in [0.0, 0.3 * edge, -0.7 * edge, edge] {
+                    for z in [[edge, other], [other, edge]] {
+                        let Some((steps, landed, _)) = jumps.landing(z, [0.0; 2]) else {
+                            continue;
+                        };
+                        let (exact, by_z, _) = iterated(z, jumps.key.c, steps);
+                        let missed = apart(landed, exact);
+                        assert!(missed <= 1e-6 * size(by_z).max(1.0), "{z:?} by {steps}: {missed:e}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn opposite_points_go_the_same_way() {
         for jumps in tables() {
             for (z, off, _) in cases(jumps, 1000) {
-                let [there, back] = [z, z.map(|part| -part)].map(|z| jumps.cell(split(z), off, false));
+                let [there, back] = [z, z.map(|part| -part)].map(|z| jumps.cell(split(jumps, z), off, false));
                 let (Some(there), Some(back)) = (there, back) else {
                     continue;
                 };
@@ -1098,12 +1364,15 @@ mod tests {
     fn every_point_that_stays_has_a_cell() {
         for jumps in tables() {
             for (z, off, _) in cases(jumps, 4000) {
-                assert!(size(z) > 2.0 || jumps.cell(split(z), off, false).is_some(), "{z:?}");
+                assert!(
+                    size(z) > 2.0 || jumps.cell(split(jumps, z), off, false).is_some(),
+                    "{z:?}"
+                );
             }
         }
         // The orbit of c = -2 stays at 2, where the filled Julia set ends.
-        let tip = Jumps::build(&JumpKey::of([-2.0, 0.0], 1e-20, BAILOUT).unwrap());
-        assert!(tip.cell(split([2.0, 0.0]), [0.0; 2], false).is_some());
+        let tip = Jumps::build(&JumpKey::of([-2.0, 0.0], 1e-20, BAILOUT).unwrap(), None);
+        assert!(tip.cell(split(&tip, [2.0, 0.0]), [0.0; 2], false).is_some());
     }
 
     #[test]

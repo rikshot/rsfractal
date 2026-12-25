@@ -6,8 +6,10 @@ use dashu::float::FBig;
 use crate::cancel::{CANCEL_STEPS, Cancel, Cancelled, check};
 use crate::fixed::HpComplex;
 use crate::float::{chebyshev, cmul_flushed, exponent_f64, flush, fma, frexp_exponent, ldexp, norm_sq, pow2, scale_of};
+use crate::jumps::End;
 use crate::kept::unless_taken;
 use crate::la::{Climb, LaOptions, LaTable, Linear, MIN_ROW, row_factor, size_of};
+use crate::ladder::Ladder;
 use crate::series::{Grid, Head, HeadStarts, Loops, Precise, Start, Starts};
 use crate::shading::Track;
 use crate::stripes::{Stripe, StripeSetup, StripeTable};
@@ -51,6 +53,22 @@ pub fn split_pair([re, im]: [f64; 2]) -> OrbitValue {
     [re_m, re_e, im_m, im_e]
 }
 
+pub(crate) type Smallest = Vec<(usize, [f64; 2])>;
+
+/// Smaller values than this go to [`ReferenceOrbit::smallest`].
+pub(crate) const SMALL: f32 = 1.0 / (1u128 << 90) as f32;
+
+/// An orbit as it is computed: the values, their tails, and the smallest ones.
+type Stored = (Vec<OrbitValue>, Vec<[f32; 2]>, Smallest);
+
+fn store((values, tails, smallest): &mut Stored, z: [f64; 2]) {
+    if z[0].abs().max(z[1].abs()) < SMALL as f64 && z != [0.0; 2] {
+        smallest.push((values.len(), z));
+    }
+    values.push(split_pair(z));
+    tails.push(z.map(tail));
+}
+
 /// What `v` loses as an f32.
 fn tail(v: f64) -> f32 {
     flush((v - v as f32 as f64) as f32)
@@ -68,6 +86,11 @@ pub fn unsplit(v: OrbitValue) -> [f64; 2] {
     [whole(v[0], v[1]), whole(v[2], v[3])]
 }
 
+/// The radius and the pixel, and the ladder if there is one.
+type LadderFor = ([i32; 2], Option<Arc<Ladder>>);
+
+const KEPT_LADDERS: usize = 8;
+
 #[derive(Clone, Debug)]
 pub struct ReferenceOrbit {
     pub(crate) center: CBig,
@@ -77,6 +100,8 @@ pub struct ReferenceOrbit {
     pub reference: Arc<Vec<[f32; 2]>>,
     /// What rounding the orbit to f32 left out.
     pub tails: Arc<Vec<[f32; 2]>>,
+    /// The values so small that their tails would be below f32's range, by index: near-returns, beside deep minibrots.
+    smallest: Arc<Smallest>,
     pub(crate) bailout: f32,
     pub(crate) computed_max_iterations: usize,
     /// How fast the orbit settles onto an attracting cycle, in bits per iteration; `None` if it wasn't seen to.
@@ -89,6 +114,7 @@ pub struct ReferenceOrbit {
     /// The view jumps, so the table was dropped.
     pub(crate) jumps_instead: bool,
     starts: Arc<HeadStarts>,
+    ladders: Arc<Mutex<Vec<LadderFor>>>,
     stripes: Arc<Mutex<Option<StripesOf>>>,
     ended: Ended,
 }
@@ -131,31 +157,28 @@ impl Running {
     /// Extends the orbit until it ends or has `max_iterations`. Returns how it ended and `settling`.
     fn run(
         mut self,
-        (values, tails): (&mut Vec<OrbitValue>, &mut Vec<[f32; 2]>),
+        stored: &mut Stored,
         max_iterations: usize,
         cancel: Option<&Cancel>,
     ) -> Result<(Ended, Option<f64>), Cancelled> {
-        for i in values.len()..max_iterations {
+        for i in stored.0.len()..max_iterations {
             if i % CANCEL_STEPS == 0 {
                 check(cancel)?;
             }
-            values.push(split_pair(self.parts));
-            tails.push(self.parts.map(tail));
+            store(stored, self.parts);
 
             self.z.square_add(&self.c);
             self.parts = self.z.to_f64_parts();
 
             if escaped(norm_sqr_f64(self.parts), self.bailout) {
-                values.push(split_pair(self.parts));
-                tails.push(self.parts.map(tail));
+                store(stored, self.parts);
                 return Ok((Ended::Escaped, self.settling));
             }
             self.settling = self.settling.or_else(|| self.watch.step(self.parts));
             // `z` is `Z_{i+1}`, which is not stored yet.
             if let Some(period) = self.recurrence.period(i + 1, &self.z) {
-                let settling = self.settling.or_else(|| attracting(values, period));
-                repeat_cycle(values, period, max_iterations);
-                repeat_cycle(tails, period, max_iterations);
+                let settling = self.settling.or_else(|| attracting(&stored.0, period));
+                repeat_stored(stored, period, max_iterations);
                 return Ok((Ended::Cycled(period), settling));
             }
         }
@@ -167,7 +190,7 @@ impl Running {
 impl ReferenceOrbit {
     fn of(
         center: &CBig,
-        (values, tails): (Vec<OrbitValue>, Vec<[f32; 2]>),
+        (values, tails, smallest): Stored,
         bailout: f32,
         (ended, settling): (Ended, Option<f64>),
         computed_max_iterations: usize,
@@ -177,6 +200,7 @@ impl ReferenceOrbit {
             reference: Arc::new(values.iter().map(reference_value).collect()),
             values: Arc::new(values),
             tails: Arc::new(tails),
+            smallest: Arc::new(smallest),
             bailout,
             computed_max_iterations,
             settling,
@@ -186,6 +210,7 @@ impl ReferenceOrbit {
             rows_pay: false,
             jumps_instead: false,
             starts: Arc::default(),
+            ladders: Arc::default(),
             stripes: Arc::default(),
             ended,
         }
@@ -267,10 +292,9 @@ impl ReferenceOrbit {
                 });
             }
             Ended::Cycled(period) => {
-                let (mut values, mut tails) = (self.values.to_vec(), self.tails.to_vec());
-                repeat_cycle(&mut values, *period, max_iterations);
-                repeat_cycle(&mut tails, *period, max_iterations);
-                ((values, tails), (Ended::Cycled(*period), self.settling))
+                let mut stored = self.stored();
+                repeat_stored(&mut stored, *period, max_iterations);
+                (stored, (Ended::Cycled(*period), self.settling))
             }
             Ended::Ran(running) => {
                 // One extra, because the orbit may escape at the next step.
@@ -279,10 +303,11 @@ impl ReferenceOrbit {
                 values.extend_from_slice(&self.values);
                 let mut tails = Vec::with_capacity(values.capacity());
                 tails.extend_from_slice(&self.tails);
-                let end = Running::clone(running).run((&mut values, &mut tails), max_iterations, cancel)?;
-                values.shrink_to_fit();
-                tails.shrink_to_fit();
-                ((values, tails), end)
+                let mut stored = (values, tails, self.smallest.to_vec());
+                let end = Running::clone(running).run(&mut stored, max_iterations, cancel)?;
+                stored.0.shrink_to_fit();
+                stored.1.shrink_to_fit();
+                (stored, end)
             }
         };
         Ok(Self::of(&self.center, orbit, self.bailout, end, max_iterations))
@@ -300,11 +325,40 @@ impl ReferenceOrbit {
         Precise {
             values: &self.values,
             tails: &self.tails,
+            smallest: &self.smallest,
         }
     }
 
+    /// `Z_m` to 48 bits.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn precise_value(&self, m: usize) -> [f64; 2] {
+        self.precise().at(m)
+    }
+
+    fn stored(&self) -> Stored {
+        (self.values.to_vec(), self.tails.to_vec(), self.smallest.to_vec())
+    }
+
+    /// The [`Ladder`] for a view of this radius, whose pixels are `pixel` apart.
+    pub(crate) fn ladder(&self, radius: f64, pixel: f64) -> Option<Arc<Ladder>> {
+        let key = [radius, pixel].map(|v| exponent_f64(v.max(f64::MIN_POSITIVE)));
+        let kept = unless_taken(&self.ladders).map_or_else(Vec::new, |kept| kept.clone());
+        if let Some((_, ladder)) = kept.iter().find(|(of, _)| *of == key) {
+            return ladder.clone();
+        }
+        let ladders = kept.iter().filter_map(|(_, ladder)| ladder.as_ref());
+        let ladder = Ladder::build(self.precise(), pow2(key[0] + 1), pow2(key[1]), ladders);
+        if let Some(mut kept) = unless_taken(&self.ladders) {
+            if kept.len() >= KEPT_LADDERS {
+                kept.remove(0);
+            }
+            kept.push((key, ladder.clone()));
+        }
+        ladder
+    }
+
     /// The head start of each tile of a view.
-    pub(crate) fn starts(&self, grid: &Grid, max_iterations: usize, loops: Loops) -> Option<Arc<Starts>> {
+    pub(crate) fn starts(&self, grid: &Grid, max_iterations: usize, loops: (Loops, bool)) -> Option<Arc<Starts>> {
         let values = self.precise();
         self.starts.tiles(values, self.bailout, grid, max_iterations, loops)
     }
@@ -1225,6 +1279,18 @@ fn attracting(values: &[OrbitValue], period: usize) -> Option<f64> {
     (log_multiplier < 0.0).then_some(-log_multiplier / period as f64)
 }
 
+fn repeat_stored((values, tails, smallest): &mut Stored, period: usize, length: usize) {
+    let first = values.len() - period.min(values.len());
+    let within = smallest.partition_point(|(index, _)| *index < first);
+    let cycle = smallest[within..].to_vec();
+    for turn in 1..=length.saturating_sub(first) / period.max(1) {
+        let later = cycle.iter().map(|(index, z)| (index + turn * period, *z));
+        smallest.extend(later.filter(|(index, _)| *index < length));
+    }
+    repeat_cycle(values, period, length);
+    repeat_cycle(tails, period, length);
+}
+
 fn repeat_cycle<T: Copy>(values: &mut Vec<T>, period: usize, length: usize) {
     values.reserve_exact(length.saturating_sub(values.len()));
     let start = values.len() - period;
@@ -1280,19 +1346,13 @@ pub(crate) fn compute_orbit(
     bailout: f32,
     cancel: Option<&Cancel>,
 ) -> Result<ReferenceOrbit, Cancelled> {
-    let mut values = Vec::with_capacity(max_iterations.saturating_add(1).min(RESERVED));
-    let mut tails = Vec::with_capacity(values.capacity());
+    let reserved = max_iterations.saturating_add(1).min(RESERVED);
+    let mut stored = (Vec::with_capacity(reserved), Vec::with_capacity(reserved), Vec::new());
     let running = Running::new(HpComplex::new(center, bailout), bailout);
-    let end = running.run((&mut values, &mut tails), max_iterations, cancel)?;
-    values.shrink_to_fit();
-    tails.shrink_to_fit();
-    Ok(ReferenceOrbit::of(
-        center,
-        (values, tails),
-        bailout,
-        end,
-        max_iterations,
-    ))
+    let end = running.run(&mut stored, max_iterations, cancel)?;
+    stored.0.shrink_to_fit();
+    stored.1.shrink_to_fit();
+    Ok(ReferenceOrbit::of(center, stored, bailout, end, max_iterations))
 }
 
 /// One pass of the loop, before any rebase. The pairs are values and exponents: `(w, k)` for `before` and `after`, and
@@ -1508,20 +1568,25 @@ pub(crate) fn iterate_carrying<T: Tally, D: Track, S: Stripe, L: Linear>(
     if orbit_len < 2 {
         return (0.0, max_iterations);
     }
-    if let Some(head) = start.filter(|_| !S::ON)
+    if let Some(head) = start
         && let Some(jumping) = head.jumping
-        && let Some(found) = jumping.jumps.run(
-            (reference, &orbit.tails),
-            head,
-            jumping,
-            (d, scale_exponent),
-            max_iterations,
-            bailout,
-            tally,
-            dz,
-        )
     {
-        return found;
+        let (jumps, place) = (jumping.jumps, (d, scale_exponent));
+        let orbit = (reference, &orbit.tails[..]);
+        if S::ON {
+            let (mut slope, mut sums) = (*dz, *stripes);
+            let carried = (&mut slope, &mut sums);
+            let budget = (max_iterations, bailout);
+            if let Some(found) = jumps.run_striped(orbit, head, jumping, place, budget, tally, carried) {
+                (*dz, *stripes) = (slope, sums);
+                return found;
+            }
+        } else {
+            let budget = (max_iterations, bailout, usize::MAX);
+            if let Some(End::Done(size, n)) = jumps.run(orbit, head, jumping, place, budget, tally, dz) {
+                return (size, n);
+            }
+        }
     }
 
     // `d` is always recomputed from `d0`: rescaled in place, it could underflow and never recover.
@@ -1774,7 +1839,7 @@ pub(crate) fn iterate_carrying<T: Tally, D: Track, S: Stripe, L: Linear>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{RABBIT, Random, SEAHORSE, TableBits, bits, ready, same_orbit, table_bits};
+    use crate::testing::{RABBIT, Random, SEAHORSE, TableBits, bits, same_orbit, table_bits, tabled};
 
     fn iterate_perturbation(
         orbit: &ReferenceOrbit,
@@ -2816,7 +2881,7 @@ mod tests {
     /// drawn inside the set.
     #[test]
     fn a_long_run_rebases_no_pixel_beside_a_deep_minibrot_onto_zero() {
-        let m = ready("minibrot60", 320, 180);
+        let m = tabled("minibrot60", 320, 180);
         let orbit = m.active_orbit().expect("drawn by perturbation").clone();
         let exact = orbit.without_bla();
         let basis = m.perturbation_basis();
@@ -2978,12 +3043,12 @@ mod tests {
     }
 
     fn synthetic(values: &[[f64; 2]], max_delta: f64) -> ReferenceOrbit {
-        let tails = values.iter().map(|&v| v.map(tail)).collect();
-        let values: Vec<OrbitValue> = values.iter().map(|&v| split_pair(v)).collect();
+        let mut stored = Stored::default();
+        values.iter().for_each(|z| store(&mut stored, *z));
         let budget = values.len();
         ReferenceOrbit::of(
             &complex_from_f64(0.0, 0.0, 64),
-            (values, tails),
+            stored,
             4.0,
             (Ended::Cycled(budget), None),
             budget,
@@ -3156,10 +3221,10 @@ mod tests {
         let Ended::Ran(running) = &short.ended else {
             panic!("the orbit crawls on past its budget")
         };
-        let (mut values, mut tails) = (short.values.to_vec(), short.tails.to_vec());
-        let run = Running::clone(running).run((&mut values, &mut tails), budget, Some(&cancel));
+        let mut stored = short.stored();
+        let run = Running::clone(running).run(&mut stored, budget, Some(&cancel));
         assert!(run.is_err());
-        assert_eq!((values.len(), tails.len()), (2 * CANCEL_STEPS, 2 * CANCEL_STEPS));
+        assert_eq!((stored.0.len(), stored.1.len()), (2 * CANCEL_STEPS, 2 * CANCEL_STEPS));
     }
 
     #[test]

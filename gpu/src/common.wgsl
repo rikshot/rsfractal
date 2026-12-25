@@ -152,6 +152,11 @@ fn dz_normalise(d: Dzdc) -> Dzdc {
     return d;
 }
 
+// The slope v * 2^e.
+fn dz_from(v: vec2f, e: i32) -> Dzdc {
+    return dz_normalise(Dzdc(v, e, dz_unit(e)));
+}
+
 // dz/dc <- 2z * dz/dc + 1, for t = 2z. The caller normalises at least every four steps.
 fn dz_advance(d: Dzdc, t: vec2f) -> Dzdc {
     let v = vec2f(fma(t.x, d.v.x, fma(-t.y, d.v.y, d.one)), fma(t.x, d.v.y, t.y * d.v.x));

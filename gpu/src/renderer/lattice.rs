@@ -426,7 +426,7 @@ impl MandelbrotRenderer {
             .chain(nearest(&rows, moving.kind.size.1))
             .collect();
         queue.write_buffer(&lattice.lines_from, 0, bytemuck::cast_slice(&from));
-        queue.write_buffer(&self.lines, 0, bytemuck::cast_slice(&at));
+        self.write_lines(queue, &at);
         queue.write_buffer(&lattice.screen, 0, bytemuck::cast_slice(&screen));
         lattice.frames = lattice.frames.wrapping_add(1);
         let params = Carry {

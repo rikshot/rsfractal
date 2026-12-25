@@ -282,21 +282,41 @@ to detect.
   stops being exact to f32's rounding. At 1e-160 that leaves about 700 of 33,000
   iterations per pixel. Against the ground truth it is as accurate as taking
   every step. Shallow views less than 1/64 wide get one too, which also spares
-  them most of the error of rounding `c` to f32. Not with stripes on, which need
-  every iteration.
+  them most of the error of rounding `c` to f32. With stripes on, which need
+  every iteration, only if the view jumps.
 - **Jumps.** Once its pixels have drifted apart, a deep view iterates one map,
   `z² + c`, for all of them: their `c` hardly differ. So a table over the z-plane
-  (`mandelbrot/src/jumps.rs`) holds, for each of its 528 x 264 cells, the longest
-  run of steps that a series of 8 terms can stand for, and a pixel jumps from cell
-  to cell, typically 3 to 10 times. Cells whose points all escape hold the escape
-  itself. In wider views, from a zoom of about 7e-5 on, each cell also says how far
+  (`mandelbrot/src/jumps.rs`) holds, for each of its cells, the longest run of
+  steps that a series of 8 terms can stand for, and a pixel jumps from cell to
+  cell, typically 3 to 10 times. Squaring moves points apart by less the closer
+  they are to zero, so the cells get smaller there (`mandelbrot/src/cells.rs`),
+  and the table still fits the GPU's cache. Cells whose points all escape hold the
+  escape itself. In wider views, from a zoom of about 7e-5 on, each cell also says how far
   to move a pixel for its own `c`, to third order. A pixel jumps only while its
   neighbours are far enough away for f32 to tell them apart, and follows the
   reference otherwise. A sample of the pixels decides whether a view jumps, also in
-  place of the tables below: beside a deep minibrot, pixels stay too close together.
-  A table takes 20 to 70 ms to make, on threads of its own, and serves until the
+  place of the tables below.
+  A table takes 15 to 55 ms to make, on threads of its own, and serves until the
   zoom has halved a few times, or for good below about 1e-13. Against f64 the
   jumps are more accurate than the steps they replace, as they round less often.
+- **Minibrots.** Near one, a pixel comes back close to zero once per period, and
+  neighbours stay too close together to jump. But a minibrot is a small copy of
+  the whole set, so its views are shallow views in other units
+  (`mandelbrot/src/ladder.rs`): one step there is a whole period here. The view
+  gets an inner view, which any of the loops can draw, and once a pixel has left
+  the minibrot it goes on with the jumps. This also works deep inside a minibrot,
+  and for a minibrot in a minibrot. The larger ones are slightly bent copies, so
+  their inner views iterate the real map from one return to the next, a polynomial
+  of degree 2 to 8 (`mandelbrot/src/returns.rs`). Where f32 is too coarse for it, pixels
+  follow the reference from return to return, or jump over dozens of returns at a
+  time with a table of their own. With 300 periods of budget this takes 4 to 20 ms
+  where the tables took 30 to 900, or up to 10 seconds, and it is more accurate.
+- **Stripes** need every step, but forget the old ones: only the last 200 or so
+  matter with the default memory. So a pixel jumps until it escapes, then once
+  more, to where those begin, and steps from there. If its tile starts to jump
+  later than that, it begins from an earlier start, found by following the
+  tile's pixels backwards (`mandelbrot/src/series.rs`). Minibrots with stripes still use the tables
+  below.
 - **The BLA table** (bivariate linear approximation) holds, for runs of 2, 4,
   8 and more of the reference's iterations, the linear map that carries a
   pixel's difference across the whole run, and the radius within which it
@@ -312,8 +332,9 @@ to detect.
   rows that start where the reference passes close to zero, which no run can
   cross. Beside a deep minibrot a row covers a whole period, or many, and a
   pixel there takes a sixth to an eighth of the passes. It is used, beside the
-  BLA table, where the same sample finds that it at least halves the passes,
-  and never with stripes on.
+  BLA table, where the same sample finds that it at least halves the passes, and
+  never with stripes on. Beside most minibrots an inner view is used instead of
+  both tables, except with stripes, which need the BLA table.
 - **Inside the set** a pixel never escapes, and costs the whole budget unless
   it is caught. A shallow one is recognised in the main cardioid or the
   period-2 bulb, or stops when its orbit closes an exact cycle. At depth, a
@@ -321,7 +342,17 @@ to detect.
   from its cycle rather than run to the budget in high precision; and around a
   reference proven to settle onto an attracting cycle, each pixel is watched
   for the same steady contraction, which lets a pixel inside stop long before
-  the budget. Fast quality traces the regions at the cap and fills them.
+  the budget. The inner view of a bent minibrot has two more tests. A pixel never
+  escapes once a small disc around an earlier point of its orbit maps into itself.
+  And a point is inside where the multiplier of its cycle is below one. Each tile
+  gets that multiplier as a series, so most pixels inside aren't iterated at all
+  (`mandelbrot/src/black.rs`). Fast quality traces the regions at the cap and fills
+  them.
+- **On the CPU** each core iterates 24 pixels of a shallow view side by side
+  (`mandelbrot/src/lanes.rs`), and jumps with 8 of a deep one
+  (`mandelbrot/src/jump_lanes.rs`), as one pixel alone leaves it waiting for each
+  step's result. Fast does this too, and traces only the pixels that take far
+  longer than most. Shading, stripes and views with a table go pixel by pixel.
 - **The iteration budget** is the panel's, up to 2²² (4,194,304). The benchmark
   flight sizes its own every frame: it follows the derivative `dZ/dc` along the
   reference until a step of an eighth of a pixel would escape, past which every
