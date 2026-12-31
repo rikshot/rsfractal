@@ -17,7 +17,7 @@ use rsfractal_mandelbrot::mandelbrot::{
     srgb_encode_table,
 };
 use rsfractal_mandelbrot::perturbation::{BlaTable, OrbitValue, PINNED_BAILOUT, ReferenceOrbit, fixed_scale};
-use rsfractal_mandelbrot::returns::{MOST, Map, Places, WORDS_ACROSS};
+use rsfractal_mandelbrot::returns::{Map, Places, WORDS_ACROSS};
 use rsfractal_mandelbrot::series::{Starts, TERMS, TILE};
 use rsfractal_mandelbrot::shading::ShadingParams;
 use rsfractal_mandelbrot::stripes::{STRIPE_RUNS, STRIPE_TERMS, StripeTable};
@@ -621,7 +621,9 @@ impl Variant {
         let bent = [Returns::Alone, Returns::Near { jumping: None }]
             .into_iter()
             .chain(jumping)
-            .flat_map(|kind| (2..=MOST as u8).map(move |degree| Loop::Returning { degree, kind }));
+            .flat_map(|kind| {
+                (2..=rsfractal_mandelbrot::returns::MOST as u8).map(move |degree| Loop::Returning { degree, kind })
+            });
         let within = within.into_iter().chain(bent);
         let within = within.flat_map(move |path| [false, true].map(|listed| nested(path, true, true, listed)));
         let by_minibrots = outside.chain(within);

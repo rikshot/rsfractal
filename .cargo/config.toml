@@ -1,12 +1,11 @@
-[build]
-rustc-wrapper = "sccache"
-
 [target.'cfg(not(target_arch = "wasm32"))']
 rustflags = "-C target-cpu=native"
 
 # No relaxed-simd: LLVM would use it unasked, and Safari and Firefox before 145 refuse the module.
 [target.wasm32-unknown-unknown]
 rustflags = [
+    # Atomics are only allowed with this.
+    "-Z", "unstable-target-features",
     "-C", "target-feature=+atomics,+bulk-memory,+extended-const,+multivalue,+mutable-globals,+nontrapping-fptoint,+reference-types,+sign-ext,+simd128,+tail-call",
     "-C", "link-arg=--shared-memory",
     "-C", "link-arg=--import-memory",

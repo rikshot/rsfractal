@@ -8,7 +8,7 @@ minify = "on_release"
 
 [tools]
 # Pinned, or trunk runs whichever version is installed.
-wasm_opt = "version_134"
+wasm_opt = "version_134.a"
 
 [watch]
 watch = ["../mandelbrot", "../gpu", "../viewer", "src", "index.html", "initializer.js", "coi-serviceworker.js"]
