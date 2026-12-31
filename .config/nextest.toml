@@ -1,5 +1,8 @@
 # Every test runs in its own process, so each GPU test gets a fresh device.
 
+[test-groups]
+browsers = { max-threads = 3 }
+
 [profile.default]
 slow-timeout = { period = "30s", terminate-after = 4 }
 fail-fast = false
@@ -8,6 +11,10 @@ fail-fast = false
 [[profile.default.overrides]]
 filter = "test(degenerate_uniforms_still_finish) | test(precompiled_pipelines_fill_in_and_draw_alike)"
 slow-timeout = { period = "60s", terminate-after = 6 }
+
+[[profile.default.overrides]]
+filter = "binary(browsers)"
+test-group = "browsers"
 
 # For `cargo cov`, whose counters make the tests many times slower.
 [profile.cov]

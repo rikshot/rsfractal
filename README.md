@@ -73,8 +73,7 @@ path.
 rustup toolchain install nightly --profile minimal --component rust-src --target wasm32-unknown-unknown
 trunk -C wasm serve --release              # http://127.0.0.1:8080, rebuilt on every change
 trunk -C wasm build --release              # into wasm/dist
-node tools/browser_check.mjs chrome        # opens the build in a browser and checks it
-node tools/browser_check.mjs firefox --window    # Firefox has a GPU only in a window
+cargo browsers                             # tests it in three browsers: see Tests
 cargo +nightly check -p rsfractal-wasm --target wasm32-unknown-unknown    # a quick check
 ```
 
@@ -406,9 +405,17 @@ cargo install --locked cargo-nextest cargo-llvm-cov
 cargo tests             # every crate's, the web app's logic natively too
 cargo cov               # coverage, a summary per file
 cargo cov --html        # a browsable report in target/llvm-cov/html
+cargo browsers          # the built web app in Chromium, Firefox and WebKit
 ```
 
-The toolchain file pulls in `llvm-tools`, which cargo-llvm-cov needs.
+The toolchain file pulls in `llvm-tools`, which cargo-llvm-cov needs. The
+browsers come from [playwright-rs](https://crates.io/crates/playwright-rs), whose
+command must be of the version in `Cargo.lock`:
+
+```sh
+cargo install --locked playwright-rs@0.22.0 --features cli
+playwright-rs install chromium firefox webkit
+```
 
 The GPU renderer's tests draw on a real one — headless, through wgpu, with no
 window — and need an adapter to run. The control panel is tested with
@@ -416,8 +423,8 @@ window — and need an adapter to run. The control panel is tested with
 accessibility tree, and so are the web page's frames, with threads standing in
 for its workers. What is left to be exercised by running the apps is their
 shells: the winit event loop in `gui/src/main.rs`, and the browser wiring in
-`wasm/src/page.rs` and `wasm/src/pool.js`, which `tools/browser_check.mjs` runs
-in Chrome or Firefox.
+`wasm/src/page.rs` and `wasm/src/pool.js`, which `cargo browsers` runs in real
+browsers. Run it before a push, which publishes the page.
 
 ## Regression renders
 

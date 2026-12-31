@@ -22,4 +22,5 @@ build-std = ["panic_abort", "std"]
 # These need cargo-nextest and cargo-llvm-cov.
 [alias]
 tests = "nextest run --workspace --exclude rsfractal-tools"
+browsers = "nextest run -p rsfractal-tools --test browsers"
 cov = "llvm-cov nextest --profile cov --workspace --exclude rsfractal-tools"

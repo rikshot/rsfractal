@@ -141,16 +141,25 @@ the run; since the limit is wall time, a timeout counts only if it repeats under
 
 ## The web app in a browser
 
-`node tools/browser_check.mjs chrome|firefox [--no-gpu] [--shots DIR] [--link '#re=...']`
-opens the built page (`trunk -C wasm build --release` first) in a headless
-browser on a temporary profile, so it touches no tab or login of yours. It opens
-a few links, waits for each picture to come to rest, then drives the page by the
-wheel, a drag, a double click and a key, checking that the address follows and
-that the console has no errors; in Chrome it then crashes the GPU's process,
-which the page has to outlive. `--no-gpu` hides WebGPU from the page, for its
-fallback to the CPU; `--shots` keeps the screenshots, and `--link '#re=...'`
-opens that link alone. `CHROME` and `FIREFOX` name other binaries than those in
-`/Applications`.
+`cargo browsers` runs `tools/tests/browsers.rs`, which opens the page in
+Playwright's Chromium, Firefox and WebKit (Safari's engine), on profiles of its
+own, so it touches no tab or login of yours. It first builds the page with trunk
+if its sources have changed. The README says how to install the browsers.
+
+In each browser, by GPU and by CPU, it opens a few links and waits for each
+picture to come to rest, then drives the page by the wheel, a drag, a double
+click and a key. The address has to follow, the console to show no errors, and
+the picture to be the one its address gives when opened afresh. In Chromium it
+also crashes the GPU's process, which the page has to outlive.
+
+- Firefox has a GPU only in a window, so one opens for a while. It needs a
+  screen of scale 2, such as a Mac's own.
+- The shaders are changed a little on every page, or macOS would take them from
+  its cache, and no test would see what a first visitor does.
+- The pictures are kept in `target/browsers`.
+- `RSFRACTAL_SITE=https://rsfractal.orkas.fi/ cargo browsers` tests the published
+  page instead.
+- `cargo browsers firefox` runs only the tests with that in their name.
 
 ## The benchmark flight
 

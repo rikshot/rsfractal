@@ -16,3 +16,7 @@ rsfractal-gpu = { workspace = true, features = ["testing"] }
 bytemuck.workspace = true
 rayon.workspace = true
 clap = { workspace = true, features = ["env"] }
+
+[dev-dependencies]
+playwright-rs = "*"
+tokio = { version = "*", features = ["macros", "rt-multi-thread", "time"] }
