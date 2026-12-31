@@ -21,3 +21,8 @@ watch = ["../mandelbrot", "../gpu", "../viewer", "src", "index.html", "initializ
 [[hooks]]
 stage = "post_build"
 command = "scripts/postprocess.sh"
+
+# Windows can't start a script, and its own `bash` is WSL's. Git's has gzip and brotli too.
+[hooks.windows]
+command = "git"
+command_arguments = ['-c', 'alias.postprocess=!cd "${GIT_PREFIX:-.}" && bash scripts/postprocess.sh', 'postprocess']

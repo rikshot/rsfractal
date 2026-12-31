@@ -1,1 +1,3 @@
 Cargo.lock -diff
+# Bash takes no CRLF.
+*.sh text eol=lf

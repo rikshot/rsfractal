@@ -67,7 +67,7 @@ wasm32 need `+atomics` and `-Z build-std`, which only nightly has, and
 `wasm/rust-toolchain` selects it inside `wasm/`. Trunk fetches wasm-bindgen
 and wasm-opt (pinned in `wasm/Trunk.toml`) itself; the release build's
 post-build hook also writes gzip and brotli copies, so it needs `brotli` on the
-path.
+path, or on Windows only Git, which brings its own.
 
 ```sh
 rustup toolchain install nightly --profile minimal --component rust-src --target wasm32-unknown-unknown
