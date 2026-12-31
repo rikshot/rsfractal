@@ -88,6 +88,9 @@ installs itself as a service worker and reloads the page once. Service workers
 run only on https or localhost and not in private windows; there the page says
 why it cannot start.
 
+Pushing `main` [builds the page](.github/workflows/deploy.yml) and copies it to
+<https://rsfractal.orkas.fi>. Nothing is tested on the way.
+
 ## The native viewer
 
 ```sh
