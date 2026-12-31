@@ -31,20 +31,6 @@ fn cell_at(word: u32) -> Cell {
     return Cell(bitcast<u32>(head.x), bitcast<u32>(head.y), head.zw, terms);
 }
 
-const STEP_BITS: u32 = 0x7ffu;
-const ESCAPES: u32 = 0x800u;
-const SCALE: u32 = 0xfffff000u;
-const WIDEST_RUNG: i32 = -8;
-
-const REBASED: i32 = 23;
-const PATIENCE: i32 = 4;
-
-const S: f32 = 5.9604644775390625e-8;
-const S_INVERSE: f32 = 16777216.0;
-const S_SQ: f32 = S * S;
-const LEAST_SQ: f32 = 5.551115123125783e-17;
-const LEAST_START_SQ: f32 = 2.220446049250313e-16;
-
 // The square of a pixel's distance from its neighbours in the plane, as mantissa * 2^exponent.
 struct Spread {
     mantissa: f32,
@@ -112,9 +98,6 @@ fn place_of(at: Split, off: vec2f) -> Place {
     let level = level_of(chebyshev(at.base));
     return place_on(Landing(at, level, at.base * pow2(1 - width_at(level))), off);
 }
-
-// The width of the cells that `params.landing` is for.
-const PRECISE: i32 = -7;
 
 // The least spread to land there with: a smaller cell holds a point more precisely, and next to
 // zero anything will do.

@@ -1,23 +1,19 @@
 use clap::Parser;
 use rayon::prelude::*;
-use rsfractal_mandelbrot::mandelbrot::{INSIDE, Mandelbrot, Mapping, NOT_ESCAPED, Rendering, pixel_centre};
+use rsfractal_mandelbrot::mandelbrot::{INSIDE, Mandelbrot, Mapping, Rendering};
 use rsfractal_mandelbrot::shading::Shading;
 use rsfractal_tools::png::{self, Difference};
-use rsfractal_tools::state::States;
-use rsfractal_tools::timing::{quantile, sorted};
-use rsfractal_tools::truth::{Escape, Truth, smooth};
+use rsfractal_tools::state::SizedStates;
+use rsfractal_tools::timing::{percent, quantile, sorted};
+use rsfractal_tools::truth::{Escape, Truth, escapes_of, smooth};
 
 /// Measures a Smooth CPU render against the truth, pixel by pixel: escape counts,
 /// smoothed counts and colours (in the budget mapping, without stripes or shading).
 ///
-/// Views drawn directly are also compared at the renderer's f32 `c`, to separate
-/// rounding in `c` from rounding in the loop.
+/// Views drawn directly are also compared with the truth at `c` rounded to f32.
 #[derive(Parser)]
 #[command(verbatim_doc_comment)]
 struct Args {
-    /// Render at this width, keeping the aspect ratio.
-    #[arg(long, value_name = "W")]
-    width: Option<usize>,
     /// Check the truth on N pixels by plain high-precision iteration.
     #[arg(long, value_name = "N", default_value_t = 0)]
     verify: usize,
@@ -25,33 +21,11 @@ struct Args {
     /// high precision.
     #[arg(long)]
     no_refine: bool,
-    /// Draw views by perturbation that would be drawn directly.
-    #[arg(long)]
-    perturb: bool,
     /// Write the truth, and a map with wrong iteration counts in white.
     #[arg(long, value_name = "DIR")]
     maps: Option<String>,
     #[command(flatten)]
-    states: States,
-}
-
-/// The direct path without fused multiply-adds, as a baseline.
-fn plain_direct(m: &Mandelbrot, index: usize) -> Escape {
-    let basis = m.view_basis();
-    let (x, y) = pixel_centre(index, m.width);
-    let c = [
-        x * basis.step_x[0] + y * basis.step_y[0] + basis.origin[0],
-        x * basis.step_x[1] + y * basis.step_y[1] + basis.origin[1],
-    ];
-    let (mut re, mut im) = (0.0f32, 0.0f32);
-    for n in 0..m.max_iterations {
-        let norm_sq = re * re + im * im;
-        if norm_sq > m.bailout {
-            return (norm_sq as f64, n);
-        }
-        (re, im) = (re * re - im * im + c[0], 2.0 * re * im + c[1]);
-    }
-    (0.0, m.max_iterations)
+    views: SizedStates,
 }
 
 /// Iterates the pixels where `render` disagrees in high precision, as f64 can be wrong there. Returns how many there
@@ -80,23 +54,17 @@ fn miscounted(a: &[Escape], b: &[Escape]) -> usize {
 }
 
 fn pct(n: usize, of: usize) -> String {
-    format!("{:7.3}%", 100.0 * n as f64 / of.max(1) as f64)
+    format!("{:7.3}%", percent(n, of))
 }
 
 fn main() {
     let options = Args::parse();
-    for (name, mut m) in options.states.load() {
+    for (name, mut m) in options.views.load() {
         m.rendering = Rendering::Smooth;
         m.mapping = Mapping::Budget;
         m.stripes.enabled = false;
         m.shading = Shading::default();
-        if let Some(width) = options.width {
-            m.set_resolution(width, (m.height * width / m.width).max(1));
-        }
         m.update_perturbation_state();
-        if options.perturb && !m.perturbation_active() {
-            m.perturb_about_centre();
-        }
         report(&name, &m, &options);
     }
 }
@@ -107,12 +75,7 @@ fn report(name: &str, m: &Mandelbrot, options: &Args) {
     let frame = m.escape_frame();
     let mut colours = vec![0u8; pixels * 4];
     m.colour_escapes(&frame, &mut colours);
-    let cpu: Vec<Escape> = (frame.escape.iter())
-        .map(|&[n, norm_sq]| match n {
-            NOT_ESCAPED => (0.0, max),
-            n => (f32::from_bits(norm_sq) as f64, n as usize),
-        })
-        .collect();
+    let cpu = escapes_of(&frame, max);
 
     let truth = Truth::new(m);
     let mut exact = truth.escapes(Truth::exact);
@@ -139,18 +102,10 @@ fn report(name: &str, m: &Mandelbrot, options: &Args) {
         );
     }
     if options.verify > 0 {
-        let checked = truth.verify(options.verify);
-        let (checks, truths): (Vec<Escape>, Vec<Escape>) = checked.into_iter().map(|(i, hp)| (hp, exact[i])).unzip();
-        let worst = checks
-            .iter()
-            .zip(&truths)
-            .filter(|(hp, t)| hp.1 < max && t.1 < max)
-            .map(|(&hp, &t)| (smooth(hp) - smooth(t)).abs())
-            .fold(0.0, f64::max);
+        let errors = truth.check(&exact, options.verify);
         println!(
-            "  truth vs plain high-precision iteration, {} pixels: {} iteration counts differ, worst |Δsmooth| {worst:.2e}",
-            checks.len(),
-            miscounted(&checks, &truths)
+            "  truth against high precision, {} pixels: {errors}  worst {:.1e}",
+            options.verify, errors.worst
         );
     }
 
@@ -190,17 +145,6 @@ fn report(name: &str, m: &Mandelbrot, options: &Args) {
             "  f32 c alone moves {} of escape counts; against the truth at the f32 c, iterations wrong: {}",
             pct(miscounted(at_c, &exact), pixels),
             pct(miscounted(&cpu, at_c), pixels),
-        );
-        let escaped: Vec<usize> = (0..pixels).filter(|&i| exact[i].1 < max).collect();
-        let plain = escaped
-            .par_iter()
-            .filter(|&&i| plain_direct(m, i).1 != exact[i].1)
-            .count();
-        let fused = escaped.iter().filter(|&&i| cpu[i].1 != exact[i].1).count();
-        println!(
-            "  escapes with the wrong count, fused loop {} vs plain f32 arithmetic {}",
-            pct(fused, escaped.len()),
-            pct(plain, escaped.len()),
         );
     }
 

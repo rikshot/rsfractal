@@ -5,12 +5,9 @@ version.workspace = true
 authors.workspace = true
 edition.workspace = true
 publish.workspace = true
-homepage.workspace = true
-repository.workspace = true
 license.workspace = true
 
 [dependencies]
-num-complex = "*"
 rayon.workspace = true
 colorgrad = "*"
 serde = { version = "*", features = ["derive"] }
@@ -23,10 +20,3 @@ bytemuck.workspace = true
 [features]
 # Test helpers for the crates that depend on this one.
 testing = []
-
-[dev-dependencies]
-divan = "*"
-
-[[bench]]
-name = "perturbation"
-harness = false

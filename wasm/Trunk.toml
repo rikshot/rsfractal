@@ -11,8 +11,9 @@ minify = "on_release"
 wasm_opt = "version_134.a"
 
 [watch]
-watch = ["../mandelbrot", "../gpu", "../viewer", "src", "index.html", "initializer.js", "coi-serviceworker.js"]
+watch = ["../mandelbrot", "../gpu", "../viewer", "src", "index.html", "initializer.js"]
 
+# Without these, a browser allows no WebAssembly threads.
 [serve.headers]
 "Cross-Origin-Opener-Policy" = "same-origin"
 "Cross-Origin-Embedder-Policy" = "require-corp"

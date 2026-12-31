@@ -2,6 +2,7 @@ use clap::Parser;
 use rsfractal_mandelbrot::mandelbrot::{INSIDE, Mandelbrot, Mapping, Rendering};
 use rsfractal_mandelbrot::stripes::Stripes;
 use rsfractal_tools::rng::Rng;
+use rsfractal_tools::timing::percent;
 
 /// Renders random views in Fast and Smooth on the CPU and counts the pixels that
 /// differ. Fast may only differ where it filled a pixel black.
@@ -16,7 +17,7 @@ struct Args {
     #[arg(default_value_t = 1)]
     seed: u64,
     /// Colour the views with stripes as well.
-    #[arg(long, env = "STRIPES", value_parser = clap::builder::FalseyValueParser::new())]
+    #[arg(long)]
     stripes: bool,
 }
 
@@ -91,7 +92,7 @@ fn main() {
             if m.shading.active() { " shaded" } else { "" },
             m.max_iterations,
             m.perturbation_active(),
-            100.0 * black as f64 / (width * height) as f64,
+            percent(black, width * height),
             100.0 * share,
             if miscoloured > 0 {
                 format!(", {miscoloured} not by filling")
@@ -107,7 +108,7 @@ fn main() {
     }
     println!(
         "{differing} of {total} pixels differ ({:.4}%), worst view {:.3}%",
-        100.0 * differing as f64 / total.max(1) as f64,
+        percent(differing, total),
         100.0 * worst
     );
     if worst > 0.005 || unfilled > 0 {

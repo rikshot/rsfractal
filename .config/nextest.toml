@@ -10,11 +10,13 @@ fail-fast = false
 # These compile every shader, which takes minutes on a busy machine if macOS hasn't kept them.
 [[profile.default.overrides]]
 filter = "test(degenerate_uniforms_still_finish) | test(precompiled_pipelines_fill_in_and_draw_alike)"
-slow-timeout = { period = "60s", terminate-after = 6 }
+slow-timeout = { period = "60s", terminate-after = 15 }
 
 [[profile.default.overrides]]
 filter = "binary(browsers)"
 test-group = "browsers"
+# The first one may have to build the page, while the others wait for it.
+slow-timeout = { period = "60s", terminate-after = 15 }
 
 # It counts frames, so nothing else may run.
 [[profile.default.overrides]]

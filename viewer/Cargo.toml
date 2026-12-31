@@ -4,8 +4,6 @@ version.workspace = true
 authors.workspace = true
 edition.workspace = true
 publish.workspace = true
-homepage.workspace = true
-repository.workspace = true
 license.workspace = true
 description = "The Mandelbrot viewer: its panel and its frames, for a window or a web page"
 

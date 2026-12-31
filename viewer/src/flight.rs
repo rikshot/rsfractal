@@ -1,5 +1,4 @@
-//! The benchmark zoom as a window flies it, on top of
-//! [`rsfractal_mandelbrot::flight`].
+//! The benchmark zoom, flown ahead of what is shown, on top of [`rsfractal_mandelbrot::flight`].
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -9,7 +8,7 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use rsfractal_mandelbrot::cancel::Cancel;
 use rsfractal_mandelbrot::flight;
 use rsfractal_mandelbrot::mandelbrot::Mandelbrot;
-use rsfractal_mandelbrot::series::KeptStarts;
+use rsfractal_mandelbrot::series::Starts;
 use web_time::Instant;
 
 use crate::work::Spawn;
@@ -17,23 +16,21 @@ use crate::work::Spawn;
 /// 1.5 s at 60 fps, enough to hide the search for a new reference.
 const AHEAD: usize = 90;
 
-/// Keeps the start time, as the library has no clock.
 pub(crate) struct Flight {
     pub(crate) started: Instant,
     /// As of the step on show, not the ones flown ahead.
     pub(crate) route: flight::Flight,
-    ahead: Option<Ahead>,
+    ahead: Ahead,
 }
 
 struct Step {
     route: flight::Flight,
     view: Mandelbrot,
-    starts: Option<KeptStarts>,
+    starts: Option<Arc<Starts>>,
     alive: bool,
 }
 
 impl Step {
-    /// Discard the result if `stop` was set meanwhile.
     fn fly(mut route: flight::Flight, mut view: Mandelbrot, stop: &Cancel) -> Self {
         let alive = route.advance_cancellable(&mut view, Some(stop)).unwrap_or(false);
         let starts = view.work_out_ahead();
@@ -70,12 +67,12 @@ struct Ahead {
 }
 
 impl Ahead {
-    fn new(window: &Mandelbrot) -> Self {
+    fn new() -> Self {
         Self {
             ready: VecDeque::new(),
             steps: channel().1,
             coming: 0,
-            size: Arc::new([window.width, window.height].map(AtomicUsize::new)),
+            size: Arc::default(),
             stop: Cancel::new(),
         }
     }
@@ -111,13 +108,11 @@ impl Ahead {
         spawn(Box::new(move || {
             for _ in 0..count {
                 let [width, height] = [&window[0], &window[1]].map(|side| side.load(Ordering::Relaxed));
-                if (view.width, view.height) != (width, height) {
-                    view.set_resolution(width, height);
-                }
+                view.set_resolution(width, height);
                 let step = Step::fly(route, view, &stop);
                 (route, view) = (step.route.clone(), step.view.clone());
                 let alive = step.alive;
-                if sender.send(step).is_err() || !alive || stop.is_cancelled() {
+                if sender.send(step).is_err() || !alive {
                     return;
                 }
             }
@@ -136,22 +131,14 @@ impl Flight {
         Self {
             started: Instant::now(),
             route: flight::Flight::new(),
-            ahead: None,
+            ahead: Ahead::new(),
         }
     }
 
-    /// Shows the next step, once it is flown. False once the flight has ended.
-    pub(crate) fn advance(&mut self, spawn: Spawn, window: &mut Mandelbrot) -> bool {
-        self.next(spawn, window, true).unwrap_or(false)
-    }
-
-    /// As [`Self::advance`], but returns `None` instead of waiting.
-    pub(crate) fn try_advance(&mut self, spawn: Spawn, window: &mut Mandelbrot) -> Option<bool> {
-        self.next(spawn, window, false)
-    }
-
-    fn next(&mut self, spawn: Spawn, window: &mut Mandelbrot, wait: bool) -> Option<bool> {
-        let ahead = self.ahead.get_or_insert_with(|| Ahead::new(window));
+    /// Shows the next step. If it isn't flown yet, waits for it if `wait`, else changes nothing. False once the
+    /// flight has ended.
+    pub(crate) fn advance(&mut self, spawn: Spawn, window: &mut Mandelbrot, wait: bool) -> bool {
+        let ahead = &mut self.ahead;
         for (side, now) in ahead.size.iter().zip([window.width, window.height]) {
             side.store(now, Ordering::Relaxed);
         }
@@ -164,11 +151,11 @@ impl Flight {
             }
         }
         let Some(step) = ahead.ready.pop_front() else {
-            return lost.then_some(false);
+            return !lost;
         };
         step.lead(window);
         self.route = step.route;
-        Some(step.alive)
+        step.alive
     }
 
     /// One step from the end: at the deepest zoom, outside the set.
@@ -181,9 +168,8 @@ impl Flight {
         view.position = Vector::new(0.5, 0.5);
         view.set_zoom(MIN_ZOOM);
         Self {
-            started: Instant::now(),
             route: flight::Flight::from_view(view),
-            ahead: None,
+            ..Self::new()
         }
     }
 }
@@ -198,21 +184,21 @@ mod tests {
         let mut window = Mandelbrot::default();
         window.set_resolution(96, 64);
         let mut flight = Flight::new();
-        assert_eq!(flight.try_advance(std::mem::forget, &mut window), None);
+        assert!(flight.advance(std::mem::forget, &mut window, false) && flight.route.frames() == 0);
         let mut lost = Flight::new();
-        lost.try_advance(drop, &mut window);
-        assert_eq!(lost.try_advance(drop, &mut window), Some(false), "a panicked thread's");
+        lost.advance(drop, &mut window, false);
+        assert!(!lost.advance(drop, &mut window, false), "a panicked thread's");
 
         let (mut flight, mut frames) = (Flight::new(), 0);
         while frames < 2 * AHEAD as u64 {
-            match flight.try_advance(work::thread, &mut window) {
-                Some(alive) => {
-                    frames += 1;
-                    assert!(alive && flight.route.frames() == frames);
-                    assert!(flight.ahead.as_ref().unwrap().ready.len() <= AHEAD);
-                }
-                None => std::thread::yield_now(),
+            assert!(flight.advance(work::thread, &mut window, false));
+            let flown = flight.route.frames();
+            assert!(flown == frames || flown == frames + 1);
+            assert!(flight.ahead.ready.len() <= AHEAD);
+            if flown == frames {
+                std::thread::yield_now();
             }
+            frames = flown;
         }
     }
 
@@ -228,7 +214,7 @@ mod tests {
                 shown.set_resolution(64, 96);
                 led.set_resolution(64, 96);
             }
-            assert!(flight.advance(work::thread, &mut shown) && route.advance(&mut led));
+            assert!(flight.advance(work::thread, &mut shown, true) && route.advance(&mut led));
             shown.update_perturbation_state();
             led.update_perturbation_state();
             assert_eq!(flight.route.frames(), frame);
@@ -246,7 +232,7 @@ mod tests {
             perturbed += shown.perturbation_active() as usize;
         }
         assert!(perturbed > 60, "{perturbed}");
-        let stop = flight.ahead.as_ref().unwrap().stop.clone();
+        let stop = flight.ahead.stop.clone();
         drop(flight);
         assert!(stop.is_cancelled());
     }

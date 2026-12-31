@@ -3,6 +3,7 @@ use rsfractal_mandelbrot::gamut::{self, JND};
 use rsfractal_mandelbrot::mandelbrot::INSIDE;
 use rsfractal_tools::colour::linear;
 use rsfractal_tools::png::{self, Difference};
+use rsfractal_tools::timing::percent;
 
 /// Compares renders (PNGs) with a reference: the share of pixels that differ at
 /// all, and by more than 16/255 in some channel.
@@ -28,7 +29,7 @@ fn main() {
     let args = Args::parse();
     let reference = png::open(&args.reference);
     let pixels = reference.width() as usize * reference.height() as usize;
-    let share = |n: usize| 100.0 * n as f64 / pixels as f64;
+    let share = |n: usize| percent(n, pixels);
     for path in &args.images {
         let image = png::open(path);
         assert_eq!(

@@ -1,4 +1,4 @@
-// Shares a frame's pixels among the invocations of either fractal shader. Each takes another
+// Shares a frame's pixels among the invocations of a fractal shader. Each takes another
 // when it finishes one, since a slow pixel would otherwise hold up its whole SIMD group.
 
 // Whether to track dz/dc.
@@ -57,7 +57,7 @@ var extra_out: texture_storage_2d<rgba32uint, write>;
 
 // The position of each of a lattice's columns, then rows, if LISTED.
 @group(2) @binding(4)
-var<uniform> lines: array<vec4f, 4096>;
+var<uniform> lines: array<vec4f, MOST_LINES / 4u>;
 
 // Indices go through 8x8 tiles so that a group starts on neighbours. They end at
 // region_pixels(); those in partial tiles can fall outside the region (in_region).

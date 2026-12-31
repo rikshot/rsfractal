@@ -24,7 +24,7 @@ const BACKTRACKS: usize = 8;
 const NEWTON_SLACK: f64 = 16.0;
 
 fn narrowed(c: &CBig) -> Cx {
-    Cx::from_scaled(HpComplex::new(c, ESCAPE_NORM_SQ).to_scaled())
+    HpComplex::new(c, ESCAPE_NORM_SQ).to_wide()
 }
 
 struct DerivativeOrbit {
@@ -49,7 +49,7 @@ impl DerivativeOrbit {
         // `dz ← 2·z·dz + 1`, with the `z` before the step.
         self.dz = (self.zw * self.dz).scale(1) + Cx::ONE;
         self.z.square_add(&self.c);
-        self.zw = Cx::from_scaled(self.z.to_scaled());
+        self.zw = self.z.to_wide();
     }
 
     fn escaped(&self) -> bool {
@@ -157,7 +157,7 @@ pub fn minibrot_size(c: &CBig, period: usize) -> Cx {
     let (mut l, mut b) = (Cx::ONE, Cx::ONE);
     for _ in 1..period {
         z.square_add(&hc);
-        l = Cx::from_scaled(z.to_scaled()).scale(1) * l;
+        l = z.to_wide().scale(1) * l;
         b = b + l.inv();
     }
     (b * l * l).inv()

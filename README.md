@@ -24,17 +24,17 @@ stripes and shading (see [Colouring](#colouring)).
 The web app is the [native viewer](#the-native-viewer) on a page: the same panel,
 and the same frames, drawn by the browser's GPU through WebGPU. Where a browser
 has no WebGPU, or takes the GPU away, the CPU draws on a pool of web workers,
-and WebGL shows the frames. Drag to pan, scroll or pinch to zoom, double-click
-to zoom in and shift-double-click to zoom out; H hides the panel, which starts
-out hidden on a narrow screen, with a button to bring it back.
+and WebGL shows the frames. The controls are the same. The panel starts hidden
+on a narrow screen, with a button to bring it back.
 
 A browser forbids its page to wait, so what the window does in place is done a
 piece at a time here: a frame is cut into pieces, of which the GPU gets some
 40 ms at a time, and the benchmark's steps, new references and the CPU's frames
 are worked out on the pool, while the last frame stays on show. So it does until
 the shaders for a new kind of view are compiled, which happens in the background
-too. The pictures are the window's own. A frame the CPU draws is refined only up
-to about 4K UHD.
+too. The pictures are the window's own, but for the last bit of the arithmetic,
+as WebAssembly has no fused multiply-add. A frame the CPU draws is refined only
+up to about 4K UHD.
 
 The address follows the view: its fragment is a link to it, so a copied
 address opens the same view, drawn at the opening page's own size. A new view's
@@ -78,17 +78,13 @@ cargo +nightly check -p rsfractal-wasm --target wasm32-unknown-unknown    # a qu
 ```
 
 All from the project's root: `-C wasm` has trunk work inside `wasm/`, where that
-nightly is picked. A `Trunk.toml` in the root would build with the root's stable
-Rust, and fail.
+nightly is picked.
 
 The app runs on WebAssembly threads, which a browser allows only on a
-cross-origin isolated page. `trunk serve` isolates it with the two headers in
-`Trunk.toml` (`Cross-Origin-Opener-Policy: same-origin` and
-`Cross-Origin-Embedder-Policy: require-corp`). A host that cannot send them,
-such as a plain static file server, has `coi-serviceworker.js` add them: it
-installs itself as a service worker and reloads the page once. Service workers
-run only on https or localhost and not in private windows; there the page says
-why it cannot start.
+cross-origin isolated page. So it has to come over https or from localhost, and
+its server has to send `Cross-Origin-Opener-Policy: same-origin` and
+`Cross-Origin-Embedder-Policy: require-corp`, as `trunk serve` does. Otherwise
+the page says why it cannot start.
 
 Pushing `main` [builds the page](.github/workflows/deploy.yml) and copies it to
 <https://rsfractal.orkas.fi>. Nothing is tested on the way.
@@ -120,6 +116,9 @@ or off, or a new stripe density or memory, changes what the loops carry, and
 iterates it. The pipelines are built in the background while the window opens,
 so that turning either on, or zooming in to where perturbation takes over, does
 not stall a frame while one compiles.
+The window and the page draw one dot of the image for each point of the screen,
+which on a Retina screen is a quarter of its pixels, and scale it up. The panel
+is drawn at full resolution.
 Debug Dump writes the view's `state.json` and its CPU and GPU renders to a new
 `debug_dump_<ms>/` in the working directory. Benchmark Zoom flies the
 benchmark: an endless zoom that steers itself toward the most finely
@@ -132,7 +131,7 @@ Given arguments, the viewer runs without a window; `--help` explains each:
 
 ```sh
 target/release/rsfractal-gui <state_dir | state.json> [--samples N] [--idle MS]
-target/release/rsfractal-gui --flight [frames] [width] [height] [--skip F] [--sample N] [--out DIR] [--log FILE]
+target/release/rsfractal-gui --flight [frames] [width] [height] [--skip F] [--sample N] [--out DIR] [--paced] [--log FILE]
 target/release/rsfractal-gui --by-hand [--size WxH] [--out DIR] <state>...
 target/release/rsfractal-gui --bench [--frames N] [--size WxH] [--out DIR] [--accumulate] [--recolour] <state_dir | state.json>...
 ```
@@ -156,17 +155,20 @@ target/release/rsfractal-gui --bench [--frames N] [--size WxH] [--out DIR] [--ac
   flies the first `F` frames without drawing them, to reach a deep stretch
   sooner. `--sample N` draws only the first 120 of every `N` frames, to cover the
   whole depth quickly, and `--out DIR` then saves the last frame of each stretch.
-  On a Retina screen the window has twice as many pixels each way as its size in
-  points, so measure at that size: `--flight 20000 2560 1440`.
+  `--paced` draws 60 frames a second, as a screen would, so that background work
+  gets the time it really has. `--log FILE` writes every frame's times, and what
+  it was drawn with.
 - **`--by-hand`** zooms saved views in and out with the wheel and drags them, as
-  a user would, and prints how many frames miss 60 Hz.
+  a user would, and prints how many frames miss 60 Hz. `--out DIR` saves the last
+  moving frames next to the exact ones.
 - **`--bench`** draws each state `N` times (default 31, after three warm-up
   draws), at its own size or at `WxH`, and prints the median, minimum and
-  slowest tenth of the GPU time per frame. `--out` saves each state's last
-  frame as `DIR/<state>.png`, making `DIR` if needed, to check that a
-  faster build draws the same. `--accumulate` also times the pass each
-  anti-aliased subframe adds to the frame's own, and `--recolour` the colour
-  pass alone, from the frame's kept escapes: what a change of colours costs.
+  slowest tenth of the GPU time per frame, from timestamp queries where the
+  adapter has them. `--out` saves each state's last frame as `DIR/<state>.png`,
+  making `DIR` if needed, to check that a faster build draws the same.
+  `--accumulate` also times the pass each anti-aliased subframe adds to the
+  frame's own, and `--recolour` the colour pass alone, from the frame's kept
+  escapes: what a change of colours costs.
 
 ## Colouring
 
@@ -217,9 +219,8 @@ loads as Budget.
 **Gamut.** Where a ramp asks for a colour sRGB cannot show, as a third of LCH's
 does, the table holds the colour CSS Color 4's gamut mapping gives: its chroma
 lowered in Oklch, at its own lightness and hue, until clipping the rest moves
-it by less than a just-noticeable difference. Clipping each channel instead
-turned LCH's hues by up to 20°. The table is built in f64 on the CPU, once per
-colouring, and `gamut` measures it.
+it by less than a just-noticeable difference. The table is built in f64 on the
+CPU, once per colouring, and `gamut` measures it.
 
 **Shading** works on the palette's colour from each pixel's derivative
 `∂z/∂c`, which the loops carry beside `z` only while it is on — as an f32
@@ -275,8 +276,7 @@ to detect.
 - **The reference** is the centre if its orbit lasts the budget, and otherwise
   the first of a grid of candidates across the frame that does, or failing
   that the longest-lived. Its orbit is computed in fixed point, at the zoom's
-  precision plus 64 bits, in a few 64-bit limbs on the stack — two to ten
-  times as fast as a general big float, and more accurate — and stored as f32
+  precision plus 64 bits, in a few 64-bit limbs on the stack, and stored as f32
   mantissas with exponents. The view keeps it while it still serves,
   rebuilding only its table for a wider frame.
 - **The head start.** Neighbouring pixels of a deep view stay together for most
@@ -284,24 +284,24 @@ to detect.
   (`mandelbrot/src/series.rs`). A power series of 16 terms around the reference
   serves the whole view until its corners drift apart, then one per quarter, and
   so on down to tiles of 64 pixels. On a web page's own thread, which has to do
-  this alone while you move the view by hand, only down to 256 pixels. Each pixel
-  starts where its tile's series stops being exact to f32's rounding. At 1e-160 that leaves about 700 of 33,000
-  iterations per pixel. Against the ground truth it is as accurate as taking
-  every step. Shallow views less than 1/64 wide get one too, which also spares
-  them most of the error of rounding `c` to f32. With stripes on, which need
-  every iteration, only if the view jumps.
+  this alone while you move the view by hand, only down to 256 pixels. Each
+  pixel starts where its tile's series stops being exact to f32's rounding. At
+  1e-160 that leaves about 700 of 33,000 iterations per pixel. Shallow views
+  less than 1/64 wide get one too, which also spares them most of the error of
+  rounding `c` to f32. With stripes on, only a view that jumps gets one, as any
+  other has to add up every iteration.
 - **Jumps.** Once its pixels have drifted apart, a deep view iterates one map,
   `z² + c`, for all of them: their `c` hardly differ. So a table over the z-plane
   (`mandelbrot/src/jumps.rs`) holds, for each of its cells, the longest run of
   steps that a series of 8 terms can stand for, and a pixel jumps from cell to
   cell, typically 3 to 10 times. Squaring moves points apart by less the closer
   they are to zero, so the cells get smaller there (`mandelbrot/src/cells.rs`),
-  and the table still fits the GPU's cache. Cells whose points all escape hold the
-  escape itself. In wider views, from a zoom of about 7e-5 on, each cell also says how far
+  and the table still fits the GPU's cache. Cells whose points all escape hold
+  the escape itself. In views wider than about 1e-13, each cell also says how far
   to move a pixel for its own `c`, to third order. A pixel jumps only while its
   neighbours are far enough away for f32 to tell them apart, and follows the
-  reference otherwise. A sample of the pixels decides whether a view jumps, also in
-  place of the tables below.
+  reference otherwise. A sample of the pixels decides whether a view jumps, also
+  in place of the table below.
   A table takes 15 to 55 ms to make, on threads of its own, and serves until the
   zoom has halved a few times, or for good below about 1e-13. Against f64 the
   jumps are more accurate than the steps they replace, as they round less often.
@@ -313,16 +313,15 @@ to detect.
   the minibrot it goes on with the jumps. This also works deep inside a minibrot,
   and for a minibrot in a minibrot. The larger ones are slightly bent copies, so
   their inner views iterate the real map from one return to the next, a polynomial
-  of degree 2 to 8 (`mandelbrot/src/returns.rs`). Where f32 is too coarse for it, pixels
-  follow the reference from return to return, or jump over dozens of returns at a
-  time with a table of their own. With 300 periods of budget this takes 4 to 20 ms
-  where the tables took 30 to 900, or up to 10 seconds, and it is more accurate.
+  of degree 2 to 8 (`mandelbrot/src/returns.rs`). Where f32 is too coarse for it,
+  pixels follow the reference from return to return, or jump over dozens of
+  returns at a time with a table of their own.
 - **Stripes** need every step, but forget the old ones: only the last 200 or so
   matter with the default memory. So a pixel jumps until it escapes, then once
   more, to where those begin, and steps from there. If its tile starts to jump
   later than that, it begins from an earlier start, found by following the
-  tile's pixels backwards (`mandelbrot/src/series.rs`). Minibrots with stripes still use the tables
-  below.
+  tile's pixels backwards (`mandelbrot/src/series.rs`). Minibrots with stripes
+  still use the BLA table below.
 - **The BLA table** (bivariate linear approximation) holds, for runs of 2, 4,
   8 and more of the reference's iterations, the linear map that carries a
   pixel's difference across the whole run, and the radius within which it
@@ -334,13 +333,6 @@ to detect.
   alone are faster. Below about 1e-27 it is looked up only until a pixel's
   difference outgrows every run; what is left of the pixel is exact steps on
   one fixed scale.
-- **The LA table** (linear approximation, as in Imagina and FractalShark) has
-  rows that start where the reference passes close to zero, which no run can
-  cross. Beside a deep minibrot a row covers a whole period, or many, and a
-  pixel there takes a sixth to an eighth of the passes. It is used, beside the
-  BLA table, where the same sample finds that it at least halves the passes, and
-  never with stripes on. Beside most minibrots an inner view is used instead of
-  both tables, except with stripes, which need the BLA table.
 - **Inside the set** a pixel never escapes, and costs the whole budget unless
   it is caught. A shallow one is recognised in the main cardioid or the
   period-2 bulb, or stops when its orbit closes an exact cycle. At depth, a
@@ -354,8 +346,8 @@ to detect.
   gets that multiplier as a series, so most pixels inside aren't iterated at all
   (`mandelbrot/src/black.rs`). Fast quality traces the regions at the cap and fills
   them.
-- **On the CPU** each core iterates 24 pixels of a shallow view side by side
-  (`mandelbrot/src/lanes.rs`), and jumps with 8 of a deep one
+- **On the CPU** each core iterates 24 pixels of a shallow view side by side, or
+  8 in WebAssembly (`mandelbrot/src/lanes.rs`), and jumps with 8 of a deep one
   (`mandelbrot/src/jump_lanes.rs`), as one pixel alone leaves it waiting for each
   step's result. Fast does this too, and traces only the pixels that take far
   longer than most. Shading, stripes and views with a table go pixel by pixel.
@@ -383,13 +375,12 @@ to detect.
   CPU instead. The loops are compute shaders, whose invocations are not
   pixels but workers: each takes the next pixel nobody has, iterates it, and
   takes another (`gpu/src/pixels.wgsl`). A GPU runs its invocations in groups
-  that last as long as their slowest member, so with a pixel each, as a
-  fragment shader has it, most of a deep frame was spent waiting. Down to a
-  zoom of about 1e-27 one scale holds all that a pixel computes, and the shader
-  is built without what moves it. A view that jumps has a loop of its own
-  (`gpu/src/jump.wgsl`), which leaves pixels that have to follow the reference to
-  `follow.wgsl`, and one that takes exact steps a shorter one
-  (`gpu/src/alone.wgsl`); the few pixels these can't draw go through the full one.
+  that last as long as their slowest member. Down to a zoom of about 1e-27 one
+  scale holds all that a pixel computes, and the shader is built without what
+  moves it. A view that jumps has a loop of its own (`gpu/src/jump.wgsl`), which
+  leaves pixels that have to follow the reference to `follow.wgsl`, and one that
+  takes exact steps a shorter one (`gpu/src/alone.wgsl`); the few pixels these
+  can't draw go through the full one.
   Tests for an escape cost the GPU as much as the arithmetic. An escaped point only
   gets larger, so `alone.wgsl` tests every fourth step and the direct loop every
   sixteenth, and either finds the exact step afterwards. Short loops are written out,
@@ -429,13 +420,13 @@ browsers. Run it before a push, which publishes the page.
 
 ## Regression renders
 
-`tools/states` holds seventeen saved views, from the default view down to the
-1e-300 floor, beside minibrots at 4e-61 and 3e-298, turned and not, in both
-qualities and in LCH and palettes. Fourteen are coloured by the budget, without
+`tools/states` holds twenty saved views, from the default view down to the
+1e-300 floor, beside minibrots from 3e-6 to 3e-298, turned and not, in both
+qualities and in LCH and palettes. Seventeen are coloured by the budget, without
 shading or stripes; three more add them: `deep100_relief` (distance and relief
 shading), `mid_stripes` (stripes through the direct path) and
-`deep45_stripes_relief` (both, through BLA runs), each a copy of a state beside
-it with those fields set and its colouring switched to a cyclic palette. Render
+`deep45_stripes_relief` (stripes and relief at depth), each a copy of a state
+beside it with those fields set and its mapping set to Cyclic. Render
 them all before and after a change, and compare:
 
 ```sh
@@ -466,49 +457,19 @@ Against an earlier run, every pixel that moved needs a reason.
 
 ## Benchmarks
 
-The GUI binary has two headless timing modes. Both time the fractal's GPU pass
-with timestamp queries where the adapter has them, and otherwise by waiting for
-the queue:
-
-```sh
-cargo build --release -p rsfractal-gui
-target/release/rsfractal-gui --bench tools/states/*/                # GPU ms per frame of each state (gui/src/bench.rs)
-target/release/rsfractal-gui --flight 300 1280 720 --skip 900       # the benchmark zoom: frame rate, CPU and GPU ms (gui/src/headless.rs)
-tools/ab_rotate.py 11 old-binary new-binary -- --bench --frames 5 tools/states/*/    # two builds' --bench, interleaved, medians
-```
-
-For the CPU, `cpu_phases` gives the median time of each phase of a frame, its
-render among them (`--only render`). `tools/ab_rotate.py` alternates builds of
-either (see [docs/tools.md](docs/tools.md#performance)). One run says little:
-compare builds by alternating them, and by medians.
+`--bench`, `--flight` and `--by-hand` time the viewer (see
+[Headless modes](#headless-modes)), and `cpu_phases` the CPU's part of a frame.
+One run says little: compare builds by alternating them with
+`tools/ab_rotate.py`, and by medians (see
+[docs/tools.md](docs/tools.md#performance)).
 
 ### The machine lock
 
-A benchmark that runs beside a fat-LTO link, a test run or another benchmark
-measures its neighbour as much as the code, and a machine running several
-builds at once is no use to its owner. Where several people, CI jobs or agents
-share a machine, `tools/perf_lock.py` keeps timing runs apart from everything
-else and caps the rest:
-
-```sh
-tools/perf_lock.py exclusive -- tools/ab_rotate.py 11 old-binary new-binary -- --bench --frames 5 tools/states/*/   # alone
-tools/perf_lock.py shared -- cargo build --release -p rsfractal-gui                    # in one of the shared slots
-tools/perf_lock.py status                                                             # who holds or waits for an exclusive run
-```
-
-An exclusive run waits until no other holder is left and then has the machine
-to itself. Shared holders run side by side, but at most
-`$RSFRACTAL_PERF_SLOTS` (default 3) of them at once, each niced and held to
-`$RSFRACTAL_PERF_THREADS` (default 3) threads through `CARGO_BUILD_JOBS` and
-`RAYON_NUM_THREADS`, unless those are set already; the rest wait for a slot. A
-waiting exclusive run goes first, so new shared holders queue behind it. Use
-exclusive for every timing whose numbers you will act on, and shared for
-anything that keeps cores busy: cargo builds, checks, clippy and test runs,
-renders and the longer tools. Keep an exclusive hold to a few minutes: one batch
-of interleaved runs, not a whole investigation. The locks are `flock(2)` locks,
-which the kernel releases when a holder exits, so a killed run never leaves one
-stale; they live in `$RSFRACTAL_PERF_LOCK_DIR`, or else the system temp
-directory, so everyone taking part must see the same one.
+A benchmark beside a build or a test run measures both. Where several people or
+agents share a machine, run timings with
+`tools/perf_lock.py exclusive -- <command>`, which waits until it is alone, and
+other heavy work with `tools/perf_lock.py shared -- <command>`, which limits how
+much of it runs at once. The top of the script says the rest.
 
 ## CPU/GPU parity
 
@@ -519,10 +480,8 @@ or a shader has to keep it so.
 Plain f32 arithmetic would not. wgpu compiles shaders under Metal's fast math,
 which fuses some `a * b + c` into a single fma and leaves others, at the
 compiler's whim, and evaluates `log`, `pow` and division to within a few ulps
-rather than correctly rounded. One ulp near the boundary is enough to tip an
-escape by hundreds of iterations: before the arithmetic was pinned down, the
-compiler's fusing moved up to 9% of a frame. What the compiler honours is an
-explicit `fma`, so:
+rather than correctly rounded. One ulp near the boundary can move an escape by
+hundreds of iterations. What the compiler honours is an explicit `fma`, so:
 
 - Every multiply whose result is added or subtracted is an explicit fma —
   `float::fma` on the CPU, `fma()` in WGSL — nested the same way on both sides.
@@ -537,20 +496,16 @@ The rules in full are at the top of
 [`mandelbrot/src/float.rs`](mandelbrot/src/float.rs), and the headers of
 [`common.wgsl`](gpu/src/common.wgsl),
 [`mandelbrot.wgsl`](gpu/src/mandelbrot.wgsl) and
-[`perturbation.wgsl`](gpu/src/perturbation.wgsl) point back to them. The exact
-GPU tests in `gpu/src/renderer.rs` enforce them by drawing views on both and
-requiring the same bytes, with no tolerance:
-`the_gpu_draws_what_the_cpu_draws`,
-`every_quality_and_colouring_draws_alike_on_both` (which allows Fast only its
-filled black pixels), `shading_draws_alike_on_both`,
-`stripes_draw_alike_on_both_on_every_state`,
-`the_gpu_antialiases_as_the_cpu_does`, and the ones at the deepest zoom and
-beside deep minibrots. They are what catches a stray plain `a * b + c`.
-`gpu_arith` shows what this machine's GPU does with each kind of operation.
+[`perturbation.wgsl`](gpu/src/perturbation.wgsl) point back to them. Numbers that
+both sides need are written once, in `mandelbrot/src/shader.rs`. The exact tests
+in `gpu/src/renderer.rs` draw views on both and require the same bytes, except
+where Fast filled a pixel black. They are what catches a stray plain
+`a * b + c`. `gpu_arith` shows what this machine's GPU does with each kind of
+operation.
 
 `float::fma` is fused where the CPU has the instruction (aarch64, or x86-64 with
-the `fma` feature); elsewhere, as on wasm32, it rounds twice, and no GPU draws
-beside those builds to be matched.
+the `fma` feature). Elsewhere, as on wasm32, it rounds twice, so on the web page
+the CPU's picture may differ from the GPU's here and there.
 
 Shaders have one more rule: they are compiled without wgpu's guard against
 endless loops, so every loop must count up to a bound on its own (the SAFETY

@@ -9,12 +9,12 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use image::RgbImage;
+use image::RgbaImage;
 use playwright_rs::protocol::{BrowserContextOptions, WaitForFunctionOptions};
 use playwright_rs::{Browser, LaunchOptions, Page, Playwright, ScreenshotClip, ScreenshotOptions, Viewport};
+use rsfractal_tools::png::Difference;
 use tokio::time::sleep;
 
 const VIEWPORT: Viewport = Viewport {
@@ -188,7 +188,7 @@ async fn follows_the_hand(browser: &str, gpu: bool) {
     // A page that lags behind is at rest too, on an earlier view.
     tab.visit(&clicked).await;
     let afresh = tab.rest("after-afresh").await;
-    let share = difference(&after, &afresh);
+    let share = Difference::of(&after, &afresh).past(32) as f64 / after.pixels().len() as f64;
     assert!(
         share < 0.02,
         "{:.1}% of the picture is not the address's",
@@ -207,10 +207,9 @@ async fn flies_smoothly(browser: &str) {
     mouse.move_to(BENCHMARK.0, BENCHMARK.1, None).await.unwrap();
     sleep(Duration::from_millis(100)).await;
     mouse.click(BENCHMARK.0, BENCHMARK.1, None).await.unwrap();
-    // The first frames are easy.
-    sleep(Duration::from_secs(4)).await;
+    // The first frames are easy, so only the last 6 s count.
+    sleep(Duration::from_secs(10)).await;
     let count = "() => { const from = performance.now() - 6000; return pictures.filter((at) => at > from).length; }";
-    sleep(Duration::from_secs(6)).await;
     let rate = tab.page.evaluate::<f64>(count, ()).await.unwrap() / 6.0;
     println!("{rate:.0} pictures a second");
     fs::write(tab.pictures.join("after.png"), tab.page.screenshot(None).await.unwrap()).unwrap();
@@ -251,7 +250,6 @@ struct Tab {
     site: String,
     gpu: bool,
     pictures: PathBuf,
-    errors: Arc<Mutex<Vec<String>>>,
 }
 
 impl Tab {
@@ -273,7 +271,7 @@ impl Tab {
         };
         let browser = browser
             .await
-            .expect("a browser, from `playwright-rs install`: see docs/tools.md");
+            .expect("a browser, from `playwright-rs install`: see Tests in README.md");
         let context = BrowserContextOptions::builder()
             .viewport(VIEWPORT)
             .device_scale_factor(if gpu { 2.0 } else { 1.0 })
@@ -282,23 +280,6 @@ impl Tab {
         let page = page.new_page().await.unwrap();
         let script = if gpu { NEW_SHADERS } else { HIDE_GPU };
         page.add_init_script(script).await.unwrap();
-
-        let errors = Arc::new(Mutex::new(vec![]));
-        let (logged, thrown) = (errors.clone(), errors.clone());
-        page.on_console(move |message| {
-            if message.type_() == "error" {
-                logged.lock().unwrap().push(message.text().to_owned());
-            }
-            async { Ok(()) }
-        })
-        .await
-        .unwrap();
-        page.on_pageerror(move |error| {
-            thrown.lock().unwrap().push(error);
-            async { Ok(()) }
-        })
-        .await
-        .unwrap();
 
         let by = if gpu { "gpu" } else { "cpu" };
         let pictures = root().join(format!("target/browsers/{name}-{by}-{test}"));
@@ -310,7 +291,6 @@ impl Tab {
             site,
             gpu,
             pictures,
-            errors,
         }
     }
 
@@ -336,7 +316,7 @@ impl Tab {
     }
 
     /// The picture, once it stays the same.
-    async fn rest(&self, name: &str) -> RgbImage {
+    async fn rest(&self, name: &str) -> RgbaImage {
         let start = Instant::now();
         let mut last = vec![];
         loop {
@@ -345,14 +325,14 @@ impl Tab {
             fs::write(self.pictures.join(format!("{name}.png")), &png).unwrap();
             let late = start.elapsed() > PATIENCE;
             if png == last || late {
-                let picture = image::load_from_memory(&png).unwrap().into_rgb8();
+                let picture = image::load_from_memory(&png).unwrap().into_rgba8();
                 let colours = picture.pixels().step_by(7).collect::<HashSet<_>>().len();
                 // Before the first frame it is black, and at rest too.
                 if !late && colours > 50 {
                     println!("{name}: at rest after {:.1} s", start.elapsed().as_secs_f64());
                     return picture;
                 }
-                let errors = self.errors.lock().unwrap();
+                let errors = self.errors();
                 assert!(!late, "{name} never comes to rest, with {colours} colours: {errors:?}");
             }
             last = png;
@@ -384,6 +364,18 @@ impl Tab {
         }
     }
 
+    /// What the page has logged as an error, or thrown.
+    fn errors(&self) -> Vec<String> {
+        let mut errors = self.page.page_errors();
+        let logged = self
+            .page
+            .console_messages()
+            .into_iter()
+            .filter(|message| message.type_() == "error");
+        errors.extend(logged.map(|message| message.text().to_owned()));
+        errors
+    }
+
     async fn close(self) {
         let quiet = "() => document.getElementById('message').hidden";
         assert!(
@@ -391,7 +383,7 @@ impl Tab {
             "the page complains"
         );
         self.browser.close().await.unwrap();
-        let errors = self.errors.lock().unwrap();
+        let errors = self.errors();
         assert!(errors.is_empty(), "in the console: {errors:?}");
     }
 }
@@ -403,14 +395,6 @@ fn zoom_of(address: &str) -> f64 {
         .unwrap()
 }
 
-/// The share of pixels that clearly differ.
-fn difference(one: &RgbImage, other: &RgbImage) -> f64 {
-    assert_eq!(one.dimensions(), other.dimensions());
-    let differ = |(a, b): &(&image::Rgb<u8>, &image::Rgb<u8>)| (0..3).any(|i| a[i].abs_diff(b[i]) > 32);
-    let count = one.pixels().zip(other.pixels()).filter(differ).count();
-    count as f64 / one.pixels().len() as f64
-}
-
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_owned()
 }
@@ -418,20 +402,22 @@ fn root() -> PathBuf {
 /// Built anew if its sources have changed. Every test has its own process, so all but the first wait for a lock.
 fn built_page() -> PathBuf {
     let root = root();
-    fs::create_dir_all(root.join("target")).unwrap();
     let lock = fs::File::create(root.join("target/browsers.lock")).unwrap();
     lock.lock().unwrap();
     let dist = root.join("wasm/dist");
     let built = fs::metadata(dist.join("index.html")).and_then(|page| page.modified());
     let sources = [
+        ".cargo",
+        "Cargo.toml",
         "Cargo.lock",
-        "mandelbrot/src",
-        "gpu/src",
-        "viewer/src",
+        "mandelbrot",
+        "gpu",
+        "viewer",
         "wasm/src",
+        "wasm/Cargo.toml",
+        "wasm/rust-toolchain",
         "wasm/index.html",
         "wasm/initializer.js",
-        "wasm/coi-serviceworker.js",
         "wasm/Trunk.toml",
     ];
     if !built.is_ok_and(|built| sources.iter().all(|source| changed(&root.join(source)) <= built)) {

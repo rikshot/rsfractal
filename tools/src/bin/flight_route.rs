@@ -13,25 +13,21 @@ use rsfractal_tools::state;
 struct Args {
     #[arg(default_value_t = 1500)]
     frames: usize,
-    /// Window width.
-    #[arg(long, env = "FLIGHT_W", value_name = "W", default_value_t = 1280)]
-    width: usize,
-    /// Window height.
-    #[arg(long, env = "FLIGHT_H", value_name = "H", default_value_t = 720)]
-    height: usize,
+    /// Size of the window.
+    #[arg(long, value_name = "WxH", default_value = "1280x720", value_parser = state::parse_size)]
+    size: (usize, usize),
     /// Write the window's state to `DIR/frame_NNNN/state.json` along the way.
-    #[arg(long, env = "FLIGHT_DUMP", value_name = "DIR")]
+    #[arg(long, value_name = "DIR")]
     dump: Option<String>,
     /// Frames between dumps.
-    #[arg(long, env = "FLIGHT_DUMP_EVERY", value_name = "N", default_value_t = 100, value_parser = at_least_one())]
+    #[arg(long, value_name = "N", default_value_t = 100, value_parser = at_least_one())]
     dump_every: usize,
 }
 
 fn main() {
     let Args {
         frames,
-        width: w,
-        height: h,
+        size,
         dump,
         dump_every,
     } = Args::parse();
@@ -39,7 +35,7 @@ fn main() {
     let (mut shared, mut own, mut searches) = (0, 0, 0);
     let mut last_window_ref: Option<*const Vec<OrbitValue>> = None;
 
-    fly(frames, (w, h), |frame, flight, window| {
+    fly(frames, size, |frame, flight, window| {
         let steering = flight.steering();
         let (deep, capped, tail) = flight
             .last_probe()
@@ -78,11 +74,12 @@ fn main() {
             steering.perturbation_active(),
             steering.reference_offset().0.to_bits(),
             steering.reference_offset().1.to_bits(),
-            flight.aim().re.to_bits(),
-            flight.aim().im.to_bits(),
+            flight.aim()[0].to_bits(),
+            flight.aim()[1].to_bits(),
         );
     });
     eprintln!(
-        "window {w}x{h}: deep frames drawn with the steering's reference {shared}, with its own {own}; own searches {searches}"
+        "window {}x{}: deep frames drawn with the steering's reference {shared}, with its own {own}; own searches {searches}",
+        size.0, size.1
     );
 }

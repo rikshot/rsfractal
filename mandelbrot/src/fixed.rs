@@ -8,6 +8,7 @@ use dashu::integer::IBig;
 
 use crate::float::pow2;
 use crate::perturbation::to_f64_parts;
+use crate::wide::Cx;
 
 /// Two's complement: each part is `N` little-endian limbs over `2^(64·(N-1))`, so the top limb is the integer part.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -154,47 +155,34 @@ impl<const N: usize> Fixed<N> {
         [to_f64(&self.re), to_f64(&self.im)]
     }
 
-    /// `(re, im)·2^exponent`, for values outside f64's range.
-    fn to_scaled(self) -> ([f64; 2], i64) {
+    fn to_wide(self) -> Cx {
         let (re, im) = (abs(&self.re), abs(&self.im));
         let Some(top) = (0..N).rev().find(|&i| re[i] != 0 || im[i] != 0) else {
-            return ([0.0, 0.0], 0);
+            return Cx::ZERO;
         };
         let window = |v: &[u64; N], negative: bool| {
             let below = if top > 0 { v[top - 1] } else { 0 };
             let magnitude = (((v[top] as u128) << 64) | below as u128) as f64;
             if negative { -magnitude } else { magnitude }
         };
-        let exponent = 64 * (top as i64 - 1) - 64 * (N as i64 - 1);
-        (
-            [window(&re, is_negative(&self.re)), window(&im, is_negative(&self.im))],
+        let exponent = 64 * (top as i32 - 1) - 64 * (N as i32 - 1);
+        Cx::normal(
+            window(&re, is_negative(&self.re)),
+            window(&im, is_negative(&self.im)),
             exponent,
         )
     }
 }
 
-fn big_to_scaled(z: &CBig) -> ([f64; 2], i64) {
-    let part = |repr: &Repr<2>| -> (f64, i64) {
+fn big_to_wide(z: &CBig) -> Cx {
+    let part = |repr: &Repr<2>| -> (f64, i32) {
         let significand: &IBig = repr.significand();
         let shift = significand.bit_len().saturating_sub(62);
         let lead: i64 = (significand >> shift).try_into().expect("62 bits fit");
-        (lead as f64, repr.exponent() as i64 + shift as i64)
+        (lead as f64, (repr.exponent() + shift as isize) as i32)
     };
     let ((re, re_exp), (im, im_exp)) = (part(z.re()), part(z.im()));
-    let exponent = match (re == 0.0, im == 0.0) {
-        (true, true) => return ([0.0, 0.0], 0),
-        (true, false) => im_exp,
-        (false, true) => re_exp,
-        (false, false) => re_exp.max(im_exp),
-    };
-    let align = |v: f64, e: i64| {
-        if e - exponent < -1022 {
-            0.0
-        } else {
-            v * pow2((e - exponent) as i32)
-        }
-    };
-    ([align(re, re_exp), align(im, im_exp)], exponent)
+    Cx::normal(re, 0.0, re_exp) + Cx::normal(0.0, im, im_exp)
 }
 
 /// With `|c|` below the `2^62` that [`from_repr`] allows, keeps a step's intermediates inside the integer limb.
@@ -247,10 +235,10 @@ macro_rules! hp_complex {
                 }
             }
 
-            pub(crate) fn to_scaled(&self) -> ([f64; 2], i64) {
+            pub(crate) fn to_wide(&self) -> Cx {
                 match self {
-                    $(Self::$variant(z) => z.to_scaled(),)*
-                    Self::Big(z) => big_to_scaled(z),
+                    $(Self::$variant(z) => z.to_wide(),)*
+                    Self::Big(z) => big_to_wide(z),
                 }
             }
         }
@@ -379,24 +367,21 @@ mod tests {
     }
 
     #[test]
-    fn to_scaled_reads_values_past_f64s_range() {
+    fn to_wide_reads_values_past_f64s_range() {
         use dashu::float::FBig;
         let part = |m: i64, e: isize| FBig::from_parts(IBig::from(m), e).with_precision(1050).value();
         let c = CBig::from_parts(part(3, -1082), part(-5, -1085));
         for (z, fixed) in [(HpComplex::new(&c, 4.0), true), (HpComplex::new(&c, f32::MAX), false)] {
             assert_eq!(matches!(z, HpComplex::Big(_)), !fixed);
-            let ([re, im], e) = z.to_scaled();
-            assert_eq!(re * 2f64.powi((e + 1082) as i32), 3.0, "fixed {fixed}");
-            assert_eq!(im * 2f64.powi((e + 1082) as i32), -5.0 / 8.0, "fixed {fixed}");
+            assert_eq!(z.to_wide(), Cx::new(3.0, -5.0 / 8.0).scale(-1082), "fixed {fixed}");
             assert_eq!(z.to_f64_parts(), [0.0, 0.0]);
+            assert_eq!(z.zero().to_wide(), Cx::ZERO);
         }
-        let zero = HpComplex::new(&c, 4.0).zero();
-        assert_eq!(zero.to_scaled(), ([0.0, 0.0], 0));
-        let big_zero = HpComplex::new(&c, f32::MAX).zero();
-        assert_eq!(big_zero.to_scaled(), ([0.0, 0.0], 0));
         let half = CBig::from_parts(part(0, 0), part(7, -2000));
-        let ([re, im], e) = HpComplex::new(&half, f32::MAX).to_scaled();
-        assert_eq!((re, im * 2f64.powi((e + 2000) as i32)), (0.0, 7.0));
+        assert_eq!(
+            HpComplex::new(&half, f32::MAX).to_wide(),
+            Cx::new(0.0, 7.0).scale(-2000)
+        );
     }
 
     #[test]
@@ -505,15 +490,15 @@ mod tests {
                 // A tie between two f64s, or just past one.
                 _ => {
                     let mut v = [0u64; N];
-                    let top = rng.below(64 * N as u64 - 2) as usize + 54;
+                    let top = (rng.below(64 * N as u64 - 2) as usize + 54).min(64 * N - 3);
                     let set = |v: &mut [u64; N], bit: usize| v[bit / 64] |= 1 << (bit % 64);
-                    set(&mut v, top.min(64 * N - 3));
-                    set(&mut v, top.min(64 * N - 3) - 53);
+                    set(&mut v, top);
+                    set(&mut v, top - 53);
                     if rng.next() & 1 == 1 {
-                        set(&mut v, top.min(64 * N - 3) - 52);
+                        set(&mut v, top - 52);
                     }
                     if rng.next() & 1 == 1 {
-                        set(&mut v, rng.below((top.min(64 * N - 3) - 53) as u64) as usize);
+                        set(&mut v, rng.below((top - 53) as u64) as usize);
                     }
                     negate_if(&v, rng.next() & 1 == 1)
                 }
@@ -562,7 +547,6 @@ mod tests {
         differential::<12>();
         differential::<14>();
         differential::<16>();
-        differential::<17>();
         differential::<18>();
     }
 

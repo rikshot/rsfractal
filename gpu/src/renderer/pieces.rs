@@ -7,7 +7,7 @@ use std::sync::{Arc, OnceLock};
 
 use rsfractal_mandelbrot::mandelbrot::Place;
 
-use super::{Frame, MandelbrotRenderer, Planes, Region};
+use super::{Frame, MandelbrotRenderer, Planes, Points, Region};
 
 /// How much work the GPU may have at a time: little enough to react quickly when the view changes.
 const PIECE_MS: f64 = 40.0;
@@ -45,11 +45,9 @@ pub(super) struct Pieces {
     sent: VecDeque<Sent>,
     /// When it finished the last one.
     free_since: f64,
-    /// Counts the plain frames.
-    frame: u32,
-    /// The last one that has finished a piece, and how long its pieces took so far.
-    taken: (u32, f64),
-    /// The last one timed, and how long it took.
+    /// How long the finished pieces of the last plain frame took.
+    taken: f64,
+    /// The last plain frame timed, and how long it took.
     timed: Option<(View, f64)>,
 }
 
@@ -99,9 +97,9 @@ struct Sent {
 
 /// What a submission is part of.
 enum Part {
-    /// The plain frame with this number, and its view if this is the last piece.
+    /// A piece of a plain frame, and its view if it is the last.
     Plain {
-        frame: u32,
+        first: bool,
         ends: Option<View>,
     },
     /// A frame that reuses points, with so many new ones.
@@ -166,8 +164,7 @@ impl Pieces {
             stage: None,
             sent: VecDeque::new(),
             free_since: 0.0,
-            frame: 0,
-            taken: (0, 0.0),
+            taken: 0.0,
             timed: None,
         }
     }
@@ -207,7 +204,7 @@ impl Pieces {
         if !renderer.ready(&frame.uniforms, false) {
             return false;
         }
-        let Some(mut stage) = self.stage.take().or_else(|| self.begin(renderer, device, frame)) else {
+        let Some(mut stage) = self.stage.take().or_else(|| Self::begin(renderer, device, frame)) else {
             return true;
         };
         let iterated = matches!(stage, Stage::Iterate(_));
@@ -227,7 +224,7 @@ impl Pieces {
                 break;
             };
             let mut encoder = device.create_command_encoder(&Default::default());
-            renderer.iterate(queue, &mut encoder, planes, &frame.uniforms, Some(region), None);
+            renderer.iterate(queue, &mut encoder, planes, &frame.uniforms, Points::In(region), None);
             let done = cut.done();
             if done
                 && frame.index == 0
@@ -244,7 +241,7 @@ impl Pieces {
             queue.submit(std::iter::once(encoder.finish()));
             let part = match frame.index {
                 0 => Part::Plain {
-                    frame: self.frame,
+                    first: (region.x, region.y) == (0, 0),
                     ends: done.then(|| View::of(frame)),
                 },
                 _ => Part::Other,
@@ -295,13 +292,7 @@ impl Pieces {
         (device, queue): (&wgpu::Device, &wgpu::Queue),
         frame: &Frame,
     ) -> Option<bool> {
-        let reuses = frame.moving.is_some()
-            && frame
-                .colour
-                .histogram
-                .is_none_or(|mode| renderer.histogram.keeps(device, queue, mode))
-            && renderer.ready(&frame.uniforms, true);
-        if !reuses {
+        if renderer.reuses(device, queue, frame).is_none() || !renderer.ready(&frame.uniforms, true) {
             return None;
         }
         if self.sent.len() >= MOVING_UNDER_WAY {
@@ -310,22 +301,20 @@ impl Pieces {
         let mut encoder = device.create_command_encoder(&Default::default());
         renderer.show(device, queue, &mut encoder, frame, None);
         queue.submit(std::iter::once(encoder.finish()));
-        let (points, _) = renderer.moving_quality().expect("just drawn");
+        let points = renderer.moving_points().expect("just drawn");
         queue.on_submitted_work_done(self.note(0.0, Part::Moving { points }));
         Some(true)
     }
 
     /// `None` for a subframe that can't be drawn.
-    fn begin(&mut self, renderer: &mut MandelbrotRenderer, device: &wgpu::Device, frame: &Frame) -> Option<Stage> {
-        renderer.lattice = None;
+    fn begin(renderer: &mut MandelbrotRenderer, device: &wgpu::Device, frame: &Frame) -> Option<Stage> {
+        renderer.drop_lattice();
         if frame.index > 0 {
             if !renderer.prepare_refinement(device, &frame.uniforms) {
                 return None;
             }
         } else if renderer.fit_anchor(device, frame) {
             return Some(Stage::Count);
-        } else {
-            self.frame = self.frame.wrapping_add(1);
         }
         Some(Stage::Iterate(Cut::new(frame.size)))
     }
@@ -373,13 +362,15 @@ impl Pieces {
                 (pixels, ms) = (pixels + sent.pixels, ms + took);
             }
             match sent.part {
-                Part::Plain { frame, ends } => {
-                    // The one before may have been given up.
-                    let before = if self.taken.0 == frame { self.taken.1 } else { 0.0 };
-                    self.taken = (frame, before + took);
+                Part::Plain { first, ends } => {
+                    // The frame before may have been given up.
+                    if first {
+                        self.taken = 0.0;
+                    }
+                    self.taken += took;
                     if let Some(view) = ends {
-                        renderer.exact_ms = (self.taken.1 - REST_MS).max(0.0);
-                        self.timed = Some((view, self.taken.1.max(1.0)));
+                        renderer.exact_ms = (self.taken - REST_MS).max(0.0);
+                        self.timed = Some((view, self.taken.max(1.0)));
                     }
                 }
                 Part::Moving { points } => {
@@ -459,7 +450,7 @@ mod tests {
         let mut pieces = Pieces::new(|| 0.0);
         let mut next = |pieces: &mut Pieces| {
             m.zoom_toward(0.4, 0.6, 0.96);
-            let frame = Frame::moving(&m, ColourParams::of(&m));
+            let frame = Frame::of(&m, ColourParams::of(&m), 0).moving(&m);
             while !resources.renderer.ready(&frame.uniforms, true) {
                 std::thread::yield_now();
             }

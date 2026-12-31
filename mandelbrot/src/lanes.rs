@@ -217,20 +217,16 @@ mod tests {
                 .map(|index| {
                     let c = [part(), 0.5 * part()];
                     // Some are on their way already.
-                    let started = Point {
-                        index,
-                        c,
-                        ..Point::default()
-                    };
                     let (z, iterations) = if index % 3 == 0 && max_iterations > 2 {
                         (c, 1)
                     } else {
                         ([0.0; 2], 0)
                     };
                     Point {
+                        index,
+                        c,
                         z,
                         iterations,
-                        ..started
                     }
                 })
                 .collect();

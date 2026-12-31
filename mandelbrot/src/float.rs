@@ -37,6 +37,12 @@ pub(crate) fn pow2(exponent: i32) -> f64 {
     f64::from_bits(((exponent + 1023) as u64) << 52)
 }
 
+/// `2^exponent`, for `-126..=127`. Zero for `-127`.
+#[inline(always)]
+pub(crate) fn pow2_f32(exponent: i32) -> f32 {
+    f32::from_bits(((exponent + 127) as u32) << 23)
+}
+
 /// `floor(log2 |v|)`; -1023 for zero and subnormals.
 #[inline(always)]
 pub(crate) fn exponent_f64(v: f64) -> i32 {
@@ -46,7 +52,7 @@ pub(crate) fn exponent_f64(v: f64) -> i32 {
 /// `v·2^e` for `e ≤ 127`, with a subnormal result flushed. Zero for `e < -126`, like `pow2` in `common.wgsl`.
 #[inline(always)]
 pub(crate) fn ldexp(v: f32, e: i32) -> f32 {
-    flush(v * f32::from_bits(((e.max(-127) + 127) as u32) << 23))
+    flush(v * pow2_f32(e.max(-127)))
 }
 
 /// The `e` in `v = f·2^e`, `f` in `[½, 1)`, for positive `v`; -126 for zero and subnormals.
@@ -78,6 +84,26 @@ pub(crate) fn cmul_flushed(a: [f32; 2], b: [f32; 2]) -> [f32; 2] {
         flush(fma(a[0], b[0], -flush(a[1] * b[1]))),
         flush(fma(a[0], b[1], flush(a[1] * b[0]))),
     ]
+}
+
+/// `c0 + u·c1`
+#[inline(always)]
+pub(crate) fn along(u: [f32; 2], c1: [f32; 2], c0: [f32; 2]) -> [f32; 2] {
+    [
+        flush(fma(u[0], c1[0], fma(-u[1], c1[1], c0[0]))),
+        flush(fma(u[0], c1[1], fma(u[1], c1[0], c0[1]))),
+    ]
+}
+
+/// `Σ termsⱼ·u^j`, from `j = 0`.
+#[inline(always)]
+pub(crate) fn horner<const N: usize>(terms: &[[f32; 2]; N], u: [f32; 2]) -> [f32; 2] {
+    let mut sum = terms[N - 1];
+    // Not a `fold`, which gives slower code.
+    for term in terms[..N - 1].iter().rev() {
+        sum = along(u, sum, *term);
+    }
+    sum
 }
 
 /// `1/x` for a positive normal `x`, to about 1e-7, by Newton's method. Ends in an
@@ -138,8 +164,7 @@ pub(crate) fn exp2(y: f32) -> f32 {
     for c in EXP2_POLYNOMIAL {
         p = fma(p, f, c);
     }
-    let scale = f32::from_bits(((whole as i32 + 127) as u32) << 23);
-    flush(fma(p, f, 1.0) * scale)
+    flush(fma(p, f, 1.0) * pow2_f32(whole as i32))
 }
 
 /// Cephes `exp2f`, highest first, without the leading coefficient: `2^f = 1 + f·p(f)`.

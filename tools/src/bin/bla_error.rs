@@ -1,17 +1,18 @@
 use clap::Parser;
 use rayon::prelude::*;
+use rsfractal_mandelbrot::mandelbrot::pixel_centre;
 use rsfractal_mandelbrot::perturbation::{Pass, Tally, iterate_tallied, unsplit};
 use rsfractal_mandelbrot::wide::ldexp;
 use rsfractal_tools::at_least_one;
 use rsfractal_tools::state::States;
-use rsfractal_tools::sweep::deltas;
 use rsfractal_tools::truth::step;
 
 /// Measures the relative error that each pass of the perturbation loop adds, by
 /// replaying it in f64 from the same starting value.
 ///
 /// Prints a row per kind of pass: exact steps, rescaled steps, and BLA runs by
-/// length. Pixels run without the head start and LA rows.
+/// length. Pixels run without the head start. A view that jumps is measured
+/// with the BLA table that it would have instead.
 #[derive(Parser)]
 #[command(verbatim_doc_comment)]
 struct Args {
@@ -37,28 +38,14 @@ fn kind_name(kind: usize) -> String {
     }
 }
 
-struct Histograms {
-    counts: Vec<[u64; BUCKETS]>,
-    pixels: u64,
-}
+/// By kind and bucket.
+type Histograms = Vec<[u64; BUCKETS]>;
 
-impl Histograms {
-    fn new() -> Self {
-        Self {
-            counts: vec![[0; BUCKETS]; KINDS],
-            pixels: 0,
-        }
+fn merge(mut a: Histograms, b: Histograms) -> Histograms {
+    for (a, b) in a.as_flattened_mut().iter_mut().zip(b.as_flattened()) {
+        *a += b;
     }
-
-    fn merge(mut self, other: Self) -> Self {
-        for (mine, theirs) in self.counts.iter_mut().zip(&other.counts) {
-            for (a, b) in mine.iter_mut().zip(theirs) {
-                *a += b;
-            }
-        }
-        self.pixels += other.pixels;
-        self
-    }
+    a
 }
 
 struct Recorder<'a> {
@@ -96,7 +83,7 @@ impl Tally for Recorder<'_> {
         } else {
             1 + pass.stride.ilog2() as usize
         };
-        self.histograms.counts[kind.min(KINDS - 1)][bucket] += 1;
+        self.histograms[kind.min(KINDS - 1)][bucket] += 1;
     }
 }
 
@@ -115,19 +102,29 @@ fn percentile(counts: &[u64; BUCKETS], share: f64) -> i32 {
 
 fn main() {
     let Args { every, states } = Args::parse();
-    for (name, m) in states.ready() {
+    for (name, mut m) in states.ready() {
+        if m.perturbation_active() {
+            m.keep_table();
+        }
         let Some(orbit) = m.active_orbit() else {
             println!("{name}: drawn directly, no table");
             continue;
         };
         let values: Vec<[f64; 2]> = orbit.values.iter().map(|&v| unsplit(v)).collect();
         let basis = m.perturbation_basis();
-        let histograms = deltas(&m, &basis)
+        let empty = || vec![[0; BUCKETS]; KINDS];
+        let delta = |index: usize| {
+            let (x, y) = pixel_centre(index, m.width);
+            basis.at(x, y)
+        };
+        let histograms = (0..m.width * m.height)
+            .into_par_iter()
             .step_by(every)
+            .map(delta)
             .fold(
                 || Recorder {
                     values: &values,
-                    histograms: Histograms::new(),
+                    histograms: empty(),
                 },
                 |mut recorder, d| {
                     iterate_tallied(
@@ -139,14 +136,14 @@ fn main() {
                         &mut recorder,
                         None,
                     );
-                    recorder.histograms.pixels += 1;
                     recorder
                 },
             )
             .map(|recorder| recorder.histograms)
-            .reduce(Histograms::new, Histograms::merge);
+            .reduce(empty, merge);
+        let pixels = (m.width * m.height).div_ceil(every);
         println!("{name}: table {} levels", orbit.bla.levels());
-        for (kind, counts) in histograms.counts.iter().enumerate() {
+        for (kind, counts) in histograms.iter().enumerate() {
             let total: u64 = counts.iter().sum();
             if total == 0 {
                 continue;
@@ -155,7 +152,7 @@ fn main() {
             println!(
                 "  {:<10} {:9.2} per pixel  median 2^{:<4} p99 2^{:<4} p99.9 2^{:<4} past 2^-16 {:.4}%",
                 kind_name(kind),
-                total as f64 / histograms.pixels as f64,
+                total as f64 / pixels as f64,
                 percentile(counts, 0.5),
                 percentile(counts, 0.99),
                 percentile(counts, 0.999),

@@ -15,7 +15,7 @@ pub fn save(path: impl AsRef<Path>, width: usize, height: usize, pixels: &[u8]) 
         .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
 }
 
-pub fn worst_channel(a: &[u8; 4], b: &[u8; 4]) -> u8 {
+fn worst_channel(a: &[u8; 4], b: &[u8; 4]) -> u8 {
     a.iter().zip(b).map(|(x, y)| x.abs_diff(*y)).max().unwrap_or(0)
 }
 

@@ -1,11 +1,9 @@
 //! [`Jumps::run`] for many pixels side by side, as long as they only jump. The others are handed back. Must match it bit
 //! for bit.
 
-use crate::cells::{UNIT, place_of, power};
-use crate::float::{chebyshev, flush, fma, ldexp, norm_sq};
-use crate::jumps::{
-    CELL_WORDS, Cell, ESCAPES, JUMP_TERMS, Jumping, Jumps, Limits, SCALE, STEP_BITS, Shift, index_of, least_spread,
-};
+use crate::cells::{UNIT, place_of};
+use crate::float::{chebyshev, flush, fma, ldexp, norm_sq, pow2_f32};
+use crate::jumps::{CELL_WORDS, Cell, JUMP_TERMS, Jumping, Jumps, Limits, SHIFT_WORDS, Shift, index_of, least_spread};
 use crate::lanes::Found;
 
 const LANES: usize = 8;
@@ -18,7 +16,7 @@ fn each<T>(f: impl FnMut(usize) -> T) -> [T; LANES] {
     std::array::from_fn(f)
 }
 
-/// `c0 + u·c1`, as in jumps.rs.
+/// `c0 + u·c1`, as in float.rs.
 #[inline(always)]
 fn along(u: &Points, c1: &Points, c0: &Points) -> Points {
     let inner = [
@@ -65,7 +63,7 @@ pub(crate) fn run<'a>(
 ) {
     let stride = CELL_WORDS + table.key.shift_words();
     let layout = table.key.layout();
-    let finest = power(layout.finest());
+    let finest = pow2_f32(layout.finest());
     let mut lanes: [Option<Lane>; LANES] = [const { None }; LANES];
     let zero = [[0.0; LANES]; 2];
     // As in table.wgsl: how far a point is from its cell's centre after one step, and the slope of that.
@@ -111,13 +109,7 @@ pub(crate) fn run<'a>(
             Some(Lane { word: Some(word), .. }) => &bytemuck::cast_slice(&table.words[*word..][..CELL_WORDS])[0],
         });
         let starts: [bool; LANES] = each(|l| lanes[l].as_ref().is_none_or(|lane| lane.word.is_none()));
-        let scale = each(|l| {
-            if starts[l] {
-                1.0
-            } else {
-                f32::from_bits(cells[l].head & SCALE)
-            }
-        });
+        let scale = each(|l| if starts[l] { 1.0 } else { cells[l].scale() });
         let mut u = square.map(|part| each(|l| part[l] * scale[l]));
         let across = twice.map(|part| each(|l| part[l] * scale[l]));
         if stride > CELL_WORDS {
@@ -128,7 +120,7 @@ pub(crate) fn run<'a>(
                     bytemuck::cast_slice_mut::<_, [u32; 4]>(&mut shifts[l..=l])[..words.len()].copy_from_slice(words);
                 }
             }
-            u = shifted(&shifts, &u, &off, stride > CELL_WORDS + 3);
+            u = shifted(&shifts, &u, &off, stride > CELL_WORDS + SHIFT_WORDS);
         }
 
         let term = |j: usize| [0, 1].map(|part| each(|l| cells[l].terms[j][part]));
@@ -152,13 +144,13 @@ pub(crate) fn run<'a>(
         let next = times(inside, each(|l| norm_sq(slope[0][l], slope[1][l])));
 
         // Where that is: `settled`, `place_of`.
-        let base = [0, 16].map(|by| each(|l| ((cells[l].base >> by & 0xFFFF) as f32 - 32768.0) * power(UNIT)));
+        let base = [0, 16].map(|by| each(|l| ((cells[l].base >> by & 0xFFFF) as f32 - 32768.0) * pow2_f32(UNIT)));
         let z = [0, 1].map(|part| each(|l| base[part][l] + landed[part][l]));
         let sizes = each(|l| chebyshev(z[0][l], z[1][l]));
         let near = each(|l| sizes[l] < finest);
         let halves = each(|l| layout.width_at(layout.level_of(sizes[l])) - 1);
-        let half = each(|l| power(halves[l]));
-        let per_half = each(|l| power(-halves[l]));
+        let half = each(|l| pow2_f32(halves[l]));
+        let per_half = each(|l| pow2_f32(-halves[l]));
         let place = z.map(|part| each(|l| place_of(part[l] * (0.5 * per_half[l]))));
         let at = [0, 1].map(|part| each(|l| if near[l] { 0.0 } else { place[part][l] * half[l] }));
         let left = [0, 1].map(|part| {
@@ -175,7 +167,7 @@ pub(crate) fn run<'a>(
             let cell = cells[l];
             let start = lane.word.is_none();
             let mut result = None;
-            if !start && cell.head & ESCAPES != 0 {
+            if !start && cell.escapes() {
                 let (steps, size, _) = cell.escape([u[0][l], u[1][l]], bailout, false);
                 let n = lane.n + steps;
                 let escaped = n < max_iterations;
@@ -190,7 +182,7 @@ pub(crate) fn run<'a>(
                     false => least_spread(layout, sizes[l], limits.landing),
                 };
                 let lands = next.1[l] >= least;
-                let steps = if start { cell.head } else { cell.head & STEP_BITS } as usize;
+                let steps = if start { cell.head as usize } else { cell.steps() };
                 lane.n += steps;
                 let square = [new_square[0][l], new_square[1][l]];
                 lane.word = index_of(layout, [at[0][l], at[1][l]], square).map(|index| index * stride);

@@ -12,10 +12,10 @@ use rsfractal_mandelbrot::mandelbrot::{Mandelbrot, Place};
 use rsfractal_mandelbrot::stripes::Stripes;
 
 use super::{
-    ColourParams, MandelbrotRenderer, PLANE, Planes, STORAGE, Uniforms, WORK_HEADER, WRITABLE, bind_group, buffer,
-    plane_out, uniform, uniform_size,
+    Frame, MandelbrotRenderer, PLANE, Planes, Points, STORAGE, WORK_HEADER, WRITABLE, bind_group, buffer, plane_out,
+    uniform, uniform_size,
 };
-use crate::timer::{GpuTimer, Pace};
+use crate::timer::GpuTimer;
 
 /// For the iteration alone. A 60 Hz frame is 16.7 ms.
 const BUDGET_MS: f64 = 10.0;
@@ -35,7 +35,7 @@ const GAP_PER_SPEED: f64 = 0.08;
 const COARSER: f64 = 1.25;
 const COARSEST: f64 = 16.0;
 
-const NEW_LINE: u32 = u32::MAX;
+pub(super) const NEW_LINE: u32 = u32::MAX;
 
 /// The most new points in a frame, until the first are timed.
 const FIRST_POINTS: usize = 100_000;
@@ -48,7 +48,7 @@ pub(super) const MOST_LINES: usize = 1 << 14;
 
 /// What the points' values depend on besides their position.
 #[derive(Clone, PartialEq)]
-struct Kind {
+pub(super) struct Kind {
     size: (u32, u32),
     rotation: f64,
     bailout: f32,
@@ -56,25 +56,14 @@ struct Kind {
     stripes: Stripes,
 }
 
-/// Lets a [`super::Frame`] reuse points.
-pub(super) struct Moving {
-    place: Place,
-    kind: Kind,
-    budget: u32,
-}
-
-impl Moving {
+impl Kind {
     pub(super) fn of(mandelbrot: &Mandelbrot) -> Self {
         Self {
-            place: mandelbrot.place(),
-            kind: Kind {
-                size: (mandelbrot.width as u32, mandelbrot.height as u32),
-                rotation: mandelbrot.rotation,
-                bailout: mandelbrot.bailout,
-                shaded: mandelbrot.shading.active(),
-                stripes: mandelbrot.stripes,
-            },
-            budget: mandelbrot.max_iterations as u32,
+            size: (mandelbrot.width as u32, mandelbrot.height as u32),
+            rotation: mandelbrot.rotation,
+            bailout: mandelbrot.bailout,
+            shaded: mandelbrot.shading.active(),
+            stripes: mandelbrot.stripes,
         }
     }
 }
@@ -94,6 +83,11 @@ impl Motion {
     /// Pixels per frame at `x`.
     fn speed(self, x: f64) -> f64 {
         (x - (x - self.offset) / self.scale).abs()
+    }
+
+    /// The widest gap between lines at `x`.
+    fn gap(self, x: f64) -> f64 {
+        GAP.max(GAP_PER_SPEED * self.speed(x))
     }
 }
 
@@ -115,80 +109,105 @@ struct Effort {
     coarse: f64,
 }
 
-/// The lines for `size` pixels: the `old` ones that are still useful, and new ones.
-fn next_lines(old: &[f64], size: u32, motion: Motion, effort: Effort) -> Vec<Line> {
-    let size = size as f64;
-    let gap = |x: f64| GAP.max(GAP_PER_SPEED * motion.speed(x));
-    let new = |at: f64| Line { at, from: NEW_LINE };
+/// What the lines for some pixels start from.
+struct Kept {
+    /// Beyond the first and the last pixel, by half a gap.
+    ends: (f64, f64),
+    motion: Motion,
+    /// The old ones that are still useful.
+    lines: Vec<Line>,
+    /// How wide each gap is, relative to the limit there.
+    wide: Vec<f64>,
+}
 
-    // Drop a line if the gap without it is still narrow enough. The margin stops a gap that was
-    // just split from closing again.
-    let mut kept: Vec<Line> = Vec::with_capacity(old.len());
-    let mut coming = (0..)
-        .zip(old)
-        .map(|(from, &x)| Line {
-            at: motion.moved(x),
-            from,
-        })
-        .filter(|line| line.at > -0.5 * gap(0.0) && line.at < size + 0.5 * gap(size))
-        .peekable();
-    while let Some(line) = coming.next() {
-        let spare = matches!((kept.last(), coming.peek()), (Some(last), Some(next))
-            if next.at - last.at <= 0.9 * gap(line.at));
-        if !spare {
-            kept.push(line);
+impl Kept {
+    fn new(old: &[f64], size: u32, motion: Motion) -> Self {
+        let size = size as f64;
+        let ends = (-0.5 * motion.gap(0.0), size + 0.5 * motion.gap(size));
+        // Drop a line if the gap without it is still narrow enough. The margin stops a gap that was
+        // just split from closing again.
+        let mut lines: Vec<Line> = Vec::with_capacity(old.len());
+        let mut coming = (0..)
+            .zip(old)
+            .map(|(from, &x)| Line {
+                at: motion.moved(x),
+                from,
+            })
+            .filter(|line| line.at > ends.0 && line.at < ends.1)
+            .peekable();
+        while let Some(line) = coming.next() {
+            let spare = matches!((lines.last(), coming.peek()), (Some(last), Some(next))
+                if next.at - last.at <= 0.9 * motion.gap(line.at));
+            if !spare {
+                lines.push(line);
+            }
+        }
+        let wide = lines
+            .windows(2)
+            .map(|pair| (pair[1].at - pair[0].at) / motion.gap(0.5 * (pair[0].at + pair[1].at)))
+            .collect();
+        Self {
+            ends,
+            motion,
+            lines,
+            wide,
         }
     }
 
-    // How wide each gap is, relative to the limit there.
-    let wide: Vec<f64> = kept
-        .windows(2)
-        .map(|pair| (pair[1].at - pair[0].at) / gap(0.5 * (pair[0].at + pair[1].at)))
-        .collect();
-    let wanted = wide.iter().sum::<f64>() / MEAN_GAP;
-    let coarse = (wanted / wide.len().max(1) as f64).max(1.0) * effort.coarse;
-    let splits = ((wanted - wide.len() as f64) * effort.split).max(0.0) as usize;
-    let splits = splits.min(wide.len());
-    let limit = match splits {
-        0 => f64::INFINITY,
-        _ => {
-            let mut widest = wide.clone();
-            *widest.select_nth_unstable_by(splits - 1, |a, b| b.total_cmp(a)).1
-        }
-    };
-
-    // New lines from `from` on, until one is within half a gap of `to`. The gaps range evenly over a
-    // factor of two, as splitting leaves them, so that they don't all split in the same frame.
-    let march = |from: f64, to: f64| {
-        let towards = (to - from).signum();
-        let mut at = from;
-        (0..).map_while(move |i: u32| {
-            let step = coarse * gap(at) * (-(i as f64 * 0.618_034).fract()).exp2();
-            at += towards * step;
-            ((to - at) * towards > 0.0).then_some(at)
-        })
-    };
-    let mut lines: Vec<Line> = Vec::with_capacity(size as usize);
-    let (Some(first), Some(last)) = (kept.first(), kept.last()) else {
-        lines.extend(march(-0.5 * gap(0.0), size + 0.5 * gap(size)).map(new));
-        return lines;
-    };
-    lines.extend(march(first.at, -0.5 * gap(0.0)).map(new));
-    lines.reverse();
-    for (i, &line) in kept.iter().enumerate() {
-        lines.push(line);
-        let Some(&wide) = wide.get(i) else {
-            break;
+    /// The kept lines and new ones.
+    fn filled(&self, effort: Effort) -> Vec<Line> {
+        let Self {
+            ends: (start, end),
+            motion,
+            lines: kept,
+            wide,
+        } = self;
+        let new = |at: f64| Line { at, from: NEW_LINE };
+        let wanted = wide.iter().sum::<f64>() / MEAN_GAP;
+        let coarse = (wanted / wide.len().max(1) as f64).max(1.0) * effort.coarse;
+        let splits = ((wanted - wide.len() as f64) * effort.split).max(0.0) as usize;
+        let splits = splits.min(wide.len());
+        let limit = match splits {
+            0 => f64::INFINITY,
+            _ => {
+                let mut widest = wide.clone();
+                *widest.select_nth_unstable_by(splits - 1, |a, b| b.total_cmp(a)).1
+            }
         };
-        let next = kept[i + 1].at;
-        if wide > 4.0 * coarse {
-            lines.extend(march(line.at, next - 0.3 * coarse * gap(next)).map(new));
-        } else if wide >= limit {
-            lines.push(new(0.5 * (line.at + next)));
+
+        // New lines from `from` on, until one is within half a gap of `to`. The gaps range evenly over a
+        // factor of two, as splitting leaves them, so that they don't all split in the same frame.
+        let march = |from: f64, to: f64| {
+            let towards = (to - from).signum();
+            let mut at = from;
+            (0..).map_while(move |i: u32| {
+                let step = coarse * motion.gap(at) * (-(i as f64 * 0.618_034).fract()).exp2();
+                at += towards * step;
+                ((to - at) * towards > 0.0).then_some(at)
+            })
+        };
+        let mut lines: Vec<Line> = Vec::with_capacity(kept.len() + splits);
+        let (Some(first), Some(last)) = (kept.first(), kept.last()) else {
+            lines.extend(march(*start, *end).map(new));
+            return lines;
+        };
+        lines.extend(march(first.at, *start).map(new));
+        lines.reverse();
+        for (i, &line) in kept.iter().enumerate() {
+            lines.push(line);
+            let Some(&wide) = wide.get(i) else {
+                break;
+            };
+            let next = kept[i + 1].at;
+            if wide > 4.0 * coarse {
+                lines.extend(march(line.at, next - 0.3 * coarse * motion.gap(next)).map(new));
+            } else if wide >= limit {
+                lines.push(new(0.5 * (line.at + next)));
+            }
         }
+        lines.extend(march(last.at, *end).map(new));
+        lines
     }
-    lines.extend(march(last.at, size + 0.5 * gap(size)).map(new));
-    lines
 }
 
 /// The line nearest to each pixel's centre.
@@ -209,13 +228,6 @@ struct Plan {
 }
 
 impl Plan {
-    fn new(old: [&[f64]; 2], (width, height): (u32, u32), [x, y]: [Motion; 2], effort: Effort) -> Self {
-        Self {
-            columns: next_lines(old[0], width, x, effort),
-            rows: next_lines(old[1], height, y, effort),
-        }
-    }
-
     /// The points on a new column or row.
     fn new_points(&self) -> usize {
         let kept = |lines: &[Line]| lines.iter().filter(|line| line.from != NEW_LINE).count();
@@ -223,8 +235,15 @@ impl Plan {
     }
 
     /// The finest plan with at most `most` new points.
-    fn finest(old: [&[f64]; 2], size: (u32, u32), motion: [Motion; 2], most: usize) -> Self {
-        let plan = |split, coarse| Self::new(old, size, motion, Effort { split, coarse });
+    fn finest(old: [&[f64]; 2], size: (u32, u32), [x, y]: [Motion; 2], most: usize) -> Self {
+        let (columns, rows) = (Kept::new(old[0], size.0, x), Kept::new(old[1], size.1, y));
+        let plan = |split, coarse| {
+            let effort = Effort { split, coarse };
+            Self {
+                columns: columns.filled(effort),
+                rows: rows.filled(effort),
+            }
+        };
         let fits = |plan: &Self| {
             let lines = plan.columns.len() <= size.0 as usize && plan.rows.len() <= size.1 as usize;
             lines && plan.new_points() <= most
@@ -249,18 +268,6 @@ impl Plan {
             }
         }
         best
-    }
-
-    /// The average gap relative to a full quality frame's, for a given motion.
-    fn coarseness(&self, [x, y]: [Motion; 2]) -> f64 {
-        let along = |lines: &[Line], motion: Motion| {
-            let gaps = lines.windows(2).map(|pair| {
-                let middle = 0.5 * (pair[0].at + pair[1].at);
-                (pair[1].at - pair[0].at) / (MEAN_GAP * GAP.max(GAP_PER_SPEED * motion.speed(middle)))
-            });
-            gaps.sum::<f64>() / (lines.len().max(2) - 1) as f64
-        };
-        (along(&self.columns, x) * along(&self.rows, y)).sqrt()
     }
 }
 
@@ -290,7 +297,6 @@ struct Carry {
     budget: u32,
     zoom: f32,
     seed: u32,
-    padding: [u32; 3],
 }
 
 /// The last frame's points, and what the next needs to take them over.
@@ -308,12 +314,10 @@ pub(super) struct Lattice {
     screen: wgpu::Buffer,
     lines_from: wgpu::Buffer,
     params: wgpu::Buffer,
-    /// `None` if [`Self::took`] is told instead.
-    pace: Option<Pace>,
     /// The most new points in a frame, set by how long the last ones took.
     most_points: usize,
-    /// The last frame's new points, and [`Plan::coarseness`].
-    pub(super) last: (usize, f64),
+    /// The last frame's.
+    pub(super) new_points: usize,
     frames: u32,
 }
 
@@ -330,9 +334,9 @@ pub(super) fn carry_layout() -> [wgpu::BindingType; 7] {
 }
 
 impl Lattice {
-    fn new(renderer: &MandelbrotRenderer, device: &wgpu::Device, queue: &wgpu::Queue, moving: &Moving) -> Self {
+    fn new(renderer: &MandelbrotRenderer, device: &wgpu::Device, kind: &Kind, place: &Place) -> Self {
         use wgpu::BufferUsages as Usage;
-        let size @ (width, height) = moving.kind.size;
+        let size @ (width, height) = kind.size;
         let words = |label, count: u32, usage| buffer(device, label, 4 * count as u64, usage | Usage::COPY_DST);
         // Room for every point as a stray too.
         let work = words(
@@ -346,25 +350,23 @@ impl Lattice {
             device,
             "carry uniforms",
             uniform_size::<Carry>(),
-            Usage::UNIFORM | Usage::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+            Usage::UNIFORM | Usage::COPY_DST,
         );
-        let extra = moving.kind.shaded || moving.kind.stripes.enabled;
+        let extra = kind.shaded || kind.stripes.enabled;
         let planes = [(); 2].map(|()| renderer.planes_with(device, size, extra, work.clone(), &screen));
         // A dispatch can't read and write the same texture, even an unused one.
         let no_extra = super::no_extra(device);
         let carry = |from: &Planes, to: &Planes| {
-            let view = |texture: &wgpu::Texture| texture.create_view(&Default::default());
-            let extra = |planes: &Planes, none: &wgpu::TextureView| planes.extra.as_ref().map_or(none.clone(), view);
             bind_group(
                 device,
                 &renderer.pipelines.carry_layout,
                 &[
                     params.as_entire_binding(),
                     lines_from.as_entire_binding(),
-                    wgpu::BindingResource::TextureView(&view(&from.escape)),
-                    wgpu::BindingResource::TextureView(&extra(from, &no_extra)),
-                    wgpu::BindingResource::TextureView(&view(&to.escape)),
-                    wgpu::BindingResource::TextureView(&extra(to, &renderer.no_extra)),
+                    wgpu::BindingResource::TextureView(&from.escape),
+                    wgpu::BindingResource::TextureView(from.extra.as_ref().unwrap_or(&no_extra)),
+                    wgpu::BindingResource::TextureView(&to.escape),
+                    wgpu::BindingResource::TextureView(to.extra.as_ref().unwrap_or(&renderer.no_extra)),
                     work.as_entire_binding(),
                 ],
             )
@@ -372,17 +374,16 @@ impl Lattice {
         Self {
             carries: [carry(&planes[0], &planes[1]), carry(&planes[1], &planes[0])],
             planes,
-            kind: moving.kind.clone(),
-            place: moving.place.clone(),
+            kind: kind.clone(),
+            place: place.clone(),
             columns: Vec::new(),
             rows: Vec::new(),
             work,
             screen,
             lines_from,
             params,
-            pace: renderer.pace.as_ref().and_then(|_| Pace::new(device, queue)),
             most_points: FIRST_POINTS,
-            last: (0, 1.0),
+            new_points: 0,
             frames: 0,
         }
     }
@@ -394,52 +395,44 @@ impl Lattice {
 
 impl MandelbrotRenderer {
     /// Draws a frame of a moving view into the offscreen target, and keeps its points for the next.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn show_moving(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
-        moving: &Moving,
-        uniforms: &Uniforms,
-        colour: &ColourParams,
+        frame: &Frame,
+        kind: &Kind,
         timer: Option<&GpuTimer>,
     ) {
         let mut lattice = match self.lattice.take() {
-            Some(lattice) if lattice.kind == moving.kind => lattice,
-            _ => Lattice::new(self, device, queue, moving),
+            Some(lattice) if lattice.kind == *kind => lattice,
+            _ => Lattice::new(self, device, kind, &frame.place),
         };
-        if let Some(pace) = &mut lattice.pace
-            && let Some((ms, points)) = pace.advance(device, encoder)
-        {
-            lattice.took(points, ms);
-        }
 
-        let (scale, [x, y]) = moving.place.motion_from(&lattice.place);
+        let (scale, [x, y]) = frame.place.motion_from(&lattice.place);
         let motion = [x, y].map(|offset| Motion { scale, offset });
         let old = [&lattice.columns[..], &lattice.rows[..]];
-        let plan = Plan::finest(old, moving.kind.size, motion, lattice.most_points);
+        let plan = Plan::finest(old, kind.size, motion, lattice.most_points);
         let points = plan.new_points();
-        lattice.last = (points, plan.coarseness(motion));
+        lattice.new_points = points;
         let Plan { columns, rows } = plan;
 
         let size = [columns.len() as u32, rows.len() as u32];
         let both = || columns.iter().chain(&rows);
         let from: Vec<u32> = both().map(|line| line.from).collect();
         let at: Vec<f32> = both().map(|line| line.at as f32).collect();
-        let screen: Vec<u32> = nearest(&columns, moving.kind.size.0)
-            .chain(nearest(&rows, moving.kind.size.1))
+        let screen: Vec<u32> = nearest(&columns, kind.size.0)
+            .chain(nearest(&rows, kind.size.1))
             .collect();
         queue.write_buffer(&lattice.lines_from, 0, bytemuck::cast_slice(&from));
-        self.write_lines(queue, &at);
+        queue.write_buffer(&self.lines, 0, bytemuck::cast_slice(&at));
         queue.write_buffer(&lattice.screen, 0, bytemuck::cast_slice(&screen));
         lattice.frames = lattice.frames.wrapping_add(1);
         let params = Carry {
             size,
-            budget: moving.budget,
+            budget: frame.uniforms.max_iterations(),
             zoom: scale.log2() as f32,
             seed: lattice.frames,
-            padding: [0; 3],
         };
         queue.write_buffer(&lattice.params, 0, bytemuck::bytes_of(&params));
 
@@ -456,13 +449,22 @@ impl MandelbrotRenderer {
         // From here on, the first planes hold this frame.
         lattice.planes.swap(0, 1);
         lattice.carries.swap(0, 1);
-        let writes = lattice.pace.as_mut().and_then(|pace| pace.times(points));
-        self.iterate_listed(queue, encoder, &lattice.planes[0], uniforms, size, writes);
+        let mut pace = self.pace.take();
+        let writes = pace.as_mut().and_then(|pace| pace.times(Some(points)));
+        self.iterate(
+            queue,
+            encoder,
+            &lattice.planes[0],
+            &frame.uniforms,
+            Points::Listed(size),
+            writes,
+        );
+        self.pace = pace;
         let target = &self.offscreen.as_ref().expect("made for the frame").view;
         let ends = timer.map(GpuTimer::ends);
-        self.colour(queue, encoder, &lattice.planes[0], target, colour, ends);
+        self.colour(queue, encoder, &lattice.planes[0], target, &frame.colour, ends);
 
-        lattice.place = moving.place.clone();
+        lattice.place = frame.place.clone();
         lattice.columns = columns.iter().map(|line| line.at).collect();
         lattice.rows = rows.iter().map(|line| line.at).collect();
         self.lattice = Some(lattice);
@@ -472,6 +474,22 @@ impl MandelbrotRenderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn next_lines(old: &[f64], size: u32, motion: Motion, effort: Effort) -> Vec<Line> {
+        Kept::new(old, size, motion).filled(effort)
+    }
+
+    /// The average gap relative to a full quality frame's.
+    fn coarseness(plan: &Plan, [x, y]: [Motion; 2]) -> f64 {
+        let along = |lines: &[Line], motion: Motion| {
+            let gaps = lines.windows(2).map(|pair| {
+                let middle = 0.5 * (pair[0].at + pair[1].at);
+                (pair[1].at - pair[0].at) / (MEAN_GAP * motion.gap(middle))
+            });
+            gaps.sum::<f64>() / (lines.len().max(2) - 1) as f64
+        };
+        (along(&plan.columns, x) * along(&plan.rows, y)).sqrt()
+    }
 
     const ZOOM: Motion = Motion {
         scale: 1.0 / 0.96,
@@ -488,7 +506,7 @@ mod tests {
     };
 
     fn assert_covers(lines: &[Line], size: u32, motion: Motion) {
-        let gap = |x: f64| 1.25 * GAP.max(GAP_PER_SPEED * motion.speed(x));
+        let gap = |x: f64| 1.25 * motion.gap(x);
         assert!(lines[0].at <= 0.5 * gap(0.0) && lines[lines.len() - 1].at >= size as f64 - 0.5 * gap(size as f64));
         for pair in lines.windows(2) {
             let (a, b) = (pair[0].at, pair[1].at);
@@ -548,7 +566,7 @@ mod tests {
             for frame in 0..frames {
                 let plan = Plan::finest([&old[0], &old[1]], size, motion, most);
                 assert!(plan.new_points() <= most, "{} at {frame}", plan.new_points());
-                coarse = plan.coarseness(motion);
+                coarse = coarseness(&plan, motion);
                 old = [positions(&plan.columns), positions(&plan.rows)];
             }
             coarse

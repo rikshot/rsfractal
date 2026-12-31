@@ -4,8 +4,8 @@ use rsfractal_mandelbrot::mandelbrot::{Mandelbrot, Rendering};
 use rsfractal_mandelbrot::vector::Vector;
 
 use crate::device::{device_with_limits, request_device};
-use crate::renderer::{WORKGROUP, bind_group, buffer, storage};
-use crate::{FRACTAL_FORMAT, FractalResources, MandelbrotRenderer, read_buffer};
+use crate::renderer::{WORKGROUP, bind_group, buffer, read_buffer, storage};
+use crate::{FRACTAL_FORMAT, FractalResources};
 
 /// Panics without a GPU, so that tests fail instead of being skipped.
 pub fn gpu() -> (wgpu::Device, wgpu::Queue) {
@@ -15,7 +15,7 @@ pub fn gpu() -> (wgpu::Device, wgpu::Queue) {
 
 /// In bytes: just enough for the palette and encode tables, which every draw
 /// binds.
-pub const SMALL_BINDING: usize = 128 << 10;
+pub(crate) const SMALL_BINDING: usize = 128 << 10;
 
 /// For testing what happens when a buffer is too big to bind.
 pub fn small_gpu() -> (wgpu::Device, wgpu::Queue) {
@@ -28,7 +28,7 @@ pub fn small_gpu() -> (wgpu::Device, wgpu::Queue) {
 }
 
 pub fn resources(device: &wgpu::Device, queue: &wgpu::Queue) -> FractalResources {
-    FractalResources::new(MandelbrotRenderer::new(device, queue, FRACTAL_FORMAT))
+    FractalResources::new(device, queue, FRACTAL_FORMAT)
 }
 
 pub fn seahorse(zoom: f64, width: usize, height: usize, max_iterations: usize) -> Mandelbrot {
@@ -44,7 +44,7 @@ pub fn seahorse(zoom: f64, width: usize, height: usize, max_iterations: usize) -
 
 /// Moves `m` to the centre of the period-3 bulb, where the reference never
 /// escapes and its orbit runs the whole budget.
-pub fn in_the_bulb(mut m: Mandelbrot) -> Mandelbrot {
+pub(crate) fn in_the_bulb(mut m: Mandelbrot) -> Mandelbrot {
     m.high_precision_position = None;
     m.position = Vector::new(-0.122_561_17, 0.744_861_8);
     m.update_perturbation_state();

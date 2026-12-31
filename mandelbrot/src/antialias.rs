@@ -6,7 +6,8 @@
 use rayon::prelude::*;
 
 use crate::cancel::{Cancel, Cancelled};
-use crate::mandelbrot::{Mandelbrot, SRGB_ENCODE_SIZE, srgb_encode_table};
+use crate::mandelbrot::Mandelbrot;
+use crate::srgb::{SRGB_ENCODE_SIZE, encode_sum, srgb_decode_table};
 
 /// More samples change the mean by less than a rounding step.
 pub const MAX_SAMPLES: usize = 256;
@@ -22,34 +23,10 @@ pub fn subframe_offset(index: usize) -> (f64, f64) {
     (along(1.0 / PLASTIC), along(1.0 / (PLASTIC * PLASTIC)))
 }
 
-/// sRGB byte to linear light. Every byte encodes back to itself.
-pub fn srgb_decode_table() -> &'static [f32; 256] {
-    static TABLE: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
-    TABLE.get_or_init(|| {
-        std::array::from_fn(|code| {
-            let c = code as f64 / 255.0;
-            let linear = if c <= 0.040_45 {
-                c / 12.92
-            } else {
-                ((c + 0.055) / 1.055).powf(2.4)
-            };
-            linear as f32
-        })
-    })
-}
-
-/// Scales a sum to an index into [`srgb_encode_table`]. The GPU takes it as a
+/// Scales a sum to an index into [`crate::srgb::srgb_encode_table`]. The GPU takes it as a
 /// uniform because its own division isn't exact.
 pub fn resolve_scale(samples: usize) -> f32 {
     (SRGB_ENCODE_SIZE - 1) as f32 / samples.max(1) as f32
-}
-
-/// Must match `encode` in `accumulate.wgsl`.
-#[inline]
-pub(crate) fn encode_sum(sum: f32, scale: f32) -> u8 {
-    srgb_encode_table()[(sum * scale)
-        .clamp(0.0, (SRGB_ENCODE_SIZE - 1) as f32)
-        .round_ties_even() as usize]
 }
 
 /// Sums subframes in linear light. Alpha is always opaque, so it isn't summed.
@@ -171,7 +148,7 @@ impl Mandelbrot {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mandelbrot::{PIXEL_CENTRE, Rendering, linear_to_srgb};
+    use crate::mandelbrot::{PIXEL_CENTRE, Rendering};
     use crate::vector::Vector;
 
     #[test]
@@ -196,7 +173,6 @@ mod tests {
         let decode = srgb_decode_table();
         assert_eq!((decode[0], decode[255]), (0.0, 1.0));
         for code in 0..=255u8 {
-            assert_eq!(linear_to_srgb(decode[code as usize]), code);
             for samples in [1, 2, 3, 16, 255, MAX_SAMPLES] {
                 let sum = (0..samples).fold(0.0f32, |sum, _| sum + decode[code as usize]);
                 assert_eq!(encode_sum(sum, resolve_scale(samples)), code, "{code} x{samples}");
@@ -236,7 +212,7 @@ mod tests {
         m.rendering = rendering;
         m.set_resolution(48, 32);
         m.position = Vector::new(-0.743_643_9, 0.131_825_9);
-        m.zoom_toward_offset((0.0, 0.0), 2e-3 / m.zoom.x);
+        m.set_zoom(2e-3);
         m.max_iterations = 500;
         m.update_perturbation_state();
         m
@@ -287,29 +263,22 @@ mod tests {
     fn a_jittered_basis_samples_off_the_centre() {
         for zoom in [2e-3, 1e-9] {
             let mut m = view(Rendering::Smooth);
-            m.zoom_toward_offset((0.0, 0.0), zoom / m.zoom.x);
+            m.set_zoom(zoom);
             m.rotation = 0.7;
             m.update_perturbation_state();
             let jitter = subframe_offset(5);
             let (x, y) = (10.5f32, 7.5f32);
             let shifted = (x + jitter.0 as f32, y + jitter.1 as f32);
             let spacing = m.pixel_spacing();
-            let (moved, expected) = if m.perturbation_active() {
+            let (moved, expected, scale) = if m.perturbation_active() {
                 let (plain, jittered) = (m.perturbation_basis(), m.jittered_perturbation_basis(jitter));
                 let scale = 2f64.powi(plain.scale_exponent);
-                let (a, b) = (jittered.at(x, y), plain.at(shifted.0, shifted.1));
-                (
-                    [a[0] as f64 * scale, a[1] as f64 * scale],
-                    [b[0] as f64 * scale, b[1] as f64 * scale],
-                )
+                (jittered.at(x, y), plain.at(shifted.0, shifted.1), scale)
             } else {
-                let (a, b) = (
-                    m.jittered_view_basis(jitter).at(x, y),
-                    m.view_basis().at(shifted.0, shifted.1),
-                );
-                ([a.re as f64, a.im as f64], [b.re as f64, b.im as f64])
+                let (plain, jittered) = (m.view_basis(), m.jittered_view_basis(jitter));
+                (jittered.at(x, y), plain.at(shifted.0, shifted.1), 1.0)
             };
-            let error = (moved[0] - expected[0]).hypot(moved[1] - expected[1]);
+            let error = ((moved[0] - expected[0]) as f64).hypot((moved[1] - expected[1]) as f64) * scale;
             assert!(error < 1e-2 * spacing, "{zoom:e}: off by {} pixels", error / spacing);
         }
     }

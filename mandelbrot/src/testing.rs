@@ -1,13 +1,14 @@
 //! Test helpers, shared with the other crates through the `testing` feature.
 
-use crate::mandelbrot::{Mandelbrot, pixel_centre, with_precision};
+use crate::mandelbrot::{Mandelbrot, pixel_centre};
 use crate::nucleus::{ball_period, nucleus};
 use crate::perturbation::{
-    BlaTable, LoopTally, OrbitValue, ReferenceOrbit, cmul, complex_from_f64, iterate_carrying, norm_sqr_f64, orbit_f64,
-    required_precision_bits, split_pair, to_f64_parts,
+    BlaTable, LoopTally, OrbitValue, ReferenceOrbit, complex_from_f64, iterate_carrying, orbit_f64,
+    required_precision_bits, split_pair, to_f64_parts, with_precision,
 };
+use crate::plane::{cmul, over};
 use crate::shading::Dzdc;
-use crate::wide::{self, Cx};
+use crate::wide;
 
 /// In Seahorse Valley. Escapes at iteration 3088.
 pub const SEAHORSE: (f64, f64) = (-0.743643887037151, 0.131825904205330);
@@ -58,13 +59,6 @@ pub fn bits(values: &[[f32; 4]]) -> Vec<u32> {
     values.iter().flatten().map(|v| v.to_bits()).collect()
 }
 
-/// `tolerance` is relative to the larger part of `b`.
-pub fn close(a: Cx, b: [f64; 2], tolerance: f64) -> bool {
-    let a = a.to_f64();
-    let scale = b[0].abs().max(b[1].abs()).max(1e-300);
-    (a[0] - b[0]).abs() <= tolerance * scale && (a[1] - b[1]).abs() <= tolerance * scale
-}
-
 /// `Z_0` to `Z_n`.
 pub fn orbit_of(c: [f64; 2], n: usize) -> Vec<OrbitValue> {
     orbit_f64(c[0], c[1]).take(n + 1).map(split_pair).collect()
@@ -89,10 +83,10 @@ pub fn same_orbit(a: &ReferenceOrbit, b: &ReferenceOrbit) -> bool {
 }
 
 /// Errors, in log2 and sorted, of the view's distance estimates against those
-/// without a BLA table, at every `step`-th pixel. `rows` uses the LA table too.
+/// without a BLA table, at every `step`-th pixel.
 ///
 /// Skips chaotic pixels, where `|z|²` at the escape differs by 5% or more.
-pub fn distance_errors(m: &Mandelbrot, rows: bool, step: usize) -> (Vec<f32>, LoopTally) {
+pub fn distance_errors(m: &Mandelbrot, step: usize) -> (Vec<f32>, LoopTally) {
     let orbit = m.active_orbit().expect("a view drawn by perturbation");
     let exact = orbit.without_bla();
     assert!(orbit.bla.levels() > 0 && exact.bla.levels() == 0);
@@ -105,14 +99,9 @@ pub fn distance_errors(m: &Mandelbrot, rows: bool, step: usize) -> (Vec<f32>, Lo
         let d = basis.at(x, y);
         let (mut u, mut v) = (Dzdc::default(), Dzdc::default());
         let carried = (&mut u, &mut ());
-        let (a, n) = if rows {
-            let table = orbit.la_table();
-            iterate_carrying(orbit, d, k, budget, bailout, &mut tally, carried, table, None)
-        } else {
-            iterate_carrying(orbit, d, k, budget, bailout, &mut tally, carried, (), None)
-        };
+        let (a, n) = iterate_carrying(orbit, d, k, budget, bailout, &mut tally, carried, None);
         let carried = (&mut v, &mut ());
-        let (b, p) = iterate_carrying(&exact, d, k, budget, bailout, &mut (), carried, (), None);
+        let (b, p) = iterate_carrying(&exact, d, k, budget, bailout, &mut (), carried, None);
         if n == p && n < budget && (a / b - 1.0).abs() < 0.05 {
             errors.push((u.log2_distance(a, &params) - v.log2_distance(b, &params)).abs());
         }
@@ -146,8 +135,7 @@ pub fn inside(name: &str, centre: [f64; 2], width: f64, max_iterations: usize, s
     let mut m = ready(name, size.0, size.1);
     let ladder = m.inner().expect("beside a minibrot").ladder.clone();
     let (by_c, exponent) = ladder.by_c;
-    let norm = norm_sqr_f64(by_c);
-    let back = |v: [f64; 2]| cmul(v, [by_c[0] / norm, -by_c[1] / norm]).map(|part| wide::ldexp(part, -exponent));
+    let back = |v: [f64; 2]| cmul(v, over(by_c)).map(|part| wide::ldexp(part, -exponent));
     let zoom = back([width, 0.0]);
     let zoom = zoom[0].hypot(zoom[1]);
     let bits = required_precision_bits(zoom) + 64;

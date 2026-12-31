@@ -141,7 +141,7 @@ fn jump_all(pixels: u32) {
         } else if state == LOST {
             stray(pixel);
         } else if state == INSIDE {
-            finish(pixel, false, cap, 0.0, vec2f(1.0, 0.0), dz);
+            finish(pixel, false, cap, 0.0, vec2f(1.0, 0.0), 0.0, dz);
         }
     }
 }

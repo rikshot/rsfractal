@@ -9,22 +9,13 @@ use rsfractal_viewer::{Viewer, paint};
 
 use crate::headless::save_png;
 
+#[derive(Default)]
 pub(crate) struct Shell {
     pub(crate) viewer: Viewer,
     /// Handled by [`Self::begin_frame`], which has the GPU.
     dump_requested: bool,
-    /// The working directory, except in tests.
+    /// Empty for the working directory. Tests set another.
     dump_dir: PathBuf,
-}
-
-impl Default for Shell {
-    fn default() -> Self {
-        Self {
-            viewer: Viewer::default(),
-            dump_requested: false,
-            dump_dir: PathBuf::from("."),
-        }
-    }
 }
 
 /// A frame whose CPU work is done, waiting for a target.
@@ -86,7 +77,7 @@ impl Shell {
         screen: egui_wgpu::ScreenDescriptor,
     ) -> PendingFrame {
         self.viewer.tick(Instant::now());
-        self.viewer.advance_flight();
+        self.viewer.advance_flight(true);
         let full_output = ctx.run_ui(raw_input, |ui| self.ui(ui));
         let mut repaint_delay = full_output
             .viewport_output

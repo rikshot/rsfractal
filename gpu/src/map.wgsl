@@ -1,4 +1,4 @@
-// The terms of `Map` in returns.rs, and what else both loops of an inner view of a bent minibrot need.
+// The terms of `Map` in returns.rs, and what else the loops of an inner view of a bent minibrot need.
 
 // Must match `ReturnParams` in renderer.rs.
 struct Params {
@@ -38,17 +38,12 @@ var<uniform> params: Params;
 @group(3) @binding(1)
 var map: texture_2d<u32>;
 
-// `black::Tile`s, five texels each. A row of tiles is a row of texels.
+// `black::Tile`s, BLACK_TEXELS each. A row of tiles is a row of texels.
 @group(3) @binding(2)
 var black: texture_2d<u32>;
 
-const BLACK_TEXELS: u32 = 5u;
-
 // The highest degree of the terms.
 override DEGREE: u32;
-const MOST: u32 = 8u;
-
-const BAILOUT: f32 = 4.0;
 
 // Returns between checks for a finished pixel.
 const RETURNS: u32 = 16u;
@@ -88,9 +83,6 @@ struct Trap {
     power: u32,
     left: u32,
 }
-
-const RADII: vec4f = vec4f(0.03125, 0.001953125, 0.0001220703125, 0.000003814697265625);
-const USED: f32 = 0.95;
 
 fn trap_at(at: vec2f) -> Trap {
     return Trap(at, RADII, 1u, 1u);

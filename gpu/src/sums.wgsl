@@ -73,7 +73,6 @@ fn step_path(path: ptr<function, Path>, steps: u32, d: vec2f, count: u32) -> boo
 
 // Keeps what the pixel's jumps found, with the stripes of this path.
 fn finish_path(pixel: vec2u, path: Path, count: u32, size: f32, z: vec2f, dz: Dzdc) {
-    let distance = Distance(params.distance_scale, params.distance_bias);
     let stripes = stripe_average(params.stripes, path.sums, path.size);
-    keep(pixel, true, count, size, z, stripes, dz, distance);
+    finish(pixel, true, count, size, z, stripes, dz);
 }

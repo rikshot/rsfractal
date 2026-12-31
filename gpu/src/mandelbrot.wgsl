@@ -38,8 +38,7 @@ fn step(o: ptr<function, Orbit>, c: vec2f) {
     if SHADED {
         (*o).dz = dz_advance((*o).dz, 2.0 * z);
     }
-    // Avoids the cancellation in re^2 - im^2.
-    (*o).z = vec2f(fma(z.x - z.y, z.x + z.y, c.x), fma(2.0 * z.x, z.y, c.y));
+    (*o).z = square_plus(z, c);
     if STRIPED {
         (*o).sums = stripe_add(params.stripes, density_of(params.stripes), vec2f((*o).sums.sum, (*o).sums.weight), (*o).z);
     }
@@ -104,8 +103,7 @@ fn iterate() {
                     o.z = scaled(start.w, start.k);
                     iterations = start.n;
                     if SHADED {
-                        let e = start.k - params.scale_exponent;
-                        o.dz = dz_from(start.slope, e);
+                        o.dz = dz_of(start);
                     }
                 }
             }

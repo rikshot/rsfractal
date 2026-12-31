@@ -103,8 +103,8 @@ impl Bins {
 /// `μ` at each rank `j / QUANTILES`, and the reciprocal of each gap, or 0 for no gap.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Quantiles {
-    pub q: Vec<f32>,
-    pub r: Vec<f32>,
+    q: Vec<f32>,
+    r: Vec<f32>,
 }
 
 impl Quantiles {
@@ -152,7 +152,7 @@ impl Quantiles {
         Self { q, r }
     }
 
-    pub fn blend(&self, new: &Self, alpha: f64) -> Self {
+    fn blend(&self, new: &Self, alpha: f64) -> Self {
         let q = self
             .q
             .iter()
@@ -163,7 +163,7 @@ impl Quantiles {
     }
 
     /// From 0 to 1. Must match `histogram_rank` in `colour.wgsl`.
-    pub fn rank(&self, mu: f32) -> f32 {
+    pub(crate) fn rank(&self, mu: f32) -> f32 {
         if mu <= self.q[0] {
             return 0.0;
         }

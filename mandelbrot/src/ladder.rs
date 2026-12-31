@@ -9,13 +9,15 @@ use std::sync::Arc;
 use dashu::complex::CBig;
 use rayon::prelude::*;
 
-use crate::cells::{DEEP, Layout, Split};
-use crate::float::{chebyshev, cmul_flushed, exponent_f64, flush, fma, frexp_exponent, ldexp, norm_sq, pow2};
-use crate::jumps::{EXTENT, JUMP_TERMS, RUNGS, Spread, WIDEST_RUNG, add, along, over};
-use crate::mandelbrot::with_precision;
-use crate::perturbation::{cmul, complex_from_f64};
+use crate::cells::{DEEP, Layout, Split, WIDE};
+use crate::float::{
+    along, chebyshev, cmul_flushed, exponent_f64, flush, fma, frexp_exponent, horner, ldexp, norm_sq, pow2,
+};
+use crate::jumps::{JUMP_TERMS, RUNGS, Spread, WIDEST_RUNG, slope_of};
+use crate::perturbation::{complex_from_f64, with_precision};
+use crate::plane::{add, cmul, largest, over, times};
 use crate::returns::Map;
-use crate::series::{Precise, horner, stepped};
+use crate::series::{Precise, stepped};
 use crate::wide;
 
 const ORDER: usize = JUMP_TERMS + 2;
@@ -24,7 +26,7 @@ const ORDER: usize = JUMP_TERMS + 2;
 const TOLERANCE: f64 = 1.0 / (1u32 << 25) as f64;
 
 /// Smaller squares than this are too small for the table of jumps, which has its own rungs for others.
-const SMALLEST: i32 = WIDEST_RUNG - RUNGS as i32 + 2;
+pub(crate) const SMALLEST: i32 = WIDEST_RUNG - RUNGS as i32 + 2;
 
 /// A path that ends closer to zero than `2^NEXT_TO_ZERO` counts as a return.
 const NEXT_TO_ZERO: i32 = -10;
@@ -33,8 +35,8 @@ const NEXT_TO_ZERO: i32 = -10;
 /// `2^-9` pixels.
 const HELD: i32 = 30;
 
-/// The most rungs that a pixel climbs. Must match `ladder.wgsl`.
-const MOST_RUNGS: usize = 1000;
+/// The most rungs that a pixel climbs.
+pub(crate) const MOST_RUNGS: usize = 1000;
 
 /// Shorter periods aren't worth it.
 const SHORTEST: usize = 8;
@@ -42,7 +44,7 @@ const SHORTEST: usize = 8;
 /// Where the points `w`, for `|w| ≤ 2^e`, are after `steps` steps: at `base + 2^exponent·(rest + Σ termsⱼ·(w/2^e)^j)`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
-pub struct Rung {
+struct Rung {
     base: [f32; 2],
     exponent: i32,
     steps: u32,
@@ -89,6 +91,7 @@ struct Found {
     terms: [[f64; 2]; JUMP_TERMS],
 }
 
+/// Not [`crate::plane::size`], as the square of some would underflow.
 fn size(v: [f64; 2]) -> f64 {
     v[0].hypot(v[1])
 }
@@ -118,7 +121,7 @@ fn way(orbit: Precise, e: i32) -> Found {
         if size(z) < 2.0 * radius {
             break;
         }
-        let twice = z.map(|part| 2.0 * part);
+        let twice = times(z, 2.0);
         terms = stepped(&terms, twice);
         slope = cmul(slope, twice);
         // After a return the pixel's own `c` would count anew.
@@ -131,7 +134,7 @@ fn way(orbit: Precise, e: i32) -> Found {
         radius = std::f64::consts::SQRT_2 * sizes.iter().sum::<f64>();
         let land = orbit.at(n + 1);
         let dropped: f64 = sizes[JUMP_TERMS..].iter().sum();
-        if !(dropped <= TOLERANCE * sizes[0] && size(land) + radius <= EXTENT) {
+        if !(dropped <= TOLERANCE * sizes[0] && size(land) + radius <= WIDE.extent()) {
             break;
         }
         // Land where the pixels are far apart.
@@ -190,7 +193,7 @@ pub(crate) struct Out {
 
 /// `v = mantissa·2^exponent`, with the larger part in `[½, 1)`.
 fn split_exponent(v: [f64; 2]) -> ([f64; 2], i32) {
-    let exponent = exponent_f64(v[0].abs().max(v[1].abs())) + 1;
+    let exponent = exponent_f64(largest(v)) + 1;
     (v.map(|part| wide::ldexp(part, -exponent)), exponent)
 }
 
@@ -244,51 +247,52 @@ fn rounds(orbit: Precise, radius: f64) -> Vec<Round> {
                 });
             }
         }
-        let twice = z.map(|part| 2.0 * part);
+        let twice = times(z, 2.0);
         second_term = add(
             cmul(twice, second_term),
             cmul(first_term, first_term.map(|part| part / half)),
         );
         first_term = cmul(twice, first_term);
-        let part = over(first_term.map(|part| part / half));
-        kappa = [kappa[0] + part[0], kappa[1] + part[1]];
+        kappa = add(kappa, over(first_term.map(|part| part / half)));
     }
     found
 }
 
 impl Ladder {
     /// For pixels at most `radius` from the reference and `pixel` apart. `None` unless they return next to zero. Takes one
-    /// of the `kept` ladders of the orbit if it is the same.
-    pub(crate) fn build<'a>(
-        orbit: Precise,
-        radius: f64,
-        pixel: f64,
-        kept: impl Iterator<Item = &'a Arc<Self>> + Clone,
-    ) -> Option<Arc<Self>> {
+    /// of the `kept` ladders of the orbit if it serves.
+    pub(crate) fn build(orbit: Precise, radius: f64, pixel: f64, kept: &[Arc<Self>]) -> Option<Arc<Self>> {
         if orbit.len() < 3 || !pixel.is_normal() {
             return None;
         }
-        let works = |round: Round| {
+        let of = |round: Round| {
             let apart = round.reach / radius * pixel;
             let flat = round.bend * round.reach.powi(2).max(pow2(4)) <= MOVED * apart;
-            let (a, a_exp) = round.a;
-            if flat {
-                return Some((round, None));
-            }
-            // The bend of a smaller one can't matter.
-            let a = (a_exp < 256).then(|| a.map(|part| wide::ldexp(part, a_exp)))?;
-            let by_c = cmul(cmul(a, a), round.kappa);
-            let same = kept.clone().find(|ladder| {
-                let serves = |map: &Arc<Map>| map.serves(round.reach, apart);
-                ladder.period as usize == round.period && ladder.map.as_ref().is_some_and(serves)
+            let same = kept.iter().find(|ladder| {
+                let serves = match &ladder.map {
+                    Some(map) => !flat && map.serves(round.reach, apart),
+                    None => flat,
+                };
+                ladder.period as usize == round.period && serves
             });
-            let map = match same {
-                Some(ladder) => ladder.map.clone(),
-                None => Map::new(orbit, round.period, a, by_c, round.reach, apart).map(Arc::new),
+            if let Some(same) = same {
+                return Some(same.clone());
+            }
+            let map = if flat {
+                None
+            } else {
+                // The bend of a smaller one can't matter.
+                let (a, a_exp) = round.a;
+                let a = (a_exp < 256).then(|| a.map(|part| wide::ldexp(part, a_exp)))?;
+                let by_c = cmul(cmul(a, a), round.kappa);
+                Some(Arc::new(Map::new(orbit, round.period, a, by_c, round.reach, apart)?))
             };
-            Some((round, Some(map?)))
+            Some(Arc::new(Self::new(orbit, radius, pixel, round, map)))
         };
-        let (round, map) = rounds(orbit, radius).into_iter().rev().take(TRIES).find_map(works)?;
+        rounds(orbit, radius).into_iter().rev().take(TRIES).find_map(of)
+    }
+
+    fn new(orbit: Precise, radius: f64, pixel: f64, round: Round, map: Option<Arc<Map>>) -> Self {
         let Round {
             period,
             a: (a, a_exp),
@@ -296,17 +300,6 @@ impl Ladder {
             bend,
             ..
         } = round;
-        let is_same = |ladder: &&Arc<Self>| {
-            let same_map = match (&ladder.map, &map) {
-                (None, None) => true,
-                (Some(old), Some(new)) => Arc::ptr_eq(old, new),
-                _ => false,
-            };
-            ladder.period as usize == period && same_map
-        };
-        if let Some(same) = kept.clone().find(is_same) {
-            return Some(same.clone());
-        }
         let square = cmul(a, a);
         let narrow = |v: [f64; 2]| v.map(|part| part as f32);
         // `|ζ²/a²|` of a pixel that leaves is at least this.
@@ -320,7 +313,7 @@ impl Ladder {
             .into_par_iter()
             .map(|e| Rung::pack(&way(orbit, e)))
             .collect();
-        Some(Arc::new(Self {
+        Self {
             period: period as u32,
             by_c: (cmul(square, kappa), 2 * a_exp),
             kappa: narrow(kappa),
@@ -331,7 +324,7 @@ impl Ladder {
             map,
             lowest,
             rungs,
-        }))
+        }
     }
 
     /// The bailout of an inner view for pixels this far apart.
@@ -388,11 +381,7 @@ impl Ladder {
         layout: &Layout,
     ) -> Option<Out> {
         let spread_of = |([re, im], exponent): ([f32; 2], i32)| {
-            let start = Spread {
-                mantissa: 1.0,
-                exponent: spread + 2 * (exponent + k0),
-            };
-            start.times(norm_sq(re, im)).exponent
+            Spread::of(spread + 2 * (exponent + k0)).times(norm_sq(re, im)).exponent
         };
         // z² + κ·δc, as u·2^e.
         let own = cmul_flushed(self.kappa, d0);
@@ -435,8 +424,7 @@ impl Ladder {
             };
             let u_in = u.map(|part| ldexp(part, -up));
             let landed = along(u_in, horner(&rung.terms, u_in), rung.rest);
-            let terms: [_; JUMP_TERMS] = std::array::from_fn(|j| rung.terms[j].map(|part| (j + 1) as f32 * part));
-            let by_c = cmul_flushed(horner(&terms, u_in), by_u);
+            let by_c = cmul_flushed(slope_of(&rung.terms, u_in), by_u);
             let shift = frexp_exponent(chebyshev(by_c[0], by_c[1]));
             // `u_in` is z² over 2^(e + up), and what comes out over 2^exponent.
             let next = (

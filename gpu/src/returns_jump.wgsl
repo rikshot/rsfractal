@@ -47,8 +47,7 @@ fn iterate() {
             } else {
                 // The start for following the reference is a longer one.
                 let start = start_of(point);
-                let e = start.k - params.scale_exponent;
-                walk.dz = dz_from(start.slope, e);
+                walk.dz = dz_of(start);
                 walk.at = landing_beside(reference_at(start.m), scaled(start.w, start.k), tail_at(start.m)).at;
                 walk.n = start.n;
                 walk.spread = Spread(1.0, start.spread);

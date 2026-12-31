@@ -17,35 +17,10 @@ var<storage, read> bla_coefficients: array<vec4f>;
 @group(0) @binding(4)
 var<storage, read> bla_radii: array<u32>;
 
-// `PackedRow` in la.rs.
-struct Row {
-    a: vec2f,
-    b: vec2f,
-    a_exp: i32,
-    b_exp: i32,
-    t: f32,
-    t_exp: i32,
-    tc: f32,
-    tc_exp: i32,
-    len: u32,
-    coarser: u32,
-}
-
-@group(0) @binding(5)
-var<storage, read> la_rows: array<Row>;
-// `Starts::packed` in la.rs.
-@group(0) @binding(6)
-var<storage, read> la_starts: array<vec4u>;
-
 // `stripes::StripeTable`: a decay and a weight per run level, then from STRIPE_RUNS on the
 // reference's sums.
 @group(1) @binding(0)
 var<storage, read> stripe_table: array<f32>;
-
-const NO_ROW: u32 = 0xffffffffu;
-
-// Whether to use the LA table.
-override ROWS: bool;
 
 // Whether any run has a nonzero coefficient_exponent.
 override SCALED_RUNS: bool;
@@ -73,19 +48,6 @@ fn scaled_radius(word: u32, k: i32) -> f32 {
     return min(bitcast<f32>((u32(x + 127) << 23u) | ((word & 0x3ffu) << 13u)), 1e18);
 }
 
-// 2^-56. A smaller result is redone by rescaled_step: the terms f32 dropped could matter.
-const TINY: f32 = 1.3877787807814457e-17;
-
-// Replaces TINY while d is out of range, to send every step to rescaled_step.
-const OUT_OF_RANGE: f32 = 3.4028234663852886e38;
-
-// A pixel is inside once the peak of |dz/dz1| falls by this many bits in each of two windows
-// running.
-const CONTRACTION_BITS: i32 = 16;
-const CONTRACTION_START: u32 = 128u;
-// log2 of a zero derivative.
-const NO_PEAK: i32 = -536870912;
-
 fn outgrown(w_sq: f32, k: i32, pin_bits: i32) -> bool {
     return exponent_of(w_sq) - 1 + 2 * k >= 2 * pin_bits;
 }
@@ -108,126 +70,22 @@ struct Rescaled {
     k: i32,
 }
 
-// `fallback` is the scale if both terms are zero.
-fn rescaled_sum(a: vec2f, ea: i32, b: vec2f, eb: i32, fallback: i32) -> Rescaled {
-    var scale = max(scale_of(a, ea), scale_of(b, eb));
-    if scale == NO_SCALE {
-        scale = fallback;
-    }
-    return Rescaled(scaled(a, ea - scale) + scaled(b, eb - scale), scale);
-}
-
-// 2*Z*delta over 2^e_linear, and delta^2 over 2^2k.
-struct StepTerms {
-    linear: vec2f,
-    square: vec2f,
-    e_linear: i32,
-}
-
-fn step_terms(index: u32, w: vec2f, k: i32) -> StepTerms {
+// 2*Z*delta + delta^2 + dc with an exponent per term, for values out of f32's range.
+fn rescaled_step(index: u32, w: vec2f, k: i32, d0: vec2f, k0: i32) -> Rescaled {
     let z = reference_orbit[index];
     let e_re = select(i32(z.y), -1073741824, z.x == 0.0);
     let e_im = select(i32(z.w), -1073741824, z.z == 0.0);
     let e_z = max(e_re, e_im);
     let zm = vec2f(scale_by(z.x, e_re - e_z), scale_by(z.z, e_im - e_z));
-    return StepTerms(
-        2.0 * cmul(zm, w),
-        vec2f((w.x - w.y) * (w.x + w.y), 2.0 * w.x * w.y),
-        e_z + k,
-    );
-}
-
-// `Starts::at`: the first row to try from index m.
-fn la_start(m: u32) -> u32 {
-    let word = la_starts[m >> 6u];
-    let bit = 1u << (m & 31u);
-    let high = (m & 32u) != 0u;
-    let bits = select(word.x, word.y, high);
-    if (bits & bit) == 0u {
-        return NO_ROW;
-    }
-    let before = countOneBits(bits & (bit - 1u)) + select(0u, countOneBits(word.x), high);
-    let at = word.z + before;
-    return la_starts[params.la_words + (at >> 2u)][at & 3u];
-}
-
-struct Size {
-    e: i32,
-    mantissa: u32,
-}
-
-fn size_of(v: vec2f, e: i32) -> Size {
-    let largest = chebyshev(v);
-    if largest == 0.0 {
-        return Size(NO_SCALE, 0u);
-    }
-    return Size(exponent_of(largest) + e, bitcast<u32>(largest) & 0x7fffffu);
-}
-
-fn below(size: Size, t: f32, t_exp: i32) -> bool {
-    return t != 0.0 && (size.e < t_exp || (size.e == t_exp && size.mantissa < (bitcast<u32>(t) & 0x7fffffu)));
-}
-
-// The row taken and the correction after it. If `failed`, don't try again until the next
-// rebase.
-struct Climb {
-    row: u32,
-    failed: bool,
-    w: vec2f,
-    k: i32,
-}
-
-// `LaTable::pass`: the longest row from m that holds, if no shorter than `longer_than`.
-fn climb(m: u32, w: vec2f, k: i32, d0: vec2f, k0: i32, max_stride: u32, longer_than: u32) -> Climb {
-    let first = la_start(m);
-    if first == NO_ROW {
-        return Climb(NO_ROW, false, w, k);
-    }
-    let dc = size_of(d0, k0);
-    var candidate = la_rows[first];
-    if candidate.len > max_stride || !below(dc, candidate.tc, candidate.tc_exp) {
-        return Climb(NO_ROW, true, w, k);
-    }
-    // p = 2*Z*delta + delta^2.
-    let terms = step_terms(m, w, k);
-    let p = rescaled_sum(terms.linear, terms.e_linear, terms.square, 2 * k, k);
-    let size = size_of(p.w, p.k);
-    var found = NO_ROW;
-    var row = first;
-    // `MAX_STAGES` in la.rs.
-    for (var i = 0u; i < 64u; i++) {
-        if candidate.len > max_stride
-            || !below(dc, candidate.tc, candidate.tc_exp)
-            || !below(size, candidate.t, candidate.t_exp) {
-            break;
-        }
-        found = row;
-        row = candidate.coarser;
-        if row == NO_ROW {
-            break;
-        }
-        candidate = la_rows[row];
-    }
-    if found == NO_ROW {
-        return Climb(NO_ROW, true, w, k);
-    }
-    let taken = la_rows[found];
-    if taken.len < longer_than {
-        return Climb(NO_ROW, false, w, k);
-    }
-    let landed = rescaled_sum(cmul(taken.a, p.w), taken.a_exp + p.k, cmul(taken.b, d0), taken.b_exp + k0, k);
-    return Climb(found, false, landed.w, landed.k);
-}
-
-// 2*Z*delta + delta^2 + dc with an exponent per term, for values out of f32's range.
-fn rescaled_step(index: u32, w: vec2f, k: i32, d0: vec2f, k0: i32) -> Rescaled {
-    let terms = step_terms(index, w, k);
-    var scale = max(max(scale_of(terms.linear, terms.e_linear), scale_of(terms.square, 2 * k)), scale_of(d0, k0));
+    let linear = 2.0 * cmul(zm, w);
+    let square = vec2f((w.x - w.y) * (w.x + w.y), 2.0 * w.x * w.y);
+    let e_linear = e_z + k;
+    var scale = max(max(scale_of(linear, e_linear), scale_of(square, 2 * k)), scale_of(d0, k0));
     if scale == NO_SCALE {
         scale = k;
     }
     return Rescaled(
-        (scaled(terms.linear, terms.e_linear - scale) + scaled(terms.square, 2 * k - scale)) + scaled(d0, k0 - scale),
+        (scaled(linear, e_linear - scale) + scaled(square, 2 * k - scale)) + scaled(d0, k0 - scale),
         scale,
     );
 }
@@ -385,10 +243,7 @@ fn stripe_pass(sums: StripeSum, m: u32, stride: u32, full: vec2f, w: vec2f, k: i
 // a*w + b*d, over 2^coefficient_exponent(entry).
 fn run(entry: u32, w: vec2f, d: vec2f) -> vec2f {
     let c = bla_coefficients[entry];
-    return vec2f(
-        fma(c.x, w.x, fma(-c.y, w.y, fma(c.z, d.x, -(c.w * d.y)))),
-        fma(c.x, w.y, fma(c.y, w.x, fma(c.z, d.y, c.w * d.x))),
-    );
+    return along(c.xy, w, cmul(c.zw, d));
 }
 
 // Steps between checks for a finished pixel. Tuned: refilling puts neighbouring workers out of
@@ -406,7 +261,7 @@ fn iterate() {
     let one_s_sq = one_s * one_s;
     let one_s_inverse = ldexp(1.0, -one_k);
     let pins = params.bailout <= PINNED_BAILOUT;
-    let alone = !ROWS && params.bla_levels == 0u;
+    let alone = params.bla_levels == 0u;
     let pin_bits = select(PIN_BITS, PIN_BITS_ALONE, alone);
     let pinned_least = select(PINNED_LEAST, PINNED_LEAST_ALONE, alone);
     let orbit_len = arrayLength(&reference_orbit);
@@ -434,8 +289,6 @@ fn iterate() {
     var full_norm_sq: f32;
     var escaped: bool;
     var done = true;
-    // Off from a failed climb until the next rebase.
-    var armed: bool;
     var pinned: bool;
 
     loop {
@@ -448,8 +301,7 @@ fn iterate() {
             if !in_region(pixel) {
                 continue;
             }
-            let at = centre_of(pixel);
-            d0 = fma(vec2f(at.x), params.d_step_x, at.y * params.d_step_y) + params.d_origin;
+            d0 = d_of(pixel);
             w = vec2f(0.0, 0.0);
             k = k_start;
             at_k = scale_at(k, d0, k0);
@@ -472,8 +324,7 @@ fn iterate() {
             escaped = false;
             done = false;
             pinned = FIXED_SCALE;
-            armed = true;
-            let start = start_of(at);
+            let start = start_of(centre_of(pixel));
             // Stripe sums need every iteration.
             if !STRIPED && start.n > 0u {
                 w = start.w;
@@ -494,8 +345,7 @@ fn iterate() {
                 }
                 full = fma(vec2f(at_k.s), w, z);
                 if SHADED {
-                    let e = start.k - k0;
-                    dz = dz_from(start.slope, e);
+                    dz = dz_of(start);
                 }
                 if WATCHED {
                     watch.next = max(CONTRACTION_START, 2u << firstLeadingBit(n));
@@ -579,7 +429,6 @@ fn iterate() {
             if full_norm_sq < norm_sq(w) * one_s_sq {
                 w = full * one_s_inverse;
                 m = 0u;
-                armed = true;
                 z = vec2f(0.0, 0.0);
                 if !FIXED_SCALE && norm_sq(w) < pinned_least * pinned_least {
                     break;
@@ -590,7 +439,6 @@ fn iterate() {
             if m + 1u >= orbit_len {
                 w = full * one_s_inverse;
                 m = 0u;
-                armed = true;
                 z = vec2f(0.0, 0.0);
             }
             let mag_sq = norm_sq(w);
@@ -625,18 +473,6 @@ fn iterate() {
             } else {
                 next = exact_step(z, full, w, at_k.d);
             }
-            // Take a row of the LA table if it's no shorter than the run or step.
-            var row = NO_ROW;
-            if ROWS && armed && at_k.tiny == TINY {
-                let up = climb(m, w, k, d0, k0, min(cap - n, orbit_len - 1u - m), stride);
-                armed = !up.failed;
-                if up.row != NO_ROW {
-                    row = up.row;
-                    next = up.w;
-                    stride = la_rows[row].len;
-                    exponent = up.k - k;
-                }
-            }
             let rescaled = chebyshev(next) < at_k.tiny;
             // One branch for both changes of scale: a second slows down every pass, even
             // untaken.
@@ -655,19 +491,14 @@ fn iterate() {
                 w = next;
             }
             if WATCHED && n > 0u {
-                if ROWS && row != NO_ROW {
-                    watch = watch_apply(watch, cmul(la_rows[row].a, twice_z.w), la_rows[row].a_exp + twice_z.k);
-                } else if stride > 1u {
+                if stride > 1u {
                     watch = watch_apply(watch, bla_coefficients[found.y].xy, exponent);
                 } else {
                     watch = watch_apply(watch, twice_z.w, twice_z.k);
                 }
             }
             if SHADED {
-                if ROWS && row != NO_ROW {
-                    let r = la_rows[row];
-                    dz = dz_row(dz, r.a, r.a_exp, r.b, r.b_exp, twice_z.w, twice_z.k);
-                } else if stride > 1u {
+                if stride > 1u {
                     let c = bla_coefficients[found.y];
                     dz = dz_run(dz, c.xy, c.zw, exponent);
                 } else {
@@ -712,7 +543,6 @@ fn iterate() {
                 if m + 1u >= orbit_len || closer {
                     w = sum;
                     m = 0u;
-                    armed = true;
                     z = vec2f(0.0, 0.0);
                 }
             }
@@ -735,12 +565,11 @@ fn iterate() {
             }
         }
         if done {
-            let distance = Distance(params.distance_scale, params.distance_bias);
             var stripes = 0.0;
             if STRIPED {
                 stripes = stripe_average(params.stripes, sums, full_norm_sq);
             }
-            keep(pixel, escaped, n, full_norm_sq, full, stripes, dz, distance);
+            finish(pixel, escaped, n, full_norm_sq, full, stripes, dz);
         }
     }
 }

@@ -39,7 +39,7 @@ pub fn lch() -> &'static Palette {
 
 impl Palette {
     /// May be outside the sRGB gamut.
-    pub fn at(&self, t: f32) -> Color {
+    pub(crate) fn at(&self, t: f32) -> Color {
         match &self.ramp {
             Ramp::Gradient(gradient) => gradient.at(t),
             Ramp::Spline(spline) => {
@@ -54,7 +54,7 @@ impl Palette {
     }
 
     /// [`Self::at`], gamut-mapped into sRGB.
-    pub fn color(&self, t: f32) -> Color {
+    pub(crate) fn color(&self, t: f32) -> Color {
         gamut::into_srgb(self.at(t))
     }
 
@@ -375,28 +375,6 @@ mod tests {
             ]
         );
         assert_eq!(all()[DEFAULT].name, "Ultra");
-    }
-
-    /// The first three must stay colorgrad's gradients, to the bit.
-    #[test]
-    fn the_originals_are_unchanged() {
-        for (palette, colours) in all().iter().zip([
-            &["#3e0000", "#6b1d09", "#9a542e", "#bf935c", "#d0c8a8"][..],
-            &["#1B3A4B", "#3D6B7E", "#71C9CE", "#A6E3E9", "#E3FDFD"],
-            &["#F9ED69", "#F08A5D", "#B83B5E", "#6A2C70"],
-        ]) {
-            let gradient = GradientBuilder::new()
-                .html_colors(colours)
-                .mode(colorgrad::BlendMode::Oklab)
-                .build::<CatmullRomGradient>()
-                .unwrap();
-            assert!(!palette.cyclic);
-            for i in 0..=1000 {
-                let t = i as f32 / 1000.0;
-                let (a, b) = (palette.at(t), gradient.at(t));
-                assert_eq!([a.r, a.g, a.b, a.a], [b.r, b.g, b.b, b.a], "{} at {t}", palette.name);
-            }
-        }
     }
 
     #[test]

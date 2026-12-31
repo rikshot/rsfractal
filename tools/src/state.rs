@@ -12,7 +12,7 @@ pub fn path(arg: &str) -> PathBuf {
     }
 }
 
-pub fn name(arg: &str) -> String {
+fn name(arg: &str) -> String {
     path(arg)
         .canonicalize()
         .ok()
@@ -26,7 +26,7 @@ pub fn read(arg: &str) -> String {
 }
 
 /// `size` keeps the horizontal zoom. The reference orbit isn't computed yet; see [`ready`].
-pub fn load(arg: &str, size: Option<(usize, usize)>) -> Mandelbrot {
+fn load(arg: &str, size: Option<(usize, usize)>) -> Mandelbrot {
     let mut m = Mandelbrot::load_state(&read(arg)).unwrap_or_else(|e| panic!("{}: {e}", path(arg).display()));
     if let Some((width, height)) = size {
         m.set_resolution(width, height);
@@ -34,7 +34,7 @@ pub fn load(arg: &str, size: Option<(usize, usize)>) -> Mandelbrot {
     m
 }
 
-pub fn ready(arg: &str, size: Option<(usize, usize)>) -> Mandelbrot {
+fn ready(arg: &str, size: Option<(usize, usize)>) -> Mandelbrot {
     let mut m = load(arg, size);
     m.update_perturbation_state();
     m

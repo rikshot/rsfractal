@@ -10,7 +10,7 @@ mod timer;
 
 pub use renderer::{
     Accumulation, ColourParams, FRACTAL_FORMAT, FractalResources, Frame, MandelbrotRenderer, PaletteKey, Planes,
-    Uniforms, cleared, read_back, read_buffer, texture,
+    Uniforms, cleared, read_back, texture,
 };
 pub use timer::GpuTimer;
 pub use wgpu;

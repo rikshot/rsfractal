@@ -79,7 +79,7 @@ pub fn delta_eok(x: [f64; 3], y: [f64; 3]) -> f64 {
 
 /// Oklab from linear sRGB, with Ottosson's matrices. Also works for colours outside
 /// the gamut.
-pub fn oklab([r, g, b]: [f64; 3]) -> [f64; 3] {
+pub(crate) fn oklab([r, g, b]: [f64; 3]) -> [f64; 3] {
     let l = (0.412_221_470_8 * r + 0.536_332_536_3 * g + 0.051_445_992_9 * b).cbrt();
     let m = (0.211_903_498_2 * r + 0.680_699_545_1 * g + 0.107_396_956_6 * b).cbrt();
     let s = (0.088_302_461_9 * r + 0.281_718_837_6 * g + 0.629_978_700_5 * b).cbrt();

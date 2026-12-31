@@ -8,15 +8,14 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
-rsfractal-mandelbrot.workspace = true
+rsfractal-mandelbrot = { workspace = true, features = ["testing"] }
 dashu.workspace = true
 serde_json = "*"
 image.workspace = true
 rsfractal-gpu = { workspace = true, features = ["testing"] }
-bytemuck.workspace = true
 rayon.workspace = true
-clap = { workspace = true, features = ["env"] }
+clap.workspace = true
 
 [dev-dependencies]
 playwright-rs = "*"
-tokio = { version = "*", features = ["macros", "rt-multi-thread", "time"] }
+tokio = { version = "*", features = ["macros", "rt", "time"] }

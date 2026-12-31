@@ -15,30 +15,6 @@ use crate::mandelbrot::{Mandelbrot, Sampler, pixel_centre};
 use crate::shading::{ShadingParams, Track};
 use crate::stripes::Stripe;
 
-struct BitVec {
-    data: Vec<u64>,
-}
-
-impl BitVec {
-    fn new(size: usize) -> Self {
-        Self {
-            data: vec![0; size.div_ceil(64)],
-        }
-    }
-
-    #[inline]
-    fn get(&self, index: usize) -> bool {
-        let (word, bit) = (index / 64, index % 64);
-        self.data[word] & (1 << bit) != 0
-    }
-
-    #[inline]
-    fn set(&mut self, index: usize) {
-        let (word, bit) = (index / 64, index % 64);
-        self.data[word] |= 1 << bit;
-    }
-}
-
 /// Not computed yet. The markers are NaNs that [`position_bits`] never returns.
 pub(crate) const UNSET: u32 = u32::MAX;
 
@@ -120,7 +96,7 @@ pub(crate) struct BoundaryScanner<'a, D: Track, S: Stripe> {
     /// Every pixel's stripe sum before its first iteration.
     start: S,
     tile: Tile,
-    queued: BitVec,
+    queued: Vec<bool>,
     queue: VecDeque<usize>,
     /// `(index, |z|², iterations, ∂z/∂c, stripe sum)` of [`ESCAPED`] pixels.
     escaped: Vec<(usize, f32, usize, D, S)>,
@@ -144,7 +120,7 @@ impl<'a, D: Track, S: Stripe> BoundaryScanner<'a, D, S> {
             shaded,
             start,
             tile,
-            queued: BitVec::new(width * height),
+            queued: vec![false; width * height],
             queue: VecDeque::with_capacity((width + height) * 2),
             escaped: Vec::with_capacity(POSITION_BATCH),
             iterated: 0,
@@ -160,11 +136,9 @@ impl<'a, D: Track, S: Stripe> BoundaryScanner<'a, D, S> {
 
     fn add_queue(&mut self, index: usize) {
         let local_index = self.local_index(index);
-        if self.queued.get(local_index) {
-            return;
+        if !std::mem::replace(&mut self.queued[local_index], true) {
+            self.queue.push_back(index);
         }
-        self.queued.set(local_index);
-        self.queue.push_back(index);
     }
 
     #[inline]
@@ -254,7 +228,7 @@ impl<'a, D: Track, S: Stripe> BoundaryScanner<'a, D, S> {
                             .shade(lut, params, *norm_sq, *iterations, Some(dz), stripes),
                     )
                 }
-                None => position_bits(self.mandelbrot.position(*norm_sq, *iterations, stripes)),
+                None => position_bits(self.mandelbrot.striped_position(*norm_sq, *iterations, stripes)),
             };
             self.store(*index, bits);
         }

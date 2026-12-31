@@ -3,6 +3,8 @@
 // explicit fma. So every multiply that feeds an add is an fma, nested as in the Rust code, and
 // there is no float division or library log2, exp2 or pow.
 //
+// Constants that no shader declares come from mandelbrot/src/shader.rs.
+//
 // wgpu's loop bounding is off for the fractal shaders (`fractal_module` in renderer.rs), so
 // every loop needs its own limit.
 
@@ -15,6 +17,11 @@ fn pow2(e: i32) -> f32 {
     return bitcast<f32>(u32(e + 127) << 23u);
 }
 
+// 2^e, or zero if that is too small.
+fn least_pow2(e: i32) -> f32 {
+    return pow2(max(e, -127));
+}
+
 fn chebyshev(v: vec2f) -> f32 {
     return max(abs(v.x), abs(v.y));
 }
@@ -22,6 +29,16 @@ fn chebyshev(v: vec2f) -> f32 {
 // `float::cmul_flushed`.
 fn cmul(a: vec2f, b: vec2f) -> vec2f {
     return vec2f(fma(a.x, b.x, -(a.y * b.y)), fma(a.x, b.y, a.y * b.x));
+}
+
+// c0 + u*c1 for complex numbers.
+fn along(u: vec2f, c1: vec2f, c0: vec2f) -> vec2f {
+    return vec2f(fma(u.x, c1.x, fma(-u.y, c1.y, c0.x)), fma(u.x, c1.y, fma(u.y, c1.x, c0.y)));
+}
+
+// z^2 + c, without the cancellation in re^2 - im^2.
+fn square_plus(z: vec2f, c: vec2f) -> vec2f {
+    return vec2f(fma(z.x - z.y, z.x + z.y, c.x), fma(2.0 * z.x, z.y, c.y));
 }
 
 // frexp's exponent; -126 for zero.
@@ -76,8 +93,7 @@ fn exp2_(y_in: f32) -> f32 {
     p = fma(p, f, 5.5503325e-2);
     p = fma(p, f, 2.4022647e-1);
     p = fma(p, f, 6.931472e-1);
-    let scale = bitcast<f32>(u32(i32(whole) + 127) << 23u);
-    return fma(p, f, 1.0) * scale;
+    return fma(p, f, 1.0) * pow2(i32(whole));
 }
 
 // For x >= 0.
@@ -138,7 +154,7 @@ fn dz_over(v: vec2f, e: i32) -> Dzdc {
     if e >= 0 {
         return Dzdc(v, e, dz_unit(e));
     }
-    return Dzdc(v * pow2(max(e, -127)), 0, 1.0);
+    return Dzdc(v * least_pow2(e), 0, 1.0);
 }
 
 // Keeps v within [2^-30, 2^30] where e >= 0 allows.
@@ -178,30 +194,17 @@ fn dz_step_scaled(d: Dzdc, t: vec2f, te: i32) -> Dzdc {
         let one = dz_unit(e);
         return dz_normalise(Dzdc(vec2f(p.x + one, p.y), e, one));
     }
-    let scale = pow2(max(e, -127));
+    let scale = least_pow2(e);
     return dz_normalise(Dzdc(vec2f(fma(p.x, scale, 1.0), p.y * scale), 0, 1.0));
 }
 
 // dz/dc <- 2^exponent * (a * dz/dc + b).
 fn dz_run(d: Dzdc, a: vec2f, b: vec2f, exponent: i32) -> Dzdc {
-    let bo = b * d.one;
-    var r = Dzdc(vec2f(fma(a.x, d.v.x, fma(-a.y, d.v.y, bo.x)), fma(a.x, d.v.y, fma(a.y, d.v.x, bo.y))), d.e, d.one);
+    var r = Dzdc(along(a, d.v, b * d.one), d.e, d.one);
     if exponent != 0 {
         r = dz_over(r.v, r.e + exponent);
     }
     return dz_normalise(r);
-}
-
-// dz/dc <- A * 2z * dz/dc + B, for A = a * 2^ae, B = b * 2^be and 2z = t * 2^te.
-fn dz_row(d: Dzdc, a: vec2f, ae: i32, b: vec2f, be: i32, t: vec2f, te: i32) -> Dzdc {
-    let term = cmul(cmul(a, t), d.v);
-    let term_e = ae + te + d.e;
-    let top = max(scale_of(term, term_e), scale_of(b, be));
-    if top == NO_SCALE {
-        return dz_new();
-    }
-    let v = term * pow2(max(term_e - top, -127)) + b * pow2(max(be - top, -127));
-    return dz_normalise(dz_over(v, top));
 }
 
 // log2 of 2|z| ln|z| / |dz/dc|, in pixels. No plain add feeds another: the compiler could
@@ -261,9 +264,6 @@ struct StripeSum {
 fn stripe_new() -> StripeSum {
     return StripeSum(0.0, 0.0, 0.0, 0.0);
 }
-
-// 2^-112.
-const STRIPE_TERM_FLOOR: f32 = 1.925929944387236e-34;
 
 // `stripes::rsqrt`. Ends in an fma, or the compiler could regroup a product taken of the
 // result.

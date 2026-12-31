@@ -1,12 +1,15 @@
 use std::time::Instant;
 
-use rsfractal_mandelbrot::mandelbrot::Mandelbrot;
-
 /// Time in ms, and `f`'s result.
 pub fn time<T>(f: impl FnOnce() -> T) -> (f64, T) {
     let started = Instant::now();
     let value = f();
     (started.elapsed().as_secs_f64() * 1000.0, value)
+}
+
+/// Zero of an empty whole.
+pub fn percent(part: usize, whole: usize) -> f64 {
+    100.0 * part as f64 / whole.max(1) as f64
 }
 
 pub fn sorted(mut values: Vec<f64>) -> Vec<f64> {
@@ -30,16 +33,4 @@ pub fn median_of(runs: usize, sample: impl FnMut() -> f64) -> f64 {
 
 pub fn median_time<T>(runs: usize, mut f: impl FnMut() -> T) -> f64 {
     median_of(runs, || time(&mut f).0)
-}
-
-/// Median render times. The views take turns, so that changes in the machine's speed affect them alike.
-pub fn alternating_renders<const N: usize>(runs: usize, views: [&Mandelbrot; N]) -> [f64; N] {
-    let mut pixels = vec![0u8; views[0].width * views[0].height * 4];
-    let mut times = [const { Vec::new() }; N];
-    for _ in 0..runs {
-        for (view, times) in views.iter().zip(&mut times) {
-            times.push(time(|| view.render(&mut pixels)).0);
-        }
-    }
-    times.map(median)
 }

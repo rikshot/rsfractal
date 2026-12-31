@@ -7,26 +7,6 @@
     <!-- Stops the browser asking for a favicon. -->
     <link rel="icon" href="data:," />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <!--
-        WebAssembly threads need a cross-origin isolated page. If the host does
-        not send the headers, coi-serviceworker.js adds them and reloads the
-        page once. It must be a classic script and run before the app loads.
-    -->
-    <script>
-        window.coi = {
-            // Safari has no credentialless policy, and would reload twice.
-            coepCredentialless: () => false,
-            // Reloading before the worker is active would not isolate the page.
-            doReload: async () => {
-                await navigator.serviceWorker.ready;
-                // Tells initializer.js that a failed load is no error.
-                window.coiReloading = true;
-                window.location.reload();
-            },
-        };
-    </script>
-    <script src="coi-serviceworker.js"></script>
-    <link data-trunk rel="copy-file" href="coi-serviceworker.js" />
     <link data-trunk
         rel="rust"
         data-wasm-opt="4"
@@ -65,9 +45,9 @@
     <canvas id="view"></canvas>
     <!-- Shown when the app cannot run. page.rs and initializer.js replace the text for other errors. -->
     <p id="message" role="alert" hidden>
-        rsfractal runs on WebAssembly threads, which a browser allows only on a cross-origin isolated page, and it has
-        not isolated this one. The page's service worker sets that up on https or localhost, but not in a private window
-        or with service workers turned off: try a regular window.
+        rsfractal runs on WebAssembly threads, which a browser allows only on a cross-origin isolated page, and this one
+        is not. Its server has to send two headers, "Cross-Origin-Opener-Policy: same-origin" and
+        "Cross-Origin-Embedder-Policy: require-corp", over https or on localhost.
     </p>
 </body>
 

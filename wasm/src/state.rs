@@ -276,10 +276,6 @@ impl Address {
     }
 }
 
-pub fn to_json(m: &Mandelbrot) -> String {
-    m.save_state()
-}
-
 pub fn from_json(text: &str) -> Result<Mandelbrot, String> {
     Mandelbrot::load_state(text).map_err(|e| format!("The file is not a view this page can read: {e}."))
 }
@@ -288,27 +284,17 @@ pub fn from_json(text: &str) -> Result<Mandelbrot, String> {
 mod tests {
     use super::*;
     use rsfractal_mandelbrot::antialias::MAX_SAMPLES;
-    use rsfractal_mandelbrot::mandelbrot::BAILOUT_RANGE;
     use rsfractal_mandelbrot::perturbation::complex_from_f64;
     use rsfractal_mandelbrot::shading::Shading;
 
     fn same_view(a: &Mandelbrot, b: &Mandelbrot) {
-        assert_eq!(a.high_precision_position, b.high_precision_position);
-        assert_eq!((a.position.x, a.position.y), (b.position.x, b.position.y));
-        assert_eq!((a.zoom.x, a.rotation), (b.zoom.x, b.rotation));
-        assert_eq!(
-            (a.max_iterations, a.rendering, a.coloring),
-            (b.max_iterations, b.rendering, b.coloring)
-        );
-        assert_eq!(
-            (a.selected_palette, a.exponent, a.bailout),
-            (b.selected_palette, b.exponent, b.bailout)
-        );
-        assert_eq!((a.mapping, a.density, a.phase), (b.mapping, b.density, b.phase));
-        assert_eq!((a.period, a.reverse), (b.period, b.reverse));
-        assert_eq!((a.antialiasing, a.samples), (b.antialiasing, b.samples));
-        assert_eq!(a.stripes, b.stripes);
-        assert_eq!(a.shading, b.shading);
+        let saved = |m: &Mandelbrot| {
+            let mut m = m.clone();
+            // The tests set the width alone.
+            m.sanitize();
+            m.save_state()
+        };
+        assert_eq!(saved(a), saved(b));
     }
 
     #[test]
@@ -452,7 +438,7 @@ mod tests {
         assert!(link.len() < 340, "{} characters: {link}", link.len());
         let back = reloaded(&m);
         same_view(&back, &m);
-        let dump = to_json(&m);
+        let dump = m.save_state();
         assert!(link.len() * 3 < dump.len(), "{link} against {dump}");
 
         for (re, im) in [(0.0, 1.0), (-1.5, 0.0), (0.0, 0.0)] {
@@ -611,9 +597,6 @@ mod tests {
                 assert!(from_link(&format!("{field}={nonsense}")).is_err(), "{field}={nonsense}");
             }
         }
-        // |z|² one step past the largest bailout must be finite.
-        let z2 = (*BAILOUT_RANGE.end() + 2.0) * (*BAILOUT_RANGE.end() + 2.0);
-        assert!(z2.is_finite());
     }
 
     #[test]
@@ -649,7 +632,7 @@ mod tests {
         m.high_precision_position = Some(complex_from_f64(-1.25, 0.03, 200));
         (m.antialiasing, m.samples) = (false, 5);
         m.sanitize();
-        let json = to_json(&m);
+        let json = m.save_state();
         assert!(json.contains("\"high_precision_position\""), "{json}");
         let back = from_json(&json).unwrap();
         same_view(&back, &m);

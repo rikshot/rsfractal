@@ -1,6 +1,6 @@
-use rsfractal_mandelbrot::antialias::srgb_decode_table;
 use rsfractal_mandelbrot::mandelbrot::{Coloring, Mandelbrot};
 use rsfractal_mandelbrot::palette;
+use rsfractal_mandelbrot::srgb::srgb_decode_table;
 
 /// `m` in every colouring, with its name: LCH, then the palettes in index order.
 pub fn colourings(m: &Mandelbrot) -> Vec<(&'static str, Mandelbrot)> {

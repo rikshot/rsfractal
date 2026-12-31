@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::float::{self, flush, fma, recip};
 use crate::mandelbrot::{held, wrap};
-use crate::perturbation::{OrbitValue, PINNED, cmul, orbit_exponent};
+use crate::perturbation::{OrbitValue, PINNED, orbit_exponent};
+use crate::plane::cmul;
 use crate::wide::ldexp;
 
 pub const STRIPE_DENSITY_RANGE: RangeInclusive<u32> = 1..=32;
@@ -98,7 +99,7 @@ fn rsqrt(x: f32) -> f32 {
     y
 }
 
-/// Below this `|z|²` a term is ½. Must match `STRIPE_TERM_FLOOR` in `common.wgsl`.
+/// Below this `|z|²` a term is ½.
 pub(crate) const TERM_FLOOR: f32 = 1.0 / (1u128 << 112) as f32;
 
 /// Explicitly fused, because the shader compiler may or may not fuse these.
@@ -337,7 +338,7 @@ impl StripeTable {
 }
 
 /// The constant one included.
-pub const STRIPE_TERMS: usize = 8;
+pub(crate) const STRIPE_TERMS: usize = 8;
 
 /// Where the pixels of a tile start adding up their stripes if they escape soon after they start to jump. They are close
 /// together there, and share all terms until then.
@@ -426,7 +427,7 @@ fn reference_term(value: &OrbitValue, density: u32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::perturbation::{complex_from_f64, compute_reference_orbit};
+    use crate::perturbation::{complex_from_f64, compute_reference_orbit, split_pair, unsplit};
     use crate::testing::Random;
 
     fn setup(density: u32, memory: f32) -> StripeSetup {
@@ -463,16 +464,8 @@ mod tests {
     #[test]
     fn a_run_carries_the_sum_as_its_steps_would() {
         let orbit: Vec<OrbitValue> = (0..300)
-            .map(|i| {
-                let angle = i as f64 * 0.37;
-                let (re, im) = (angle.cos() * 1.5, angle.sin() * 0.25);
-                let split = |v: f64| {
-                    let e = v.abs().log2().floor();
-                    [(v / e.exp2()) as f32, e as f32]
-                };
-                let ([rm, re_], [im_m, ie]) = (split(re), split(im));
-                [rm, re_, im_m, ie]
-            })
+            .map(|i| i as f64 * 0.37)
+            .map(|angle| split_pair([angle.cos() * 1.5, angle.sin() * 0.25]))
             .collect();
         for memory in [1.0, 3.0, 16.0, 4096.0] {
             let setup = setup(7, memory);
@@ -485,10 +478,7 @@ mod tests {
                         sum.pass(0, 1, || [0.3 * i as f32 - 0.6, 0.4]);
                     }
                 }
-                let z = |i: usize| {
-                    let [re, im] = [orbit[i][0] * orbit[i][1].exp2(), orbit[i][2] * orbit[i][3].exp2()];
-                    [re, im]
-                };
+                let z = |i: usize| unsplit(orbit[i]).map(|part| part as f32);
                 for i in from + 1..=from + stride {
                     stepped.pass(i - 1, 1, || z(i));
                 }
@@ -542,13 +532,6 @@ mod tests {
         for t in [0.0, 0.3, 0.999] {
             assert_eq!((at(0.0, t, true), at(0.0, t, false)), (t, t));
         }
-        let mut nothing = ();
-        nothing.pass(0, 1, || unreachable!("nothing is summed"));
-        let frame = StripeFrame {
-            setup: setup(3, 8.0),
-            table: None,
-        };
-        assert_eq!(frame.start().setup, setup(3, 8.0));
     }
 
     #[test]

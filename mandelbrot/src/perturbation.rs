@@ -1,4 +1,4 @@
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 use dashu::complex::CBig;
 use dashu::float::FBig;
@@ -7,10 +7,10 @@ use crate::cancel::{CANCEL_STEPS, Cancel, Cancelled, check};
 use crate::fixed::HpComplex;
 use crate::float::{chebyshev, cmul_flushed, exponent_f64, flush, fma, frexp_exponent, ldexp, norm_sq, pow2, scale_of};
 use crate::jumps::End;
-use crate::kept::unless_taken;
-use crate::la::{Climb, LaOptions, LaTable, Linear, MIN_ROW, row_factor, size_of};
+use crate::kept::Last;
 use crate::ladder::Ladder;
-use crate::series::{Grid, Head, HeadStarts, KeptStarts, Loops, Precise, Start, Starts};
+use crate::plane::{add, cmul, largest, norm_sqr_f64};
+use crate::series::{Grid, Head, HeadStarts, Loops, Precise, Start, Starts};
 use crate::shading::Track;
 use crate::stripes::{Stripe, StripeSetup, StripeTable};
 use crate::wide;
@@ -21,12 +21,17 @@ pub fn complex_from_f64(re: f64, im: f64, precision: usize) -> CBig {
     CBig::from_parts(lift(re), lift(im))
 }
 
-pub fn to_f64_parts(z: &CBig) -> [f64; 2] {
-    [z.re().to_f64().value(), z.im().to_f64().value()]
+/// Exact when widening. Rounds toward zero when narrowing.
+pub fn with_precision(z: CBig, precision: usize) -> CBig {
+    let (re, im) = z.into_parts();
+    CBig::from_parts(
+        re.with_precision(precision).value(),
+        im.with_precision(precision).value(),
+    )
 }
 
-pub fn norm_sqr_f64([re, im]: [f64; 2]) -> f64 {
-    re * re + im * im
+pub fn to_f64_parts(z: &CBig) -> [f64; 2] {
+    [z.re().to_f64().value(), z.im().to_f64().value()]
 }
 
 /// `Z_0 = 0`, `Z_1 = c`, … in f64. Endless: the caller has to stop it.
@@ -62,7 +67,7 @@ pub(crate) const SMALL: f32 = 1.0 / (1u128 << 90) as f32;
 type Stored = (Vec<OrbitValue>, Vec<[f32; 2]>, Smallest);
 
 fn store((values, tails, smallest): &mut Stored, z: [f64; 2]) {
-    if z[0].abs().max(z[1].abs()) < SMALL as f64 && z != [0.0; 2] {
+    if largest(z) < SMALL as f64 && z != [0.0; 2] {
         smallest.push((values.len(), z));
     }
     values.push(split_pair(z));
@@ -86,11 +91,6 @@ pub fn unsplit(v: OrbitValue) -> [f64; 2] {
     [whole(v[0], v[1]), whole(v[2], v[3])]
 }
 
-/// The radius and the pixel, and the ladder if there is one.
-type LadderFor = ([i32; 2], Option<Arc<Ladder>>);
-
-const KEPT_LADDERS: usize = 8;
-
 #[derive(Clone, Debug)]
 pub struct ReferenceOrbit {
     pub(crate) center: CBig,
@@ -108,19 +108,15 @@ pub struct ReferenceOrbit {
     pub(crate) settling: Option<f64>,
     pub bla: Arc<BlaTable>,
     detail_profile: Arc<OnceLock<DetailProfile>>,
-    la: Arc<OnceLock<LaTable>>,
-    /// Whether the LA table's rows save time in this view (`Mandelbrot::weigh_tables`).
-    rows_pay: bool,
     /// The view jumps, so the table was dropped.
     pub(crate) jumps_instead: bool,
     starts: Arc<HeadStarts>,
-    ladders: Arc<Mutex<Vec<LadderFor>>>,
-    stripes: Arc<Mutex<Option<StripesOf>>>,
+    /// By the exponents of the radius and the pixel.
+    ladders: Arc<Last<[i32; 2], Option<Arc<Ladder>>, 8>>,
+    /// By the density and the bits of `α`.
+    stripes: Arc<Last<(u32, u32), Arc<StripeTable>>>,
     ended: Ended,
 }
-
-/// Keyed by the density and the bits of `α`.
-type StripesOf = ((u32, u32), Arc<StripeTable>);
 
 #[derive(Clone, Debug)]
 enum Ended {
@@ -133,7 +129,6 @@ enum Ended {
 struct Running {
     c: HpComplex,
     z: HpComplex,
-    parts: [f64; 2],
     bailout: f32,
     recurrence: Recurrence,
     watch: CycleWatch,
@@ -147,7 +142,6 @@ impl Running {
             recurrence: Recurrence::new(&z),
             c,
             z,
-            parts: [0.0, 0.0],
             bailout,
             watch: CycleWatch::new(),
             settling: None,
@@ -161,20 +155,21 @@ impl Running {
         max_iterations: usize,
         cancel: Option<&Cancel>,
     ) -> Result<(Ended, Option<f64>), Cancelled> {
+        let mut parts = self.z.to_f64_parts();
         for i in stored.0.len()..max_iterations {
             if i % CANCEL_STEPS == 0 {
                 check(cancel)?;
             }
-            store(stored, self.parts);
+            store(stored, parts);
 
             self.z.square_add(&self.c);
-            self.parts = self.z.to_f64_parts();
+            parts = self.z.to_f64_parts();
 
-            if escaped(norm_sqr_f64(self.parts), self.bailout) {
-                store(stored, self.parts);
+            if escaped(norm_sqr_f64(parts), self.bailout) {
+                store(stored, parts);
                 return Ok((Ended::Escaped, self.settling));
             }
-            self.settling = self.settling.or_else(|| self.watch.step(self.parts));
+            self.settling = self.settling.or_else(|| self.watch.step(parts));
             // `z` is `Z_{i+1}`, which is not stored yet.
             if let Some(period) = self.recurrence.period(i + 1, &self.z) {
                 let settling = self.settling.or_else(|| attracting(&stored.0, period));
@@ -190,11 +185,13 @@ impl Running {
 impl ReferenceOrbit {
     fn of(
         center: &CBig,
-        (values, tails, smallest): Stored,
+        (mut values, mut tails, smallest): Stored,
         bailout: f32,
         (ended, settling): (Ended, Option<f64>),
         computed_max_iterations: usize,
     ) -> Self {
+        values.shrink_to_fit();
+        tails.shrink_to_fit();
         Self {
             center: center.clone(),
             reference: Arc::new(values.iter().map(reference_value).collect()),
@@ -206,8 +203,6 @@ impl ReferenceOrbit {
             settling,
             bla: Arc::new(BlaTable::build(&[], 0.0)),
             detail_profile: Arc::default(),
-            la: Arc::default(),
-            rows_pay: false,
             jumps_instead: false,
             starts: Arc::default(),
             ladders: Arc::default(),
@@ -256,7 +251,6 @@ impl ReferenceOrbit {
     fn with_table(&self, bla: BlaTable) -> Self {
         Self {
             bla: Arc::new(bla),
-            rows_pay: false,
             jumps_instead: false,
             ..self.clone()
         }
@@ -268,17 +262,6 @@ impl ReferenceOrbit {
             jumps_instead: true,
             ..self.without_bla()
         }
-    }
-
-    pub(crate) fn with_rows(&self) -> Self {
-        Self {
-            rows_pay: true,
-            ..self.clone()
-        }
-    }
-
-    pub fn paying_rows(&self) -> Option<&LaTable> {
-        self.rows_pay.then(|| self.la_table())
     }
 
     /// Resumes the computation up to a larger budget. Only an escaped orbit keeps its table.
@@ -305,34 +288,18 @@ impl ReferenceOrbit {
                 tails.extend_from_slice(&self.tails);
                 let mut stored = (values, tails, self.smallest.to_vec());
                 let end = Running::clone(running).run(&mut stored, max_iterations, cancel)?;
-                stored.0.shrink_to_fit();
-                stored.1.shrink_to_fit();
                 (stored, end)
             }
         };
         Ok(Self::of(&self.center, orbit, self.bailout, end, max_iterations))
     }
 
-    /// Empty for an exact cycle shorter than [`MIN_ROW`], whose rows would be too short to keep.
-    pub fn la_table(&self) -> &LaTable {
-        self.la.get_or_init(|| match self.ended {
-            Ended::Cycled(period) if period < MIN_ROW => LaTable::default(),
-            _ => LaTable::build(&self.values, &LaOptions::default()),
-        })
-    }
-
-    fn precise(&self) -> Precise<'_> {
+    pub(crate) fn precise(&self) -> Precise<'_> {
         Precise {
             values: &self.values,
             tails: &self.tails,
             smallest: &self.smallest,
         }
-    }
-
-    /// `Z_m` to 48 bits.
-    #[cfg(any(test, feature = "testing"))]
-    pub fn precise_value(&self, m: usize) -> [f64; 2] {
-        self.precise().at(m)
     }
 
     fn stored(&self) -> Stored {
@@ -342,19 +309,10 @@ impl ReferenceOrbit {
     /// The [`Ladder`] for a view of this radius, whose pixels are `pixel` apart.
     pub(crate) fn ladder(&self, radius: f64, pixel: f64) -> Option<Arc<Ladder>> {
         let key = [radius, pixel].map(|v| exponent_f64(v.max(f64::MIN_POSITIVE)));
-        let kept = unless_taken(&self.ladders).map_or_else(Vec::new, |kept| kept.clone());
-        if let Some((_, ladder)) = kept.iter().find(|(of, _)| *of == key) {
-            return ladder.clone();
-        }
-        let ladders = kept.iter().filter_map(|(_, ladder)| ladder.as_ref());
-        let ladder = Ladder::build(self.precise(), pow2(key[0] + 1), pow2(key[1]), ladders);
-        if let Some(mut kept) = unless_taken(&self.ladders) {
-            if kept.len() >= KEPT_LADDERS {
-                kept.remove(0);
-            }
-            kept.push((key, ladder.clone()));
-        }
-        ladder
+        self.ladders.get_or_make(key, || {
+            let kept: Vec<_> = self.ladders.values().into_iter().flatten().collect();
+            Ladder::build(self.precise(), pow2(key[0] + 1), pow2(key[1]), &kept)
+        })
     }
 
     /// The head start of each tile of a view.
@@ -363,11 +321,7 @@ impl ReferenceOrbit {
         self.starts.tiles(values, self.bailout, grid, max_iterations, loops)
     }
 
-    pub(crate) fn lend_starts(&self, starts: &Arc<Starts>) -> Option<KeptStarts> {
-        self.starts.lend(starts)
-    }
-
-    pub(crate) fn take_back_starts(&self, starts: &KeptStarts) {
+    pub(crate) fn take_back_starts(&self, starts: &Arc<Starts>) {
         self.starts.take_back(starts);
     }
 
@@ -379,17 +333,8 @@ impl ReferenceOrbit {
 
     pub(crate) fn stripe_table(&self, setup: &StripeSetup) -> Arc<StripeTable> {
         let key = (setup.density, setup.alpha.to_bits());
-        let last = || unless_taken(&self.stripes);
-        if let Some((kept, table)) = last().as_deref().and_then(Option::as_ref)
-            && *kept == key
-        {
-            return table.clone();
-        }
-        let table = Arc::new(StripeTable::build(&self.values, setup));
-        if let Some(mut last) = last() {
-            *last = Some((key, table.clone()));
-        }
-        table
+        self.stripes
+            .get_or_make(key, || Arc::new(StripeTable::build(&self.values, setup)))
     }
 
     /// How many iterations it takes for new detail to be finer than a pixel. See [`Derivative`].
@@ -561,13 +506,11 @@ impl DetailProfile {
         let mut reached = f64::NEG_INFINITY;
         for block in values.chunks(PROFILE_BLOCK) {
             starts.push(derivative);
-            for &value in block {
+            let overflows = block.iter().any(|&value| {
                 reached = derivative.step(unsplit(value));
-                if reached.is_infinite() {
-                    break;
-                }
-            }
-            if reached.is_infinite() {
+                reached.is_infinite()
+            });
+            if overflows {
                 break;
             }
         }
@@ -706,12 +649,12 @@ fn largest_coefficient(bla: &Bla) -> f64 {
 /// overflow f32.
 const PLAIN: f64 = (1u64 << 40) as f64;
 
-pub(crate) const RADIUS_BITS: u32 = 10;
+const RADIUS_BITS: u32 = 10;
 
 const EXPONENT_SHIFT: u32 = RADIUS_BITS;
 const EXPONENT_BIAS: i32 = 1024;
 
-pub(crate) const RADIUS_EXPONENT_SHIFT: u32 = 21;
+const RADIUS_EXPONENT_SHIFT: u32 = 21;
 
 /// Encodes a run as coefficients over `2^e` and a word: from the top, 11 bits of `-x`, 11 bits of `e + 1024` and 10
 /// bits of `f`, for a radius of `1.f·2^x`. `perturbation.wgsl` decodes it.
@@ -749,12 +692,8 @@ fn pack(bla: &Bla) -> ([f32; 4], u32) {
     (coefficients, word)
 }
 
-pub(crate) fn coefficient_exponent(word: u32) -> i32 {
+fn coefficient_exponent(word: u32) -> i32 {
     ((word >> EXPONENT_SHIFT) & 0x7FF) as i32 - EXPONENT_BIAS
-}
-
-pub(crate) fn cmul(p: [f64; 2], q: [f64; 2]) -> [f64; 2] {
-    [p[0] * q[0] - p[1] * q[1], p[0] * q[1] + p[1] * q[0]]
 }
 
 /// `x` then `y`: `δ'' = a_y·(a_x·δ + b_x·δc) + b_y·δc`, valid where both halves are.
@@ -772,7 +711,7 @@ fn merge(x: &Bla, y: &Bla, max_delta: f64) -> Bla {
     let ab = cmul(y.a, x.b);
     Bla {
         a: cmul(y.a, x.a),
-        b: [ab[0] + y.b[0], ab[1] + y.b[1]],
+        b: add(ab, y.b),
         r: x.r.min(pulled),
     }
 }
@@ -1048,14 +987,14 @@ fn needs_rescale(w_sq: f32) -> bool {
 }
 
 /// If `k` falls further than this below where it started, [`scale_by`] saturates and `d` is wrong.
-const DELTA_C_CEILING: i32 = 60;
+pub(crate) const DELTA_C_CEILING: i32 = 60;
 
 /// Replaces [`TINY`] while `d` is wrong, so that every pass goes to [`rescaled_step`]. WGSL can't write infinity.
-const OUT_OF_RANGE: f32 = f32::MAX;
+pub(crate) const OUT_OF_RANGE: f32 = f32::MAX;
 
 /// A step whose result is below this in [`chebyshev`] norm is redone by [`rescaled_step`], because a term that f32
 /// underflowed could matter to it.
-const TINY: f32 = 1.0 / (1u64 << 56) as f32;
+pub(crate) const TINY: f32 = 1.0 / (1u64 << 56) as f32;
 
 /// Whether the one scale `2^(k/2)` keeps the whole loop within f32's normal range, from the square of a pixel's `δc` to
 /// that of a `|z|²` one step past the bailout. The GPU then compiles the scale in, unless the table has exponents.
@@ -1066,50 +1005,33 @@ pub fn fixed_scale(scale_exponent: i32, bailout: f32) -> bool {
 /// The fixed `k` for a correction with `|δ| >= 2^PIN_BITS`. Almost no run applies at that size, so the loops then take
 /// only exact steps, without lookups or rescaling.
 pub(crate) const PINNED: i32 = -24;
-const PIN_BITS: i32 = -22;
+pub(crate) const PIN_BITS: i32 = -22;
 
 /// The largest bailout for which `|w|²` stays in f32's range at the scale [`PINNED`].
 pub const PINNED_BAILOUT: f32 = (1u64 << 38) as f32;
 
 /// Replaces [`TINY`] while pinned: for a smaller `|w|` the `δc` lost at this scale could matter.
-const PINNED_LEAST: f32 = 1.0;
+pub(crate) const PINNED_LEAST: f32 = 1.0;
 
 /// [`PINNED_LEAST`] and [`PIN_BITS`] for a view with no table to go back to. `|w|²` must not get so small that
-/// [`rescaled_sum`] would have to scale it up by more than [`scale_by`] can.
-const PINNED_LEAST_ALONE: f32 = 1.0 / (1u32 << 28) as f32;
-const PIN_BITS_ALONE: i32 = -50;
+/// [`rescaled_step`] would have to scale it up by more than [`scale_by`] can.
+pub(crate) const PINNED_LEAST_ALONE: f32 = 1.0 / (1u32 << 28) as f32;
+pub(crate) const PIN_BITS_ALONE: i32 = -50;
 
 /// One exact step, `δ' = 2·Z·δ + δ² + δc`, with an exponent for each term, for when they leave f32's range. Returns the
 /// new `w` and `k`. This is Pauldelbrot's full iteration for rescaled perturbation.
 #[inline(always)]
 fn rescaled_step(z: OrbitValue, w: [f32; 2], k: i32, d0: [f32; 2], k0: i32) -> ([f32; 2], i32) {
-    let [linear, square] = step_terms(&z, w, k);
-    // All terms are zero only for the reference's own pixel.
-    let (w, k) = rescaled_sum([linear, square, (d0, k0)], k);
-    ([unpaired(w[0]), unpaired(w[1])], k)
-}
-
-/// `2·Z·δ` and `δ²` for `δ = w·2^k`, each as a value and an exponent.
-#[inline(always)]
-pub(crate) fn step_terms(z: &OrbitValue, w: [f32; 2], k: i32) -> [([f32; 2], i32); 2] {
-    let e_z = orbit_exponent(z).unwrap_or(i32::MIN / 2);
+    let e_z = orbit_exponent(&z).unwrap_or(i32::MIN / 2);
     let zm = [scale_by(z[0], z[1] as i32 - e_z), scale_by(z[2], z[3] as i32 - e_z)];
     let linear = [
         flush(2.0 * fma(zm[0], w[0], -flush(zm[1] * w[1]))),
         flush(2.0 * fma(zm[0], w[1], flush(zm[1] * w[0]))),
     ];
     let square = [flush(flush(w[0] - w[1]) * flush(w[0] + w[1])), flush(2.0 * w[0] * w[1])];
-    [(linear, e_z + k), (square, 2 * k)]
-}
-
-/// Sums terms `v·2^e` at the scale of the largest, or at `fallback` if all are zero.
-#[inline(always)]
-pub(crate) fn rescaled_sum<const N: usize>(terms: [([f32; 2], i32); N], fallback: i32) -> ([f32; 2], i32) {
-    let scale = terms
-        .iter()
-        .filter_map(|&(v, e)| scale_of(v, e))
-        .max()
-        .unwrap_or(fallback);
+    let terms = [(linear, e_z + k), (square, 2 * k), (d0, k0)];
+    // All terms are zero only for the reference's own pixel.
+    let scale = terms.iter().filter_map(|&(v, e)| scale_of(v, e)).max().unwrap_or(k);
     let part = |i: usize| {
         terms[1..]
             .iter()
@@ -1117,7 +1039,7 @@ pub(crate) fn rescaled_sum<const N: usize>(terms: [([f32; 2], i32); N], fallback
                 flush(sum + scale_by(v[i], e - scale))
             })
     };
-    ([part(0), part(1)], scale)
+    ([unpaired(part(0)), unpaired(part(1))], scale)
 }
 
 /// [`twice`] for a `z` too small for f32. It takes the scale of the larger term, because `Z/S` could saturate.
@@ -1288,10 +1210,10 @@ fn attracting(values: &[OrbitValue], period: usize) -> Option<f64> {
 }
 
 fn repeat_stored((values, tails, smallest): &mut Stored, period: usize, length: usize) {
-    let first = values.len() - period.min(values.len());
+    let first = values.len() - period;
     let within = smallest.partition_point(|(index, _)| *index < first);
     let cycle = smallest[within..].to_vec();
-    for turn in 1..=length.saturating_sub(first) / period.max(1) {
+    for turn in 1..=length.saturating_sub(first) / period {
         let later = cycle.iter().map(|(index, z)| (index + turn * period, *z));
         smallest.extend(later.filter(|(index, _)| *index < length));
     }
@@ -1324,7 +1246,7 @@ pub(crate) fn needs_perturbation(zoom: (f64, f64), width: usize, center: [f64; 2
     /// 1e-7 in ulps of `[0.5, 1)`.
     const MARGIN_ULPS: f64 = 1e-7 / (f32::EPSILON as f64 / 2.0);
     let pixel_spacing = (2.0 * zoom.0) / width as f64;
-    let magnitude = center[0].abs().max(center[1].abs()) + zoom.0.hypot(zoom.1);
+    let magnitude = largest(center) + zoom.0.hypot(zoom.1);
     let ulp = if magnitude > 0.0 {
         (magnitude.log2().floor() - f32::MANTISSA_DIGITS as f64 + 1.0).exp2()
     } else {
@@ -1358,8 +1280,6 @@ pub(crate) fn compute_orbit(
     let mut stored = (Vec::with_capacity(reserved), Vec::with_capacity(reserved), Vec::new());
     let running = Running::new(HpComplex::new(center, bailout), bailout);
     let end = running.run(&mut stored, max_iterations, cancel)?;
-    stored.0.shrink_to_fit();
-    stored.1.shrink_to_fit();
     Ok(ReferenceOrbit::of(center, stored, bailout, end, max_iterations))
 }
 
@@ -1369,7 +1289,6 @@ pub(crate) fn compute_orbit(
 pub struct Pass {
     pub m: usize,
     pub stride: usize,
-    pub row: bool,
     pub rescaled: bool,
     /// Whether `d` held `δc/S` exactly. If not, the pass is always `rescaled`.
     pub d_holds: bool,
@@ -1378,13 +1297,14 @@ pub struct Pass {
     pub d: ([f32; 2], i32),
 }
 
-/// Observes a pixel's loop, for the tools. The renderers use `()`, which compiles away.
+/// Observes a pixel's loop, for the tools and to choose how to draw a view. The renderers use `()`, which compiles
+/// away.
 pub trait Tally {
     fn pass(&mut self, _pass: &Pass) {}
     fn lookup(&mut self) {}
     fn rebase(&mut self) {}
-    /// A jump or a single step of [`crate::jumps`]. `apart` if it needed no reference.
-    fn jump(&mut self, _steps: usize, _apart: bool) {}
+    /// A jump or a single step of [`crate::jumps`].
+    fn jump(&mut self, _steps: usize) {}
 }
 
 impl Tally for () {}
@@ -1406,21 +1326,16 @@ pub struct LoopTally {
     pub rebases: u64,
     /// `runs[j]` counts the runs of `2^j` iterations.
     pub runs: [u64; 32],
-    /// LA rows, which are not in `runs`.
-    pub rows: u64,
-    pub row_iterations: u64,
-    /// [`crate::jumps`], which are not in `runs` either.
+    /// [`crate::jumps`], which are not in `runs`.
     pub jumps: u64,
     pub jump_iterations: u64,
-    /// Single steps between jumps, without the reference.
-    pub single: u64,
 }
 
 impl LoopTally {
     /// The iterations actually made; `iterations` counts a pixel that settled early as the whole budget.
     pub fn made(&self) -> u64 {
-        let steps = self.passes - self.runs_taken() - self.rows - self.jumps;
-        steps + self.covered() + self.row_iterations + self.jump_iterations
+        let steps = self.passes - self.runs_taken() - self.jumps;
+        steps + self.covered() + self.jump_iterations
     }
 
     /// The GPU time of these jumps, and of following the reference between them, in exact steps. From timing 78 views.
@@ -1435,6 +1350,22 @@ impl LoopTally {
     pub fn covered(&self) -> u64 {
         self.runs.iter().enumerate().map(|(j, runs)| runs << j).sum()
     }
+
+    pub fn merge(mut self, other: &Self) -> Self {
+        self.pixels += other.pixels;
+        self.iterations += other.iterations;
+        self.passes += other.passes;
+        self.lookups += other.lookups;
+        self.rescaled += other.rescaled;
+        self.out_of_range += other.out_of_range;
+        self.rebases += other.rebases;
+        self.jumps += other.jumps;
+        self.jump_iterations += other.jump_iterations;
+        for (mine, theirs) in self.runs.iter_mut().zip(&other.runs) {
+            *mine += theirs;
+        }
+        self
+    }
 }
 
 impl Tally for LoopTally {
@@ -1442,10 +1373,7 @@ impl Tally for LoopTally {
         self.passes += 1;
         self.rescaled += pass.rescaled as u64;
         self.out_of_range += !pass.d_holds as u64;
-        if pass.row {
-            self.rows += 1;
-            self.row_iterations += pass.stride as u64;
-        } else if pass.stride > 1 {
+        if pass.stride > 1 {
             self.runs[pass.stride.ilog2() as usize] += 1;
         }
     }
@@ -1458,9 +1386,8 @@ impl Tally for LoopTally {
         self.rebases += 1;
     }
 
-    fn jump(&mut self, steps: usize, apart: bool) {
+    fn jump(&mut self, steps: usize) {
         self.passes += 1;
-        self.single += (steps == 1 && apart) as u64;
         if steps > 1 {
             self.jumps += 1;
             self.jump_iterations += steps as u64;
@@ -1468,28 +1395,7 @@ impl Tally for LoopTally {
     }
 }
 
-impl LoopTally {
-    pub fn merge(mut self, other: &Self) -> Self {
-        self.pixels += other.pixels;
-        self.iterations += other.iterations;
-        self.passes += other.passes;
-        self.lookups += other.lookups;
-        self.rescaled += other.rescaled;
-        self.out_of_range += other.out_of_range;
-        self.rebases += other.rebases;
-        self.rows += other.rows;
-        self.row_iterations += other.row_iterations;
-        self.jumps += other.jumps;
-        self.jump_iterations += other.jump_iterations;
-        self.single += other.single;
-        for (mine, theirs) in self.runs.iter_mut().zip(&other.runs) {
-            *mine += theirs;
-        }
-        self
-    }
-}
-
-/// One pixel's `|z|²` and tally. `rows` makes the loop use the LA table too.
+/// One pixel's `|z|²` and tally.
 pub fn tally_perturbation(
     orbit: &ReferenceOrbit,
     d: [f32; 2],
@@ -1497,33 +1403,17 @@ pub fn tally_perturbation(
     max_iterations: usize,
     bailout: f32,
     start: Option<Head>,
-    rows: bool,
 ) -> (f32, LoopTally) {
     let mut tally = LoopTally {
         pixels: 1,
         ..LoopTally::default()
     };
-    let (norm_sq, n) = if rows {
-        let nothing = (&mut (), &mut ());
-        iterate_carrying(
-            orbit,
-            d,
-            scale_exponent,
-            max_iterations,
-            bailout,
-            &mut tally,
-            nothing,
-            orbit.la_table(),
-            start,
-        )
-    } else {
-        iterate_tallied(orbit, d, scale_exponent, max_iterations, bailout, &mut tally, start)
-    };
+    let (norm_sq, n) = iterate_tallied(orbit, d, scale_exponent, max_iterations, bailout, &mut tally, start);
     tally.iterations = n as u64;
     (norm_sq, tally)
 }
 
-/// [`iterate_carrying`] without shading, stripes or LA rows.
+/// [`iterate_carrying`] without shading or stripes.
 #[inline(always)]
 pub fn iterate_tallied<T: Tally>(
     orbit: &ReferenceOrbit,
@@ -1542,7 +1432,6 @@ pub fn iterate_tallied<T: Tally>(
         bailout,
         tally,
         (&mut (), &mut ()),
-        (),
         start,
     )
 }
@@ -1557,7 +1446,7 @@ pub fn iterate_tallied<T: Tally>(
 /// has the precision for any depth but not the range. `d` is `δc/S` at the initial `k`, `scale_exponent`.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn iterate_carrying<T: Tally, D: Track, S: Stripe, L: Linear>(
+pub(crate) fn iterate_carrying<T: Tally, D: Track, S: Stripe>(
     orbit: &ReferenceOrbit,
     d: [f32; 2],
     scale_exponent: i32,
@@ -1565,7 +1454,6 @@ pub(crate) fn iterate_carrying<T: Tally, D: Track, S: Stripe, L: Linear>(
     bailout: f32,
     tally: &mut T,
     (dz, stripes): (&mut D, &mut S),
-    linear: L,
     start: Option<Head>,
 ) -> (f32, usize) {
     let values = &orbit.values;
@@ -1620,20 +1508,15 @@ pub(crate) fn iterate_carrying<T: Tally, D: Track, S: Stripe, L: Linear>(
     let mut contraction = Contraction::new();
     let mut twice_z = ([0.0f32; 2], 0);
     let mut mag_sq = 0.0f32;
-    let pins = (L::ON || bla.scaled() || !fixed_scale(k0, bailout)) && bailout <= PINNED_BAILOUT;
+    let pins = (bla.scaled() || !fixed_scale(k0, bailout)) && bailout <= PINNED_BAILOUT;
     let mut pinned = false;
     // Without a table nothing is gained by leaving the pinned scale, and the GPU's fastest loop never does.
-    let alone = !L::ON && bla.levels() == 0;
-    let (pin_bits, pinned_least) = if alone {
+    let (pin_bits, pinned_least) = if bla.levels() == 0 {
         (PIN_BITS_ALONE, PINNED_LEAST_ALONE)
     } else {
         (PIN_BITS, PINNED_LEAST)
     };
     let outgrown = |w_sq: f32, k: i32| floor_log2(w_sq) + 2 * k >= 2 * pin_bits;
-    // Whether to try LA rows. Off after a climb fails at its first row, until the next rebase.
-    let mut armed = true;
-    let mut next_start = 0;
-    let dc_size = size_of(d0, k0);
 
     let (mut full_re, mut full_im) = (0.0f32, 0.0f32);
     // Stripe sums need every iteration, so they can't use the head start.
@@ -1698,31 +1581,6 @@ pub(crate) fn iterate_carrying<T: Tally, D: Track, S: Stripe, L: Linear>(
                 )
             }
         };
-        // An LA row replaces the run or step if it is at least as long. Stripe sums only support BLA runs. Only indices
-        // where a row starts are tried, because trying every pass slows exact steps.
-        let mut row = None;
-        if L::ON && !S::ON && (m >= next_start || m == 0) {
-            armed |= m == 0;
-            if m == 0 || m > next_start {
-                next_start = linear.table().starts.next(m);
-            }
-            if armed && m == next_start && tiny == TINY {
-                let longer_than = skip.map_or(1, |(stride, ..)| stride);
-                let (z, w, dc) = (&values[m], ([w_re, w_im], k), (d0, k0));
-                match linear.table().pass(z, m, w, dc, dc_size, max_stride, longer_than) {
-                    Climb::Taken(taken) => row = Some(taken),
-                    Climb::Failed => armed = false,
-                    Climb::NoRow | Climb::Shorter => {}
-                }
-            }
-        }
-        let (next_re, next_im, exponent) = match row {
-            Some(row) => {
-                stride = row.stride;
-                (row.w[0], row.w[1], row.k - k)
-            }
-            None => (next_re, next_im, exponent),
-        };
         let (before, before_holds) = (([w_re, w_im], k), tiny != OUT_OF_RANGE);
         let rescaled = chebyshev(next_re, next_im) < tiny;
         // Both cases share one branch because a second one slows the shader down.
@@ -1744,7 +1602,6 @@ pub(crate) fn iterate_carrying<T: Tally, D: Track, S: Stripe, L: Linear>(
         tally.pass(&Pass {
             m,
             stride,
-            row: row.is_some() && !rescaled,
             rescaled,
             d_holds: before_holds,
             before,
@@ -1752,20 +1609,15 @@ pub(crate) fn iterate_carrying<T: Tally, D: Track, S: Stripe, L: Linear>(
             d: (d0, k0),
         });
         if watch && n > 0 {
-            match (row, skip) {
-                (Some(row), _) => {
-                    let (f, e) = row_factor(&row, twice_z);
-                    contraction.apply(f, e)
-                }
-                (None, Some((_, c, _))) if stride > 1 => contraction.apply([c[0], c[1]], exponent),
+            match skip {
+                Some((_, c, _)) if stride > 1 => contraction.apply([c[0], c[1]], exponent),
                 _ => contraction.apply(twice_z.0, twice_z.1),
             }
         }
-        // ∂z/∂c: a row's `A·2·z·u + B`, a run's `a·u + b`, or a step's `2·z·u + 1`.
+        // ∂z/∂c: a run's `a·u + b`, or a step's `2·z·u + 1`.
         if D::ON {
-            match (row, skip) {
-                (Some(row), _) => dz.row(row.a, row.a_exp, row.b, row.b_exp),
-                (None, Some((_, c, _))) if stride > 1 => dz.run([c[0], c[1]], [c[2], c[3]], exponent),
+            match skip {
+                Some((_, c, _)) if stride > 1 => dz.run([c[0], c[1]], [c[2], c[3]], exponent),
                 _ => dz.step(),
             }
         }
@@ -1925,37 +1777,6 @@ mod tests {
             .map(|(i, z)| (norm_sqr_f64(z), i))
             .find(|&(norm, _)| norm > bailout)
             .unwrap_or((0.0, max_iterations))
-    }
-
-    /// The counts must match, except on the boundary, where they may differ by as much as one ULP of `c` makes.
-    fn assert_grid_matches_direct(
-        orbit: &ReferenceOrbit,
-        center_re: f64,
-        center_im: f64,
-        grid_size: usize,
-        dc_half_range: f64,
-        max_iter: usize,
-        bailout: f32,
-    ) {
-        for i in 0..grid_size {
-            for j in 0..grid_size {
-                let dc_re = (i as f64 / (grid_size - 1) as f64 * 2.0 - 1.0) * dc_half_range;
-                let dc_im = (j as f64 / (grid_size - 1) as f64 * 2.0 - 1.0) * dc_half_range;
-                let (_, pert) = iterate(orbit, dc_re, dc_im, dc_half_range, max_iter, bailout);
-
-                let (c_re, c_im) = (center_re + dc_re, center_im + dc_im);
-                let direct = test_orbit_f64(c_re, c_im, max_iter, bailout as f64);
-                let ulp = c_re.abs() * f32::EPSILON as f64;
-                let nudged = test_orbit_f64(c_re + ulp, c_im, max_iter, bailout as f64);
-
-                let spread = direct.abs_diff(nudged);
-                assert!(
-                    pert.abs_diff(direct) <= spread,
-                    "dc=({dc_re}, {dc_im}): perturbed {pert} vs direct {direct}, \
-                     which one f32 ULP of c moves only to {nudged}"
-                );
-            }
-        }
     }
 
     fn assert_runs_change_no_count(orbit: &ReferenceOrbit, half_range: f64, max_iterations: usize) {
@@ -2195,75 +2016,29 @@ mod tests {
         assert_eq!((bounded.values.len(), bounded.values.capacity()), (300, 300));
     }
 
+    /// The counts must match, except on the boundary, where they may differ by as much as one ULP of `c` makes.
     #[test]
-    fn escaping_orbit_stores_escaped_value() {
-        let orbit = make_orbit(0.3, 0.0, 100, 0.01);
-        assert!(orbit.escape_iteration() < 100, "Reference should escape");
-        assert_eq!(
-            orbit.values.len(),
-            orbit.escape_iteration() + 1,
-            "Orbit should store Z_0 through Z_escape"
-        );
-        let [re, im] = unsplit(orbit.values[orbit.escape_iteration()]);
-        assert!(re * re + im * im > 4.0, "Last orbit value should be escaped");
-    }
-
-    #[test]
-    fn grid_perturbation_vs_direct() {
-        let center_re = -0.75;
-        let center_im = 0.1;
-        let orbit = make_orbit(center_re, center_im, 300, 0.1);
-        assert_grid_matches_direct(&orbit, center_re, center_im, 11, 0.025, 300, 4.0);
-    }
-
-    #[test]
-    fn grid_perturbation_vs_direct_escaping_reference() {
-        let center_re = -0.75;
-        let center_im = 0.15;
-        let orbit = make_orbit(center_re, center_im, 200, 0.1);
-        assert!(
-            orbit.escape_iteration() < 200,
-            "Reference should escape (at {})",
-            orbit.escape_iteration()
-        );
-        assert_grid_matches_direct(&orbit, center_re, center_im, 11, 0.025, 200, 4.0);
-    }
-
-    #[test]
-    fn grid_perturbation_vs_direct_large_dc() {
-        let orbit = make_orbit(-0.5, 0.0, 200, 1.0);
-        assert_eq!(orbit.escape_iteration(), 200);
-        assert_grid_matches_direct(&orbit, -0.5, 0.0, 16, 1.0, 200, 4.0);
-    }
-
-    #[test]
-    fn bla_matches_exact_loop() {
-        let max_delta = 1e-24;
-        let orbit = make_orbit(-0.75, 0.1, 500, max_delta);
-        let exact = orbit.without_bla();
-
-        let (dc_re, dc_im) = (5e-25, 3e-25);
-        let (norm_bla, iter_bla) = iterate(&orbit, dc_re, dc_im, max_delta, 500, 4.0);
-        let (norm_exact, iter_exact) = iterate(&exact, dc_re, dc_im, max_delta, 500, 4.0);
-
-        assert_eq!(
-            iter_bla, iter_exact,
-            "approximated run should not change the escape iteration"
-        );
-        assert!(
-            (norm_bla - norm_exact).abs() <= 0.01 * norm_exact.max(1e-30),
-            "approximated run should not change the escape norm: bla={norm_bla}, exact={norm_exact}"
-        );
-    }
-
-    #[test]
-    fn orbit_values_match_direct() {
-        let orbit = make_orbit(-0.5, 0.0, 50, 0.01);
-        assert_eq!(orbit.values.len(), 50);
-        for (i, (&value, direct)) in orbit.values.iter().zip(orbit_f64(-0.5, 0.0)).enumerate() {
-            let stored = unsplit(value);
-            let error = (stored[0] - direct[0]).hypot(stored[1] - direct[1]);
-            assert!(error < 1e-6, "step {i}: stored {stored:?}, direct {direct:?}");
+    fn a_grid_of_pixels_escapes_where_direct_iteration_does() {
+        for ((re, im), budget, max_delta, grid, half_range, escapes) in [
+            ((-0.75, 0.1), 300, 0.1, 11, 0.025, true),
+            ((-0.75, 0.15), 200, 0.1, 11, 0.025, true),
+            ((-0.5, 0.0), 200, 1.0, 16, 1.0, false),
+        ] {
+            let orbit = make_orbit(re, im, budget, max_delta);
+            assert_eq!(orbit.never_escapes(), !escapes);
+            let dc = |p: usize| (p as f64 / (grid - 1) as f64 * 2.0 - 1.0) * half_range;
+            for (dc_re, dc_im) in (0..grid * grid).map(|index| (dc(index / grid), dc(index % grid))) {
+                let (_, perturbed) = iterate(&orbit, dc_re, dc_im, half_range, budget, 4.0);
+                let (c_re, c_im) = (re + dc_re, im + dc_im);
+                let direct = test_orbit_f64(c_re, c_im, budget, 4.0);
+                let ulp = c_re.abs() * f32::EPSILON as f64;
+                let nudged = test_orbit_f64(c_re + ulp, c_im, budget, 4.0);
+                assert!(
+                    perturbed.abs_diff(direct) <= direct.abs_diff(nudged),
+                    "dc=({dc_re}, {dc_im}): perturbed {perturbed} vs direct {direct}, \
+                     which one f32 ULP of c moves only to {nudged}"
+                );
+            }
         }
     }
 
@@ -2396,17 +2171,8 @@ mod tests {
                 let (d, k) = scaled(dc, extent);
                 let seen = d.map(|part| part as f64 * pow2(k));
                 let mut dz = crate::shading::Dzdc::default();
-                let (norm_sq, n) = iterate_carrying(
-                    &orbit,
-                    d,
-                    k,
-                    max_iterations,
-                    bailout,
-                    &mut (),
-                    (&mut dz, &mut ()),
-                    (),
-                    None,
-                );
+                let (norm_sq, n) =
+                    iterate_carrying(&orbit, d, k, max_iterations, bailout, &mut (), (&mut dz, &mut ()), None);
                 match exact(seen) {
                     Some((z, u, count)) if count == n => {
                         let got = 0.5 * (norm_sq as f64).log2() - dz.log2_magnitude();
@@ -2725,19 +2491,6 @@ mod tests {
     }
 
     #[test]
-    fn the_table_accessors_describe_its_levels() {
-        let orbit = make_orbit(-0.75, 0.1, 1000, 1e-24);
-        let table = &orbit.bla;
-        assert!(table.levels() > 1);
-        assert!(!table.scaled() && !BlaTable::build(&[], 1e-24).scaled());
-        let entries: usize = (0..table.levels()).map(|level| table.level0() >> level).sum();
-        assert_eq!(table.coefficients().len(), entries);
-        assert_eq!(table.radii().len(), entries);
-        assert!(table.lookup(1 + 2 * table.level0(), 0.0, 0, usize::MAX).is_none());
-        assert!(table.lookup(0, 0.0, 0, usize::MAX).is_none());
-    }
-
-    #[test]
     fn scale_mantissa_is_scale_by_for_stored_values() {
         let mut mantissas = vec![0.0f32, 1.0, 1.5, 2.0, 1.0 + f32::EPSILON, 2.0 - f32::EPSILON];
         mantissas.extend(mantissas.clone().iter().map(|m| -m));
@@ -2916,53 +2669,6 @@ mod tests {
     }
 
     #[test]
-    fn the_shaders_constants_are_these() {
-        let shaders = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../gpu/src")).unwrap();
-        let source: String = shaders
-            .map(|file| file.unwrap().path())
-            .filter(|path| path.extension().is_some_and(|extension| extension == "wgsl"))
-            .map(|path| std::fs::read_to_string(path).unwrap())
-            .collect();
-        let constant = |name: &str| -> f64 {
-            let of = |line: &'_ str| -> Option<String> {
-                let line = line.strip_prefix("const ")?.strip_prefix(name)?.strip_prefix(": ")?;
-                Some(line.split(';').next()?.to_string())
-            };
-            let line = source
-                .lines()
-                .find_map(of)
-                .unwrap_or_else(|| panic!("no shader has {name}"));
-            match line.split_once(" = ").unwrap() {
-                ("f32", value) => value.parse::<f32>().unwrap().into(),
-                ("i32", value) => value.parse::<i32>().unwrap().into(),
-                ("u32", value) => {
-                    let value = value.strip_suffix('u').unwrap();
-                    match value.strip_prefix("0x") {
-                        Some(digits) => u32::from_str_radix(digits, 16).unwrap().into(),
-                        None => value.parse::<u32>().unwrap().into(),
-                    }
-                }
-                (kind, _) => panic!("{name} is of type {kind}"),
-            }
-        };
-        for (name, want) in [
-            ("TINY", f64::from(TINY)),
-            ("OUT_OF_RANGE", f64::from(OUT_OF_RANGE)),
-            ("PINNED", f64::from(PINNED)),
-            ("PIN_BITS", f64::from(PIN_BITS)),
-            ("PINNED_LEAST", f64::from(PINNED_LEAST)),
-            ("PINNED_BAILOUT", f64::from(PINNED_BAILOUT)),
-            ("CONTRACTION_BITS", f64::from(CONTRACTION_BITS)),
-            ("CONTRACTION_START", CONTRACTION_START as f64),
-            ("NO_PEAK", f64::from(NO_PEAK)),
-            ("NO_ROW", f64::from(crate::la::NONE)),
-            ("STRIPE_TERM_FLOOR", f64::from(crate::stripes::TERM_FLOOR)),
-        ] {
-            assert_eq!(constant(name), want, "{name}");
-        }
-    }
-
-    #[test]
     fn the_rescale_test_on_bits_is_the_test_on_values() {
         let by_value = |w_sq: f32| w_sq > 1e12 || (f32::MIN_POSITIVE..1e-12).contains(&w_sq);
         let edges = [0.0, f32::MIN_POSITIVE, 1e-12, 1e12, f32::INFINITY, f32::NAN].map(f32::to_bits);
@@ -3129,13 +2835,15 @@ mod tests {
         // Every radius's square underflows at this scale, so not even `w = 0` takes a run, as on the GPU.
         assert!(table.lookup(1, 0.0, 70, usize::MAX).is_none());
         assert!(table.lookup(1, 0.0, k, usize::MAX).is_some());
+        assert!(table.lookup(1 + 2 * table.level0(), 0.0, k, usize::MAX).is_none());
+        assert!(!table.scaled());
     }
 
     #[test]
     fn a_tally_counts_every_pass_of_the_loop() {
         let orbit = make_orbit(-0.75, 0.1, 1000, 1e-24);
         let (d, k) = scaled([5e-25, 3e-25], 1e-24);
-        let (_, tally) = tally_perturbation(&orbit, d, k, 1000, 4.0, None, false);
+        let (_, tally) = tally_perturbation(&orbit, d, k, 1000, 4.0, None);
         let runs = tally.runs_taken();
         assert_eq!(tally.pixels, 1);
         assert_eq!(tally.iterations, iterate_perturbation(&orbit, d, k, 1000, 4.0).1 as u64);

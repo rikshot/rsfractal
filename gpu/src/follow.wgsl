@@ -143,8 +143,7 @@ fn iterate() {
                     n = start.n;
                     o.spread = Spread(1.0, start.spread);
                     if SHADED {
-                        let e = start.k - params.scale_exponent;
-                        o.at.dz = dz_from(start.slope, e);
+                        o.at.dz = dz_of(start);
                     }
                     o.w = scaled(start.w, start.k - PINNED);
                     o.m = start.m;
@@ -322,7 +321,7 @@ fn iterate() {
             if o.least >= LEAST_SQ {
                 drawn(slot);
                 // Escaping on the last iteration counts as reaching the cap.
-                finish(pixel, escaped && n < cap, n, o.at.size, o.at.z, o.at.dz);
+                finish(pixel, escaped && n < cap, n, o.at.size, o.at.z, 0.0, o.at.dz);
             }
         }
     }

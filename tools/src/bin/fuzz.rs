@@ -15,6 +15,7 @@ use rsfractal_mandelbrot::palette;
 use rsfractal_mandelbrot::perturbation::{complex_from_f64, required_precision_bits, to_f64_parts};
 use rsfractal_mandelbrot::shading::{LIGHT_HEIGHT_RANGE, SPECULAR_RANGE};
 use rsfractal_mandelbrot::stripes::{STRIPE_DENSITY_RANGE, STRIPE_MEMORY_RANGE};
+use rsfractal_mandelbrot::testing::same_orbit;
 use rsfractal_tools::rng::Rng;
 
 /// Makes random calls on hostile and ordinary states, as the GUI, the flight and
@@ -35,7 +36,7 @@ struct Args {
     #[arg(long, value_name = "N", default_value_t = 30)]
     seconds: u64,
     /// Print each case's steps as they run.
-    #[arg(long, env = "FUZZ_LOG", value_parser = clap::builder::FalseyValueParser::new())]
+    #[arg(long)]
     log: bool,
 }
 
@@ -639,13 +640,8 @@ fn step(rng: &mut Rng, m: &mut Mandelbrot, resized: (usize, usize)) -> Result<St
                 if outstanding {
                     return Err("a job's reference does not serve the view it was made for".into());
                 }
-                let bits = |v: &[[f32; 4]]| v.iter().flatten().map(|x| x.to_bits()).collect::<Vec<_>>();
                 let same = match (m.active_orbit(), direct.active_orbit()) {
-                    (Some(a), Some(b)) => {
-                        bits(&a.values) == bits(&b.values)
-                            && (a.escape_iteration(), a.bla.levels()) == (b.escape_iteration(), b.bla.levels())
-                            && m.reference_offset() == direct.reference_offset()
-                    }
+                    (Some(a), Some(b)) => same_orbit(a, b) && m.reference_offset() == direct.reference_offset(),
                     (None, None) => true,
                     _ => false,
                 };

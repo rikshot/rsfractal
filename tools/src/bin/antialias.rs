@@ -1,8 +1,9 @@
 use clap::Parser;
 use rsfractal_mandelbrot::antialias::{Accumulator, subframe_offset};
+use rsfractal_tools::at_least_one;
 use rsfractal_tools::png::{self, Difference};
 use rsfractal_tools::state::SizedStates;
-use rsfractal_tools::timing::time;
+use rsfractal_tools::timing::{percent, time};
 
 /// Measures how close anti-aliased CPU renders come to a K×K grid of samples per
 /// pixel: mean and RMS error in sRGB code values, the share of pixels off by more
@@ -11,10 +12,11 @@ use rsfractal_tools::timing::time;
 #[command(verbatim_doc_comment)]
 struct Args {
     /// Sample counts to render; 1 is the plain frame.
-    #[arg(long, value_name = "N,...", value_delimiter = ',', default_value = "1,4,16,32")]
+    #[arg(long, value_name = "N,...", value_delimiter = ',', default_value = "1,4,16,32",
+        value_parser = at_least_one())]
     samples: Vec<usize>,
     /// Side of the truth's sample grid in each pixel.
-    #[arg(long, value_name = "K", default_value_t = 16)]
+    #[arg(long, value_name = "K", default_value_t = 16, value_parser = at_least_one())]
     truth: usize,
     /// Write `DIR/<state>/truth.png` and `samples_N.png`.
     #[arg(long, value_name = "DIR")]
@@ -26,7 +28,7 @@ struct Args {
 fn main() {
     let options = Args::parse();
     for (name, m) in options.views.ready() {
-        let k = options.truth.max(1);
+        let k = options.truth;
         let mut subframe = vec![0u8; m.width * m.height * 4];
         let (ms, truth) = time(|| {
             let mut accumulator = Accumulator::default();
@@ -60,11 +62,11 @@ fn main() {
         // All counts share one jitter sequence, so carry on from the last sum unless this count is smaller.
         let (mut accumulator, mut spent) = (Accumulator::default(), 0.0);
         for &samples in &options.samples {
-            if accumulator.samples() > samples.max(1) {
+            if accumulator.samples() > samples {
                 accumulator.clear();
                 spent = 0.0;
             }
-            while accumulator.samples() < samples.max(1) {
+            while accumulator.samples() < samples {
                 let (ms, ()) = time(|| {
                     m.render_jittered(&mut subframe, subframe_offset(accumulator.samples()));
                     accumulator.add(&subframe);
@@ -74,17 +76,17 @@ fn main() {
             let mut pixels = vec![0u8; truth.len()];
             accumulator.resolve(&mut pixels);
             let difference = Difference::of(&pixels, &truth);
-            let count = (m.width * m.height) as f64;
-            let share = |limit| 100.0 * difference.past(limit) as f64 / count;
+            let count = m.width * m.height;
+            let share = |limit| percent(difference.past(limit), count);
             // Red, green and blue only: all pixels are opaque.
-            let mean = |sum: u64| sum as f64 / (3.0 * count);
+            let mean = |sum: u64| sum as f64 / (3 * count) as f64;
             println!(
                 "  {samples:>4} samples  mean {:6.2}  rms {:6.2}  >16 {:6.2}%  >64 {:6.2}%  {:7.1} ms/subframe",
                 mean(difference.sum),
                 mean(difference.squares).sqrt(),
                 share(16),
                 share(64),
-                spent / samples.max(1) as f64,
+                spent / samples as f64,
             );
             save(&format!("samples_{samples}"), &pixels);
         }

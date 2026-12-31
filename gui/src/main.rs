@@ -176,28 +176,17 @@ impl ApplicationHandler for App {
                 (gpu.surface_config.width, gpu.surface_config.height) =
                     surface_size(size, gpu.device.limits().max_texture_dimension_2d);
                 gpu.configure();
-                graphics.window.request_redraw();
-            }
-            WindowEvent::Occluded(false) => {
-                // Frames are skipped while the window is hidden.
-                graphics.window.request_redraw();
             }
             // Not if egui used the key: Escape can also cancel a text edit.
             WindowEvent::KeyboardInput {
                 event:
                     winit::event::KeyEvent {
-                        physical_key: winit::keyboard::PhysicalKey::Code(key),
+                        physical_key: winit::keyboard::PhysicalKey::Code(KeyCode::Escape),
                         state: ElementState::Pressed,
                         ..
                     },
                 ..
-            } if !egui_consumed => {
-                if key == KeyCode::Escape {
-                    event_loop.exit();
-                } else {
-                    graphics.window.request_redraw();
-                }
-            }
+            } if !egui_consumed => event_loop.exit(),
             WindowEvent::RedrawRequested => {
                 let raw_input = graphics.egui_state.take_egui_input(&graphics.window);
                 let screen = egui_wgpu::ScreenDescriptor {
@@ -289,8 +278,8 @@ fn after_frame(repaint_delay: Duration, again: bool, now: Instant) -> Option<Con
 
 /// Explores the Mandelbrot set in a window.
 ///
-/// Given a saved view, renders it on the CPU and the GPU instead. `--flight` and
-/// `--bench` measure performance. None of these opens a window.
+/// Given a saved view, renders it on the CPU and the GPU instead. `--flight`,
+/// `--bench` and `--by-hand` measure performance. None of these opens a window.
 #[derive(Parser)]
 #[command(args_conflicts_with_subcommands = true)]
 struct Args {

@@ -1,14 +1,12 @@
 use clap::Parser;
 use rsfractal_gpu::device::request_device;
 use rsfractal_gpu::testing::run_kernel;
-use rsfractal_gpu::{cleared, read_back, texture, wgpu};
-use rsfractal_mandelbrot::mandelbrot::linear_to_srgb;
+use rsfractal_gpu::wgpu;
 use rsfractal_tools::rng::Rng;
-use rsfractal_tools::timing::{quantile, sorted};
+use rsfractal_tools::timing::{percent, quantile, sorted};
 
 /// Measures how this machine's GPU does f32 arithmetic in shaders, compared with
-/// the CPU: fused multiply-adds, transcendentals, `round`, subnormals, texture
-/// filter weights and sRGB encoding.
+/// the CPU: fused multiply-adds, transcendentals, `round` and subnormals.
 #[derive(Parser)]
 #[command(verbatim_doc_comment)]
 struct Args;
@@ -51,123 +49,6 @@ fn main(@builtin(global_invocation_id) id: vec3u) {{
         });
         run_kernel(&self.device, &self.queue, &module, "main", input, input.len())
     }
-
-    /// One pixel per input, 256 to a row. `body` returns the colour, from `v` (its input), `palette` and
-    /// `palette_sampler`.
-    fn fragment(&self, body: &str, input: &[[f32; 4]], palette: &[[u8; 4]], format: wgpu::TextureFormat) -> Vec<u8> {
-        use wgpu::util::DeviceExt;
-        let device = &self.device;
-        let source = format!(
-            "@group(0) @binding(0) var<storage, read> input: array<vec4f>;
-@group(0) @binding(1) var palette: texture_2d<f32>;
-@group(0) @binding(2) var palette_sampler: sampler;
-@vertex
-fn vs_main(@builtin(vertex_index) vertex_index: u32) -> @builtin(position) vec4f {{
-    var positions = array(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
-    return vec4f(positions[vertex_index], 0.0, 1.0);
-}}
-@fragment
-fn fs_main(@builtin(position) p: vec4f) -> @location(0) vec4f {{
-    let v = input[u32(p.y) * 256u + u32(p.x)];
-    {body}
-}}"
-        );
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: None,
-            source: wgpu::ShaderSource::Wgsl(source.into()),
-        });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: None,
-            layout: None,
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: Some("vs_main"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            primitive: Default::default(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some("fs_main"),
-                compilation_options: Default::default(),
-                targets: &[Some(format.into())],
-            }),
-            cache: None,
-            multiview_mask: None,
-        });
-        let input_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: None,
-            contents: bytemuck::cast_slice(input),
-            usage: wgpu::BufferUsages::STORAGE,
-        });
-        let palette = device
-            .create_texture_with_data(
-                &self.queue,
-                &wgpu::TextureDescriptor {
-                    label: None,
-                    size: wgpu::Extent3d {
-                        width: palette.len() as u32,
-                        height: 1,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::Rgba8UnormSrgb,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                    view_formats: &[],
-                },
-                wgpu::util::TextureDataOrder::LayerMajor,
-                palette.as_flattened(),
-            )
-            .create_view(&Default::default());
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
-        });
-        // The automatic layout only has the bindings that `body` uses.
-        let layout = pipeline.get_bind_group_layout(0);
-        let mut entries = vec![wgpu::BindGroupEntry {
-            binding: 0,
-            resource: input_buffer.as_entire_binding(),
-        }];
-        if body.contains("palette") {
-            entries.push(wgpu::BindGroupEntry {
-                binding: 1,
-                resource: wgpu::BindingResource::TextureView(&palette),
-            });
-            entries.push(wgpu::BindGroupEntry {
-                binding: 2,
-                resource: wgpu::BindingResource::Sampler(&sampler),
-            });
-        }
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
-            layout: &layout,
-            entries: &entries,
-        });
-        assert!(input.len().is_multiple_of(256));
-        let (width, height) = (256u32, input.len() as u32 / 256);
-        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC;
-        let target = texture(device, "target", (width, height), format, usage);
-        let view = target.create_view(&Default::default());
-        let mut encoder = device.create_command_encoder(&Default::default());
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                color_attachments: &[cleared(&view, wgpu::Color::BLACK)],
-                ..Default::default()
-            });
-            pass.set_pipeline(&pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
-            pass.draw(0..3, 0..1);
-        }
-        self.queue.submit(std::iter::once(encoder.finish()));
-        read_back(device, &self.queue, &target)
-    }
 }
 
 fn ulps(got: f32, exact: f64) -> f64 {
@@ -184,7 +65,7 @@ fn histogram(name: &str, errors: Vec<f64>) {
     let sorted = sorted(errors);
     println!(
         "  {name:<34} correctly rounded {:6.2}%, ulps p50 {:.2} p99 {:.2} max {:.2}",
-        100.0 * exact as f64 / sorted.len() as f64,
+        percent(exact, sorted.len()),
         quantile(&sorted, 0.5),
         quantile(&sorted, 0.99),
         quantile(&sorted, 1.0)
@@ -192,7 +73,7 @@ fn histogram(name: &str, errors: Vec<f64>) {
 }
 
 fn share(matches: usize, of: usize) -> String {
-    format!("{:6.2}%", 100.0 * matches as f64 / of as f64)
+    format!("{:6.2}%", percent(matches, of))
 }
 
 fn main() {
@@ -307,59 +188,5 @@ fn main() {
         1.5e-39f32 * 0.5,
         1e-20f32 * 1e-20,
         (-130f32).exp2()
-    );
-
-    let samples = 4096;
-    let input: Vec<[f32; 4]> = (0..samples)
-        .map(|i| [(1.0 + i as f32 / samples as f32) / 4.0, 0.0, 0.0, 0.0])
-        .collect();
-    let palette = [
-        [0u8, 0, 0, 255],
-        [0, 0, 0, 255],
-        [255, 255, 255, 255],
-        [255, 255, 255, 255],
-    ];
-    let out = bytemuck::pod_collect_to_vec::<u8, [f32; 4]>(&gpu.fragment(
-        "return textureSampleLevel(palette, palette_sampler, vec2f(v.x, 0.5), 0.0);",
-        &input,
-        &palette,
-        wgpu::TextureFormat::Rgba32Float,
-    ));
-    let weights: std::collections::BTreeSet<u32> = out.iter().map(|o| o[0].to_bits()).collect();
-    let worst = input
-        .iter()
-        .zip(&out)
-        .map(|(v, o)| (o[0] as f64 - (v[0] as f64 * 4.0 - 1.5).clamp(0.0, 1.0)).abs())
-        .fold(0.0, f64::max);
-    println!(
-        "palette sampler: {} distinct filter weights across a texel (2^{:.1}), worst weight error {worst:.2e}",
-        weights.len(),
-        (weights.len() as f64).log2()
-    );
-
-    let values: Vec<[f32; 4]> = (0..N).map(|_| [uniform(&mut rng, 0.0, 1.0), 0.0, 0.0, 1.0]).collect();
-    let out = gpu.fragment(
-        "return vec4f(v.x, v.x, v.x, 1.0);",
-        &values,
-        &[[0; 4]; 2],
-        wgpu::TextureFormat::Rgba8UnormSrgb,
-    );
-    let exact = |l: f64| -> u8 {
-        let e = if l <= 0.0031308 {
-            12.92 * l
-        } else {
-            1.055 * l.powf(1.0 / 2.4) - 0.055
-        };
-        (e * 255.0).round() as u8
-    };
-    let (mut vs_exact, mut vs_cpu, mut cpu_vs_exact) = (0, 0, 0);
-    for (v, o) in values.iter().zip(out.as_chunks::<4>().0) {
-        let cpu = linear_to_srgb(v[0]);
-        vs_exact += (o[0] != exact(v[0] as f64)) as usize;
-        vs_cpu += (o[0] != cpu) as usize;
-        cpu_vs_exact += (cpu != exact(v[0] as f64)) as usize;
-    }
-    println!(
-        "sRGB target encode, {N} values: GPU vs exact {vs_exact}, GPU vs CPU table {vs_cpu}, CPU table vs exact {cpu_vs_exact}"
     );
 }

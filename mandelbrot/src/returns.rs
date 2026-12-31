@@ -9,10 +9,10 @@ use std::sync::{Arc, Mutex};
 
 use crate::black::{Black, Family};
 use crate::cells::{Layout, Split, WIDE};
-use crate::float::{chebyshev, cmul_flushed, exponent_f64, flush, fma, ldexp, norm_sq, pow2};
-use crate::jumps::{Bend, JumpKey, Jumps, Limits, PATIENCE, Place, STEP_BITS, Spread, add, along, least_spread, over};
-use crate::kept::unless_taken;
-use crate::perturbation::{cmul, norm_sqr_f64, scale_by};
+use crate::float::{along, chebyshev, cmul_flushed, exponent_f64, flush, fma, ldexp, norm_sq, pow2};
+use crate::jumps::{Bend, JumpKey, Jumps, Limits, PATIENCE, Place, Spread, least_spread};
+use crate::kept::{Last, unless_taken};
+use crate::plane::{add, cmul, largest, norm_sqr_f64, over, size, sub, times};
 use crate::series::{Cluster, Grid, HeadStarts, Precise, Starts, stepped};
 use crate::shading::{Dzdc, Track};
 
@@ -38,10 +38,10 @@ const LEAST_FOR_BLACK: usize = 128;
 const CLOSEST: f64 = 1e-30;
 
 /// A point never escapes if a disc around an earlier point of its orbit maps into itself. These are the radii to try.
-const RADII: [f32; 4] = [1.0 / 32.0, 1.0 / 512.0, 1.0 / 8192.0, 1.0 / 262144.0];
+pub(crate) const RADII: [f32; 4] = [1.0 / 32.0, 1.0 / 512.0, 1.0 / 8192.0, 1.0 / 262144.0];
 
 /// How much of the radius may be used, to have room for rounding.
-const USED: f32 = 0.95;
+pub(crate) const USED: f32 = 0.95;
 
 /// Brent's cycle detection, with discs around the earlier point.
 struct Trap {
@@ -102,27 +102,28 @@ pub struct Map {
     /// `reference` in f64.
     precise: Vec<[f64; 2]>,
     /// The terms in f64.
-    way: Series,
+    way: Way,
     starts: HeadStarts,
     /// The black of the last view, for its pixels.
     black: Mutex<Option<(Grid, Arc<Black>)>>,
     /// The largest `|τ|` the map is good for.
     reach: f64,
-    jumps: Mutex<Option<Arc<Jumps>>>,
+    /// Over its returns.
+    jumps: Last<JumpKey, Arc<Jumps>>,
 }
 
 /// The terms up to one more than [`MOST`], by degree and then by the power of `τ`.
-pub(crate) type Series = [[[f64; 2]; MOST + 2]; MOST + 2];
+pub(crate) type Way = [[[f64; 2]; MOST + 2]; MOST + 2];
 
 /// The way of `z₁ = c + u + δc` through the steps of the reference up to `period`, as a series in `v` and `τ`, for
-/// `u = by_v·v` and `δc = by_c·τ`.
-fn series(orbit: Precise, period: usize, by_v: [f64; 2], by_c: [f64; 2]) -> Series {
-    let mut terms = Series::default();
+/// `u = by_v·v` and `δc = by_c·τ`. Without the terms of degree one, for which `ζ² + c'` stands.
+fn way(orbit: Precise, period: usize, by_v: [f64; 2], by_c: [f64; 2]) -> Way {
+    let mut terms = Way::default();
     terms[1][0] = by_v;
     terms[1][1] = by_c;
     for n in 1..period {
-        let twice = orbit.at(n).map(|part| 2.0 * part);
-        let mut next = Series::default();
+        let twice = times(orbit.at(n), 2.0);
+        let mut next = Way::default();
         for degree in 1..next.len() {
             for j in 0..=degree {
                 let mut sum = cmul(twice, terms[degree][j]);
@@ -132,33 +133,34 @@ fn series(orbit: Precise, period: usize, by_v: [f64; 2], by_c: [f64; 2]) -> Seri
                     let doubled = if first == second { 1.0 } else { 2.0 };
                     for of_first in j.saturating_sub(second)..=j.min(first) {
                         let product = cmul(terms[first][of_first], terms[second][j - of_first]);
-                        sum = [sum[0] + doubled * product[0], sum[1] + doubled * product[1]];
+                        sum = add(sum, times(product, doubled));
                     }
                 }
                 next[degree][j] = sum;
             }
         }
-        next[1][1] = [next[1][1][0] + by_c[0], next[1][1][1] + by_c[1]];
+        next[1][1] = add(next[1][1], by_c);
         terms = next;
     }
+    terms[1] = Default::default();
     terms
 }
 
 /// The most that the terms of each degree are for these `|v|` and `|τ|`.
-fn sizes(series: &Series, v: f64, tau: f64) -> [f64; MOST + 2] {
+fn sizes(way: &Way, v: f64, tau: f64) -> [f64; MOST + 2] {
     std::array::from_fn(|degree| {
-        let term = |j: usize| norm_sqr_f64(series[degree][j]).sqrt() * v.powi((degree - j) as i32) * tau.powi(j as i32);
-        if degree < 2 { 0.0 } else { (0..=degree).map(term).sum() }
+        let term = |j: usize| size(way[degree][j]) * v.powi((degree - j) as i32) * tau.powi(j as i32);
+        (0..=degree).map(term).sum()
     })
 }
 
-/// The terms of a degree from two to `degree`.
-fn bent(series: &Series, degree: usize) -> Terms {
+/// The terms up to this degree.
+fn bent(way: &Way, degree: usize) -> Terms {
     let mut terms = Terms::default();
     for (i, terms) in terms.iter_mut().enumerate() {
         for (j, term) in terms.iter_mut().enumerate() {
-            if (2..=degree).contains(&(i + j)) {
-                *term = series[i + j][j].map(|part| flush(part as f32));
+            if i + j <= degree {
+                *term = way[i + j][j].map(|part| flush(part as f32));
             }
         }
     }
@@ -193,7 +195,7 @@ fn for_pixel(terms: &Terms, degree: usize, tau: [f32; 2]) -> [[[f32; 2]; MOST + 
 
 /// Where the pixels of a view are, as `c' = x·step_x + y·step_y + origin`, in two parts. The first has so few digits that
 /// f32 makes no error in it.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct Places {
     /// The steps and the origin.
     pub exact: [[f32; 2]; 3],
@@ -257,25 +259,16 @@ fn place([step_x, step_y, origin]: [[f32; 2]; 3], x: f32, y: f32) -> [f32; 2] {
     [0, 1].map(|part| fma(x, step_x[part], fma(y, step_y[part], origin[part])))
 }
 
-impl PartialEq for JumpingReturns {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.jumps, &other.jumps) && (self.offset, self.limits) == (other.offset, other.limits)
-    }
-}
-
 impl Places {
     /// The grid is of `τ`.
     pub(crate) fn of(map: &Map, grid: &Grid, max: usize, jumps: Option<&Arc<Jumps>>) -> Self {
-        let scale = pow2(grid.k0);
-        let [step_x, step_y, origin] = [grid.step_x, grid.step_y, grid.origin].map(|v| v.map(|part| part * scale));
-        let steps = [step_x, step_y];
+        let [step_x, step_y, origin] = grid.frame();
         let size = grid.size.0.max(grid.size.1) as f64;
         let absolute = [0, 1].map(|part| origin[part] + map.origin[part]);
-        let largest = |v: [f64; 2]| v[0].abs().max(v[1].abs());
-        let reach = (largest(steps[0]) + largest(steps[1])) * size + largest(absolute);
+        let reach = (largest(step_x) + largest(step_y)) * size + largest(absolute);
         // Pixels are at halves.
         let digit = pow2(exponent_f64(reach) + 1 - 22);
-        let frame = [steps[0], steps[1], absolute];
+        let frame = [step_x, step_y, absolute];
         let exact = frame.map(|v| v.map(|part| (part / digit).round() * digit));
         let rest = [0, 1, 2].map(|i| [0, 1].map(|part| flush((frame[i][part] - exact[i][part]) as f32)));
         let starts = map.starts(grid, max, jumps.is_some());
@@ -288,7 +281,7 @@ impl Places {
         Self {
             exact: exact.map(|v| v.map(|part| part as f32)),
             rest,
-            tau: [steps[0], steps[1], origin].map(|v| v.map(|part| flush(part as f32))),
+            tau: [step_x, step_y, origin].map(|v| v.map(|part| flush(part as f32))),
             starts,
             unit_steps: [grid.step_x, grid.step_y].map(|v| v.map(|part| flush(part as f32))),
             unit: grid.k0,
@@ -318,7 +311,7 @@ impl Map {
         reach: f64,
         apart: f64,
     ) -> Option<Self> {
-        let mut way = series(orbit, period, over(cmul(a, a)), over(by_c));
+        let mut way = way(orbit, period, over(cmul(a, a)), over(by_c));
         for term in way.iter_mut().flatten() {
             *term = cmul(a, *term);
         }
@@ -348,7 +341,7 @@ impl Map {
         let curve = (2..=degree).flat_map(|degree| (0..degree).map(move |j| (degree, j)));
         let curve = curve.map(|(degree, j)| {
             let i = (degree - j) as f64;
-            let size = norm_sqr_f64(way[degree][j]).sqrt() * reach.powi(j as i32);
+            let size = size(way[degree][j]) * reach.powi(j as i32);
             size * i * (2.0 * i - 1.0) * (1.1 * BAILOUT as f64).powi((degree - j) as i32 - 1)
         });
         let curve = 1.0 + curve.sum::<f64>();
@@ -369,26 +362,20 @@ impl Map {
             way,
             starts: HeadStarts::default(),
             black: Mutex::default(),
-            jumps: Mutex::default(),
+            jumps: Last::new(),
             reach,
         })
     }
 
     /// The table of jumps over returns with this key, if it is the last one.
     pub(crate) fn kept_jumps(&self, key: &JumpKey) -> Option<Arc<Jumps>> {
-        let last = unless_taken(&self.jumps)?.clone()?;
-        (last.key == *key).then_some(last)
+        self.jumps.kept(key)
     }
 
     /// Takes about a tenth of a second unless the table is kept.
     pub(crate) fn make_jumps(&self, key: &JumpKey) -> Arc<Jumps> {
-        self.kept_jumps(key).unwrap_or_else(|| {
-            let jumps = Jumps::of_returns(key, &self.bend(key.c));
-            if let Some(mut last) = unless_taken(&self.jumps) {
-                *last = Some(jumps.clone());
-            }
-            jumps
-        })
+        self.jumps
+            .get_or_make(*key, || Jumps::of_returns(key, &self.bend(key.c)))
     }
 
     /// Of a view of this `radius` around this `τ`.
@@ -405,7 +392,7 @@ impl Map {
 
     /// What a table of jumps over the returns needs, around this `c'`.
     pub(crate) fn bend(&self, c: [f64; 2]) -> Bend {
-        let tau = [c[0] - self.origin[0], c[1] - self.origin[1]];
+        let tau = sub(c, self.origin);
         let mut bend = Bend {
             first: Default::default(),
             later: Default::default(),
@@ -465,15 +452,14 @@ impl Map {
                 let mut series = [[0.0; 2]; MOST + 1];
                 for j in (0..=self.degree - i).rev() {
                     // Times `τ + scale·u`, and the next term.
-                    let term = if i + j < 2 { [0.0; 2] } else { self.way[i + j][j] };
+                    let term = self.way[i + j][j];
                     for k in (0..=MOST).rev() {
                         let lower = if k == 0 {
                             term
                         } else {
                             series[k - 1].map(|part| part * scale)
                         };
-                        let moved = cmul(series[k], tau);
-                        series[k] = [moved[0] + lower[0], moved[1] + lower[1]];
+                        series[k] = add(cmul(series[k], tau), lower);
                     }
                 }
                 series
@@ -481,22 +467,21 @@ impl Map {
             .collect();
         while cluster.n < limit {
             let near = self.precise[cluster.m];
-            let full = [near[0] + cluster.delta[0], near[1] + cluster.delta[1]];
+            let full = add(near, cluster.delta);
             // How far `ζ²` is from the reference's, and from the centre's.
-            let omega = cmul([near[0] + full[0], near[1] + full[1]], cluster.delta);
-            let apart = stepped(&cluster.terms, full.map(|part| 2.0 * part));
+            let omega = cmul(add(near, full), cluster.delta);
+            let apart = stepped(&cluster.terms, times(full, 2.0));
             let (v_near, v) = (cmul(near, near), cmul(full, full));
 
             // The centre, by its distance: see [`Self::follow`].
             let (mut at_near, mut differ, mut with_tau) = ([0.0; 2], [0.0; 2], [0.0; 2]);
             for i in (0..=self.degree).rev() {
                 if i > 0 {
-                    at_near = add(cmul(at_near, v_near), if i < 2 { [0.0; 2] } else { self.way[i][0] });
+                    at_near = add(cmul(at_near, v_near), self.way[i][0]);
                     differ = add(cmul(differ, v), at_near);
                 }
-                let term = (1..=self.degree - i).rev().fold([0.0; 2], |sum, j| {
-                    add(cmul(sum, tau), if i + j < 2 { [0.0; 2] } else { self.way[i + j][j] })
-                });
+                let terms = (1..=self.degree - i).rev();
+                let term = terms.fold([0.0; 2], |sum, j| add(cmul(sum, tau), self.way[i + j][j]));
                 with_tau = add(cmul(with_tau, v), term);
             }
             let delta = add(add(omega, cmul(omega, differ)), add(tau, cmul(tau, with_tau)));
@@ -519,7 +504,7 @@ impl Map {
             terms[0][0] += scale;
 
             let next = self.precise[cluster.m + 1];
-            let full = [next[0] + delta[0], next[1] + delta[1]];
+            let full = add(next, delta);
             let size = norm_sqr_f64(full);
             if !Cluster::holds(&terms, &powers, size, BAILOUT as f64) {
                 break;
@@ -643,10 +628,8 @@ impl Map {
         let JumpingReturns { jumps, limits, .. } = jumping;
         let layout = jumps.key.layout();
         let starts = places.starts.as_ref()?;
-        let (tile, e) = starts.at(x, y);
+        let (tile, u) = starts.place(x, y, places.unit_steps);
         let first = &starts.cells[tile];
-        let [step_x, step_y] = places.unit_steps;
-        let u = [0, 1].map(|part| fma(e[0], step_x[part], e[1] * step_y[part]));
         let unit = u.map(|part| ldexp(part, starts.power));
         let mut spread = Spread::of(starts.spread).times(first.growth(unit));
         let (at, n);
@@ -659,9 +642,8 @@ impl Map {
             if start.spread < limits.landing {
                 return None;
             }
-            let off = start.correction(u).map(|part| scale_by(part, start.exponent));
             let m = start.index as usize;
-            at = layout.settled_beside(self.reference[m], off, self.tails[m]);
+            at = layout.settled_beside(self.reference[m], start.delta(u), self.tails[m]);
             n = start.skip as usize;
             spread = Spread::of(start.spread);
             dz.start(start.slope(u), start.exponent - places.unit);
@@ -687,17 +669,14 @@ impl Map {
     ) -> Walked {
         let layout = jumps.key.layout();
         while n < max {
-            if let Some(Place { cell, u, across, by_c }) = jumps.cell(at, *off, true) {
-                let inside = spread.times(norm_sq(across[0], across[1]));
-                let next = inside.times(cell.growth(u));
-                let landed = cell.jump(layout, u);
-                let least = least_spread(layout, chebyshev(landed.0[0], landed.0[1]), limits.landing);
-                if inside.exponent >= limits.apart && next.exponent >= least {
-                    dz.jump(cell.slope(u), across, by_c);
-                    (at, spread) = (landed, next);
-                    n += (cell.head & STEP_BITS) as usize;
-                    continue;
-                }
+            if let Some(place) = jumps.cell(at, *off, true)
+                && let Some(landing) = place.landing(layout, spread, *limits)
+            {
+                let Place { cell, u, across, by_c } = place;
+                dz.jump(cell.slope(u), across, by_c);
+                (at, spread) = landing;
+                n += cell.steps();
+                continue;
             }
             let full = [0, 1].map(|part| at.0[part] + at.1[part]);
             let v = square(full);
@@ -732,12 +711,10 @@ impl Map {
         let (mut off, mut m, mut n) = ([0.0; 2], 0, 0);
         let mut spread = Spread::of(i32::MIN / 2);
         if let Some(starts) = &places.starts {
-            let (tile, e) = starts.at(x, y);
+            let (tile, u) = starts.place(x, y, places.unit_steps);
             let tile = &starts.tiles[tile];
-            let [step_x, step_y] = places.unit_steps;
-            let u = [0, 1].map(|part| fma(e[0], step_x[part], e[1] * step_y[part]));
             if tile.skip > 0 {
-                off = tile.correction(u).map(|part| scale_by(part, tile.exponent));
+                off = tile.delta(u);
                 (m, n) = (tile.index as usize, tile.skip as usize);
                 spread.exponent = tile.spread;
                 dz.start(tile.slope(u), tile.exponent - places.unit);
@@ -901,11 +878,11 @@ mod tests {
                     by_z = cmul(cmul(at.map(|part| 2.0 * part), by_v), by_z);
                     at = add(add(v, c), bend);
                 }
-                let far = |a: [f64; 2], b: [f64; 2]| norm_sqr_f64([a[0] - b[0], a[1] - b[1]]).sqrt();
+                let far = |a: [f64; 2], b: [f64; 2]| size(sub(a, b));
                 // In units of the cell, and what holding a point in f32 would cost.
-                let width = norm_sqr_f64(slope.1).sqrt();
+                let width = size(slope.1);
                 worst = worst.max(far(landed, at) / (width + 1.0));
-                worst_slope = worst_slope.max(far(slope.0, by_z) / norm_sqr_f64(by_z).sqrt().max(1e-3));
+                worst_slope = worst_slope.max(far(slope.0, by_z) / size(by_z).max(1e-3));
                 (jumped, returns) = (jumped + 1, returns + steps);
             }
             assert!(

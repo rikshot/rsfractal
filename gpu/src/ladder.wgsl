@@ -12,10 +12,6 @@ var inner_leaving: texture_2d<u32>;
 
 // A rung is six words: base, exponent and steps; rest; and the terms.
 const RUNG_WORDS: u32 = 6u;
-// Smaller squares are too small for the table of jumps.
-const SMALLEST: i32 = WIDEST_RUNG - i32(RUNGS) + 2;
-
-const MOST_RUNGS: u32 = 1000u;
 
 struct Left {
     // Whether there is a way out for it.
@@ -25,11 +21,6 @@ struct Left {
     // dz/dc over 2^slope_e.
     slope: vec2f,
     slope_e: i32,
-}
-
-// 2^e, or zero if that is too small.
-fn least_pow2(e: i32) -> f32 {
-    return pow2(max(e, -127));
 }
 
 // The exponent of the squared distance to the neighbours.

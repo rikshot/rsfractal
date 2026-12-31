@@ -2,16 +2,14 @@ use std::sync::Arc;
 
 use clap::Parser;
 use rsfractal_mandelbrot::mandelbrot::{MAX_ITERATIONS, Mandelbrot, WHEEL_ZOOM};
-use rsfractal_mandelbrot::perturbation::compute_reference_orbit;
 use rsfractal_tools::at_least_one;
 use rsfractal_tools::state::States;
-use rsfractal_tools::timing::{median, median_of, median_time, time};
+use rsfractal_tools::timing::{median, median_of, time};
 
-/// Measures how long reference work (the search, the orbit and its BLA table)
-/// holds up a frame, for each state and budget.
+/// Measures how long reference work (the search, the orbit and its tables) holds up
+/// a frame, for each state and budget.
 ///
 /// - `cold`: the first update of a loaded state
-/// - `orbit`: the orbit and table alone
 /// - `budget`: the budget doubled
 /// - `in`, `out`: 24 wheel notches
 /// - `pan`: 40 drags of a tenth of the width
@@ -19,7 +17,8 @@ use rsfractal_tools::timing::{median, median_of, median_time, time};
 /// - `rotate`: one rotation
 ///
 /// Prints `worst/total[searches,tables]`: the slowest update and the sum, in ms,
-/// and how many updates replaced the orbit or only rebuilt its table.
+/// and how many updates replaced the orbit or only its BLA table. A new jump table
+/// counts as neither.
 #[derive(Parser)]
 #[command(verbatim_doc_comment)]
 struct Args {
@@ -31,7 +30,7 @@ struct Args {
     budgets: Vec<usize>,
     /// Run only these actions; `cold` always runs.
     #[arg(long, value_name = "ACTION,...", value_delimiter = ',',
-        value_parser = ["cold", "orbit", "budget", "in", "out", "pan", "click", "rotate"])]
+        value_parser = ["cold", "budget", "in", "out", "pan", "click", "rotate"])]
     only: Vec<String>,
     /// Do the work in jobs, as the GUI does, and add `|worst/total` time spent
     /// waiting for them.
@@ -133,13 +132,6 @@ fn main() {
                 orbit.escape_iteration(),
                 orbit.values.len(),
             );
-            if wanted("orbit") {
-                let max_delta = warm.max_delta(warm.reference_offset());
-                let median = median_time(runs, || {
-                    compute_reference_orbit(orbit.center(), budget, warm.bailout, max_delta)
-                });
-                print!("  orbit {median:8.1}");
-            }
             for (action, steps, step) in MOVES {
                 if !wanted(action) || (action == "budget" && budget >= MAX_ITERATIONS) {
                     continue;

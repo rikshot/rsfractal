@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use eframe::{WebRunner, egui, egui_wgpu};
 use js_sys::Reflect;
 use rsfractal_gpu::device::request;
-use rsfractal_gpu::{FractalResources, MandelbrotRenderer, wgpu};
+use rsfractal_gpu::{FractalResources, wgpu};
 use rsfractal_mandelbrot::mandelbrot::Mandelbrot;
 use rsfractal_mandelbrot::series::spare_this_thread;
 use rsfractal_viewer::{Canvas, Page, paint};
@@ -35,7 +35,7 @@ pub fn open() {
     RUNNER.with(|_| ());
     spare_this_thread();
     if !Reflect::get(&window(), &"crossOriginIsolated".into()).is_ok_and(|v| v.is_truthy()) {
-        // initializer.js shows the reason, unless the page is about to reload isolated.
+        // initializer.js shows the reason.
         wasm_bindgen::throw_str("the page is not cross-origin isolated");
     }
     spawn_local(async move {
@@ -161,8 +161,8 @@ impl App {
         app.follow_link();
         if let Some(state) = gpu {
             let (device, queue) = (&state.device, &state.queue);
-            let renderer = MandelbrotRenderer::new(device, queue, state.target_format);
-            let resources = FractalResources::in_pieces(renderer, || eframe::web::now_sec() * 1e3);
+            let clock = || eframe::web::now_sec() * 1e3;
+            let resources = FractalResources::in_pieces(device, queue, state.target_format, clock);
             paint::install(&mut state.renderer.write(), resources);
         }
         app
@@ -207,7 +207,7 @@ impl App {
 
     fn grant(&mut self, wish: Wish) {
         let done = match wish {
-            Wish::Save => download("state.json", &state::to_json(&self.page.viewer.mandelbrot)),
+            Wish::Save => download("state.json", &self.page.viewer.mandelbrot.save_state()),
             Wish::Load => choose_file(),
         };
         if let Err(e) = done {

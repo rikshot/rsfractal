@@ -3,15 +3,14 @@
 //! In a component of the set the orbit of zero is drawn to a cycle, whose multiplier `λ` is a smooth function of `c`. A
 //! point is inside just where `|λ| < 1`. So each tile of the view gets a series for `λ`, from the cycle at its centre.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashSet;
 
 use rayon::prelude::*;
 
-use crate::float::{flush, fma, norm_sq};
-use crate::jumps::{add, along, over};
-use crate::perturbation::{cmul, norm_sqr_f64};
-use crate::returns::Series as Way;
-use crate::series::Grid;
+use crate::float::{along, flush, fma, norm_sq};
+use crate::plane::{add, cmul, norm_sqr_f64, over, size, sub, times};
+use crate::returns::Way;
+use crate::series::{Grid, tile_at};
 
 type C = [f64; 2];
 
@@ -22,8 +21,9 @@ const ORDER: usize = TERMS + 2;
 /// A series in a point's distance from its tile's centre, where the corners are at about one.
 type Series = [C; ORDER];
 
-/// Pixels a side. In a browser the main thread has to look alone, so there are fewer tiles.
-pub const TILE: usize = if cfg!(target_arch = "wasm32") { 256 } else { 64 };
+/// Pixels a side. In a browser the page's own thread may have to look alone (see
+/// [`crate::series::spare_this_thread`]), and the shader needs one size for all threads.
+pub(crate) const TILE: usize = if cfg!(target_arch = "wasm32") { 256 } else { 64 };
 
 /// The longest cycle to look for.
 const LONGEST: usize = 256;
@@ -43,14 +43,6 @@ pub(crate) struct Family<'a> {
     pub way: &'a Way,
     pub degree: usize,
     pub origin: C,
-}
-
-fn sub(a: C, b: C) -> C {
-    [a[0] - b[0], a[1] - b[1]]
-}
-
-fn size(a: C) -> f64 {
-    norm_sqr_f64(a).sqrt()
 }
 
 /// `a·b`, up to so many terms.
@@ -80,14 +72,11 @@ impl Family<'_> {
         let tau = sub(c, origin);
         for i in (0..=degree).rev() {
             by_v = add(cmul(by_v, v), bend);
-            let from = 2usize.saturating_sub(i);
-            let term = (from..=degree - i)
-                .rev()
-                .fold([0.0; 2], |sum, j| add(cmul(sum, tau), way[i + j][j]));
-            let term = (0..from).fold(term, |term, _| cmul(term, tau));
+            let terms = (0..=degree - i).rev();
+            let term = terms.fold([0.0; 2], |sum, j| add(cmul(sum, tau), way[i + j][j]));
             bend = add(cmul(bend, v), term);
         }
-        let twice = [2.0 * z[0], 2.0 * z[1]];
+        let twice = times(z, 2.0);
         (add(add(v, c), bend), add(twice, cmul(twice, by_v)))
     }
 
@@ -106,7 +95,7 @@ impl Family<'_> {
                 .for_each(|(term, bend)| *bend = add(*bend, *term));
         }
         by_v[0][0] += 1.0;
-        let twice = z.map(|term| [2.0 * term[0], 2.0 * term[1]]);
+        let twice = z.map(|term| times(term, 2.0));
         let next = std::array::from_fn(|n| add(add(v[n], c[n]), bend[n]));
         (next, product(&twice, &by_v, terms))
     }
@@ -119,9 +108,7 @@ impl Family<'_> {
         let of = |i: usize| {
             (0..=degree - i).rev().fold(Series::default(), |sum, j| {
                 let mut sum = product(&sum, &tau, ORDER);
-                if i + j >= 2 {
-                    sum[0] = add(sum[0], way[i + j][j]);
-                }
+                sum[0] = add(sum[0], way[i + j][j]);
                 sum
             })
         };
@@ -201,7 +188,7 @@ impl Family<'_> {
 }
 
 /// Where the black of a tile is.
-#[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
 pub struct Tile {
     /// One if all of it is black, two if the series tells, else zero.
@@ -216,7 +203,7 @@ pub struct Tile {
 }
 
 /// The black areas of a view, by its tiles, row by row.
-#[derive(Debug, PartialEq)]
+#[derive(Debug)]
 pub struct Black {
     pub across: usize,
     pub tiles: Vec<Tile>,
@@ -224,7 +211,7 @@ pub struct Black {
     seeds: Vec<Seed>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug)]
 struct Seed {
     c: C,
     z: C,
@@ -286,8 +273,7 @@ impl Frame {
 impl Black {
     /// For the pixels of `grid`, which is of `c`. `last` is of a view before it. `None` if there is nothing to gain.
     pub(crate) fn find(family: Family, grid: &Grid, last: Option<&Self>) -> Option<Self> {
-        let scale = crate::float::pow2(grid.k0);
-        let [step_x, step_y, origin] = [grid.step_x, grid.step_y, grid.origin].map(|v| v.map(|part| part * scale));
+        let [step_x, step_y, origin] = grid.frame();
         let frame = Frame {
             steps: [step_x, step_y],
             origin,
@@ -301,7 +287,7 @@ impl Black {
             // From square to square next to each other.
             let first = frame.square_of(seed.c);
             let mut seen = HashSet::from([first]);
-            let mut edge = VecDeque::from([(first, seed.z)]);
+            let mut edge = vec![(first, seed.z)];
             let mut any = false;
             while !edge.is_empty() {
                 let looked: Vec<_> = edge
@@ -310,13 +296,13 @@ impl Black {
                     .collect();
                 edge.clear();
                 for (square, found) in looked {
-                    let Some((next, found)) = found else { continue };
+                    let Some((nearby, found)) = found else { continue };
+                    any = true;
                     for (x, y, tile) in found {
                         let old = &mut tiles[y * across + x];
-                        if old.kind != 1 && tile.kind != 0 {
+                        if old.kind != 1 {
                             *old = tile;
                         }
-                        any |= tile.kind != 0;
                     }
                     let side = square.side as i64;
                     for (dx, dy) in [(side, 0), (-side, 0), (0, side), (0, -side)] {
@@ -328,7 +314,7 @@ impl Black {
                         };
                         let beside = Square { x, y, ..square };
                         if frame.covers(beside) && seen.insert(beside) {
-                            edge.push_back((beside, next(frame.centre(beside))));
+                            edge.push((beside, nearby.at(frame.centre(beside))));
                         }
                     }
                 }
@@ -367,13 +353,10 @@ impl Black {
     /// Whether this pixel is known to be inside.
     #[inline]
     pub(crate) fn covers(&self, x: f32, y: f32) -> bool {
-        const SIDE: f32 = TILE as f32;
-        let cell = |v: f32, count: usize| ((v / SIDE).max(0.0) as usize).min(count - 1);
-        let (column, row) = (cell(x, self.across), cell(y, self.tiles.len() / self.across));
-        let tile = &self.tiles[row * self.across + column];
+        let (tile, [x, y]) = tile_at(TILE as f32, self.across, self.tiles.len(), x, y);
+        let tile = &self.tiles[tile];
         tile.kind == 1
             || tile.kind == 2 && {
-                let (x, y) = (x - (column as f32 + 0.5) * SIDE, y - (row as f32 + 0.5) * SIDE);
                 let u = [0, 1].map(|part| fma(x, tile.step_x[part], flush(y * tile.step_y[part])));
                 let off = tile.terms[1..]
                     .iter()
@@ -388,12 +371,32 @@ impl Black {
     }
 }
 
-/// Tiles by their place, and the cycle's point at a place nearby.
-type Looked<'a> = (Box<dyn Fn(C) -> C + Send + 'a>, Vec<(usize, usize, Tile)>);
+/// The cycle's point around a square: by its series in the distance from `c` over `reach`, or else the seed's.
+#[derive(Clone, Copy)]
+struct Nearby {
+    c: C,
+    reach: f64,
+    start: Option<Series>,
+    seed: C,
+}
+
+impl Nearby {
+    fn at(&self, c: C) -> C {
+        let Some(start) = &self.start else { return self.seed };
+        let u = sub(c, self.c).map(|part| part / self.reach);
+        start[..4]
+            .iter()
+            .rev()
+            .fold([0.0; 2], |sum, term| add(cmul(sum, u), *term))
+    }
+}
+
+/// Tiles by their place, never none.
+type Looked = (Nearby, Vec<(usize, usize, Tile)>);
 
 impl Family<'_> {
     /// The tiles of a square that are in the component of `seed`, at least in part. `None` if there are none.
-    fn look<'a>(&self, frame: &Frame, square: Square, near: C, seed: Seed) -> Option<Looked<'a>> {
+    fn look(&self, frame: &Frame, square: Square, near: C, seed: Seed) -> Option<Looked> {
         if !frame.covers(square) {
             return None;
         }
@@ -403,16 +406,12 @@ impl Family<'_> {
         let found = self
             .multiplier(near, c, reach, seed.period)
             .or_else(|| self.multiplier(seed.z, c, reach, seed.period));
-        let next = found.map(|(_, start)| {
-            move |at: C| {
-                let u = sub(at, c).map(|part| part / reach);
-                start[..4]
-                    .iter()
-                    .rev()
-                    .fold([0.0; 2], |sum, term| add(cmul(sum, u), *term))
-            }
-        });
-        let near = |at: C| next.as_ref().map_or(seed.z, |next| next(at));
+        let nearby = Nearby {
+            c,
+            reach,
+            start: found.map(|(_, start)| start),
+            seed: seed.z,
+        };
         let sizes = found.map(|(multiplier, _)| multiplier.map(size));
         if let Some(sizes) = sizes {
             let rest: f64 = sizes[1..].iter().sum();
@@ -427,7 +426,7 @@ impl Family<'_> {
                 };
                 let places = (square.y..(square.y + square.side).min(frame.down))
                     .flat_map(|y| (square.x..(square.x + square.side).min(frame.across)).map(move |x| (x, y, tile)));
-                return Some((Box::new(next?), places.collect()));
+                return Some((nearby, places.collect()));
             }
         }
         if square.side > 1 {
@@ -440,16 +439,11 @@ impl Family<'_> {
                         y: square.y + dy,
                         side,
                     };
-                    let near = near(frame.centre(part));
-                    Some(self.look(frame, part, near, seed)?.1)
+                    Some(self.look(frame, part, nearby.at(frame.centre(part)), seed)?.1)
                 })
                 .collect();
             let tiles = parts.concat();
-            let near_seed = move |_| seed.z;
-            return (!tiles.is_empty()).then(|| match next {
-                Some(next) => (Box::new(next) as _, tiles),
-                None => (Box::new(near_seed) as _, tiles),
-            });
+            return (!tiles.is_empty()).then_some((nearby, tiles));
         }
         let ((multiplier, _), sizes) = (found?, sizes?);
         // The terms left out, as if they went on like the last two, against a pixel's part of the first.
@@ -467,6 +461,6 @@ impl Family<'_> {
             step_y: part(frame.steps[1]),
             terms: std::array::from_fn(|n| narrow(multiplier[n])),
         };
-        Some((Box::new(next?), vec![(square.x, square.y, tile)]))
+        Some((nearby, vec![(square.x, square.y, tile)]))
     }
 }

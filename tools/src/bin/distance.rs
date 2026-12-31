@@ -4,7 +4,7 @@ use rsfractal_mandelbrot::mandelbrot::NOT_ESCAPED;
 use rsfractal_mandelbrot::shading::distance_shade;
 use rsfractal_mandelbrot::wide::Cx;
 use rsfractal_tools::state::SizedStates;
-use rsfractal_tools::timing::{quantile, sorted, time};
+use rsfractal_tools::timing::{percent, quantile, sorted, time};
 use rsfractal_tools::truth::{Escape, Landed, Truth};
 
 /// Measures the error of the renderers' distance estimate, `2·|z|·ln|z| / |∂z/∂c|`
@@ -100,7 +100,7 @@ fn main() {
                 pct(quantile(&errors, 0.5)),
                 pct(quantile(&errors, 0.99)),
                 pct(errors[errors.len() - 1]),
-                100.0 * shade_moved as f64 / errors.len() as f64,
+                percent(shade_moved, errors.len()),
             );
         }
 

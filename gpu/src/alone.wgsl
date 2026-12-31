@@ -4,14 +4,6 @@
 // Must match `iterate_carrying` bit for bit. The few pixels whose correction gets too small for
 // this scale are left to perturbation.wgsl.
 
-const S: f32 = 5.9604644775390625e-8;
-const S_INVERSE: f32 = 16777216.0;
-const S_SQ: f32 = S * S;
-
-// Of |w|^2, a little above where `iterate_carrying` leaves the scale.
-const LEAST_SQ: f32 = 5.551115123125783e-17;
-const LEAST_START_SQ: f32 = 2.220446049250313e-16;
-
 // Steps between checks for a finished pixel.
 const PASSES: u32 = 64u;
 
@@ -81,10 +73,8 @@ fn iterate() {
             if !in_region(pixel) {
                 continue;
             }
-            let at = centre_of(pixel);
-            let d0 = fma(vec2f(at.x), params.d_step_x, at.y * params.d_step_y) + params.d_origin;
-            d = scaled(d0, params.scale_exponent - PINNED);
-            let start = start_of(at);
+            d = moved_c(pixel);
+            let start = start_of(centre_of(pixel));
             o.w = scaled(start.w, start.k - PINNED);
             o.m = start.m;
             n = start.n;
@@ -93,8 +83,7 @@ fn iterate() {
             // Without a head start w is zero.
             o.least = select(1.0, 0.0, norm_sq(o.w) < LEAST_START_SQ);
             if SHADED {
-                let e = start.k - params.scale_exponent;
-                o.at.dz = dz_from(start.slope, e);
+                o.at.dz = dz_of(start);
             }
             done = o.least == 0.0;
         }
@@ -156,9 +145,8 @@ fn iterate() {
             if o.least < LEAST_SQ {
                 stray(pixel);
             } else {
-                let distance = Distance(params.distance_scale, params.distance_bias);
                 // Escaping on the last iteration counts as reaching the cap.
-                keep(pixel, escaped && n < cap, n, o.at.size, o.at.full, 0.0, o.at.dz, distance);
+                finish(pixel, escaped && n < cap, n, o.at.size, o.at.full, 0.0, o.at.dz);
             }
         }
     }

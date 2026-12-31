@@ -4,7 +4,6 @@ pub mod flight;
 pub mod png;
 pub mod rng;
 pub mod state;
-pub mod sweep;
 pub mod timing;
 pub mod truth;
 

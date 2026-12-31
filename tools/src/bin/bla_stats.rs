@@ -1,15 +1,16 @@
 use clap::Parser;
 use rayon::prelude::*;
-use rsfractal_mandelbrot::perturbation::{LoopTally, OrbitValue};
+use rsfractal_mandelbrot::mandelbrot::{Mandelbrot, pixel_centre};
+use rsfractal_mandelbrot::perturbation::{LoopTally, OrbitValue, tally_perturbation};
 use rsfractal_tools::state::States;
-use rsfractal_tools::sweep::tallies;
 use rsfractal_tools::timing::quantile;
+use rsfractal_tools::truth::rendered;
 
 /// Shows where a perturbation frame's time goes, on the CPU and GPU alike.
 ///
 /// Prints each state's reference and BLA table, the share of pixels at the
 /// iteration cap, and the loop's counts per pixel. `passes` is what a pixel
-/// costs: one per exact step, BLA run or LA row (`rows`).
+/// costs: one per exact step, jump or BLA run. What stripes add isn't counted.
 #[derive(Parser)]
 #[command(verbatim_doc_comment)]
 struct Args {
@@ -30,6 +31,18 @@ fn periodic_tail(values: &[OrbitValue]) -> Option<(usize, usize)> {
     (n - start >= 2 * p).then_some((start, p))
 }
 
+/// Loop counts per pixel, row-major. `None` for a view drawn directly.
+fn tallies(m: &Mandelbrot) -> Option<impl IndexedParallelIterator<Item = LoopTally>> {
+    let orbit = m.active_orbit()?;
+    let basis = m.perturbation_basis();
+    let width = m.width;
+    Some((0..width * m.height).into_par_iter().map(move |index| {
+        let (x, y) = pixel_centre(index, width);
+        let (d, k) = (basis.at(x, y), basis.scale_exponent);
+        tally_perturbation(orbit, d, k, m.max_iterations, m.bailout, basis.head(x, y)).1
+    }))
+}
+
 fn quantiles(mut values: Vec<u64>) -> String {
     values.sort_unstable();
     [0.5, 0.9, 0.99, 0.999, 1.0]
@@ -43,8 +56,12 @@ fn main() {
         let percent = |part: u64, whole: u64| 100.0 * part as f64 / whole.max(1) as f64;
         let share = |n: usize| percent(n as u64, pixels as u64);
         print!("{name}: {}x{}, budget {cap}, ", m.width, m.height);
+        if m.inner().is_some() {
+            println!("drawn through a minibrot's inner view, which this can't count");
+            continue;
+        }
         let (Some(orbit), Some(tallies)) = (m.active_orbit(), tallies(&m)) else {
-            let capped = m.escape_data().iter().filter(|p| p.1 as u64 >= cap).count();
+            let capped = rendered(&m).iter().filter(|p| p.1 as u64 >= cap).count();
             println!("drawn directly; at the cap {:.3}%", share(capped));
             continue;
         };
@@ -79,16 +96,15 @@ fn main() {
         let per = |count: u64| count as f64 / tally.pixels as f64;
         println!(
             "    per pixel: {:.1} iterations, {:.0} of them its head start, {:.1} passes, {:.1} lookups, \
-             {:.2} runs covering {:.1} iterations, {:.2} rows covering {:.1}, {:.2} rebases, \
-             {:.3} rescaled ({:.3} for d out of range)",
+             {:.2} jumps covering {:.1}, {:.2} runs covering {:.1}, {:.2} rebases, {:.3} rescaled ({:.3} for d out of range)",
             per(tally.iterations),
             m.perturbation_basis().starts.map_or(0.0, |starts| starts.mean_skip()),
             per(tally.passes),
             per(tally.lookups),
+            per(tally.jumps),
+            per(tally.jump_iterations),
             per(tally.runs_taken()),
             per(tally.covered()),
-            per(tally.rows),
-            per(tally.row_iterations),
             per(tally.rebases),
             per(tally.rescaled),
             per(tally.out_of_range),

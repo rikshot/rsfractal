@@ -1,13 +1,13 @@
 use clap::Parser;
 use rayon::prelude::*;
 use rsfractal_mandelbrot::gamut::{self, JND};
-use rsfractal_mandelbrot::mandelbrot::{COLORING_LUT_SIZE, Coloring, Mandelbrot, linear_to_srgb};
+use rsfractal_mandelbrot::mandelbrot::{COLORING_LUT_SIZE, Coloring, Mandelbrot};
+use rsfractal_mandelbrot::srgb::linear_to_srgb;
 use rsfractal_tools::colour::colourings;
-use rsfractal_tools::timing::median_time;
+use rsfractal_tools::timing::percent;
 
-/// Measures how much of each palette lies outside sRGB, how far clipping and CSS
-/// gamut mapping (which the renderers use) move those colours, what the mapping
-/// costs, and the error of interpolating the palette table.
+/// Measures how much of each palette lies outside sRGB, how far the gamut mapping
+/// moves those colours, and the error of interpolating the palette table.
 #[derive(Parser)]
 #[command(verbatim_doc_comment)]
 struct Args;
@@ -54,51 +54,24 @@ fn main() {
         } else {
             ""
         };
-        let (mut outside, mut clipped, mut mapped, mut apart, mut worst_apart) =
-            (0, Error::default(), Error::default(), 0.0, 0.0f64);
+        let (mut outside, mut mapped) = (0, Error::default());
         for i in 0..COLORING_LUT_SIZE {
             let t = i as f32 / last;
             let c = m.ramp_color(t);
-            let want = widened(c.to_linear_rgba());
             if [c.r, c.g, c.b].iter().all(|v| (0.0..=1.0).contains(v)) {
                 continue;
             }
             outside += 1;
-            let clip = want.map(|v| v.clamp(0.0, 1.0));
-            let map = widened(m.palette_color(t).to_linear_rgba());
-            clipped.add(want, clip);
-            mapped.add(want, map);
-            let d = gamut::delta_eok(clip, map);
-            apart += d;
-            worst_apart = worst_apart.max(d);
+            let [want, got] = [c, m.palette_color(t)].map(|colour| widened(colour.to_linear_rgba()));
+            mapped.add(want, got);
         }
         println!(
             "{kind}{name}: {outside} of {COLORING_LUT_SIZE} entries ({:.1}%) outside sRGB",
-            100.0 * outside as f64 / COLORING_LUT_SIZE as f64
+            percent(outside, COLORING_LUT_SIZE)
         );
         if outside > 0 {
-            println!("  clipped per channel: {}", clipped.line(outside));
-            println!("  CSS gamut-mapped:    {}", mapped.line(outside));
-            println!(
-                "  the two apart by ΔEOK {:.4} mean, {:.4} worst ({:.2} JND)",
-                apart / outside as f64,
-                worst_apart,
-                worst_apart / JND
-            );
+            println!("  mapped: {}", mapped.line(outside));
         }
-
-        let table = |f: &dyn Fn(f32) -> [f32; 4]| {
-            median_time(21, || {
-                for i in 0..COLORING_LUT_SIZE {
-                    std::hint::black_box(f(i as f32 / last));
-                }
-            })
-        };
-        println!(
-            "  a table on one thread: {:.3} ms as the ramp, {:.3} ms mapped into the gamut",
-            table(&|t| m.ramp_color(t).clamp().to_linear_rgba()),
-            table(&|t| m.palette_color(t).clamp().to_linear_rgba())
-        );
 
         let lut = m.build_smooth_lut();
         const SAMPLES: usize = 1_000_000;
@@ -114,7 +87,7 @@ fn main() {
             .reduce(|| (0u8, 0), |a, b| (a.0.max(b.0), a.1 + b.1));
         println!(
             "  table of {COLORING_LUT_SIZE} against the ramp: worst {worst} code values, {:.3}% of positions off by more than one",
-            100.0 * off as f64 / SAMPLES as f64
+            percent(off, SAMPLES)
         );
     }
 }

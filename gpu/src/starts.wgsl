@@ -4,9 +4,6 @@
 @group(3) @binding(0)
 var starts: texture_2d<u32>;
 
-// Keeps a square finite.
-const CEILING: i32 = 60;
-
 fn scale_by(v: f32, exponent: i32) -> f32 {
     return v * pow2(clamp(exponent, -127, CEILING));
 }
@@ -32,8 +29,7 @@ struct Start {
 // Two terms to a texel.
 fn two_of_start(sum: vec2f, first: vec2u, i: u32, u: vec2f) -> vec2f {
     let c = bitcast<vec4f>(textureLoad(starts, first + vec2u(i, 0u), 0));
-    let q = vec2f(fma(u.x, sum.x, fma(-u.y, sum.y, c.z)), fma(u.x, sum.y, fma(u.y, sum.x, c.w)));
-    return vec2f(fma(u.x, q.x, fma(-u.y, q.y, c.x)), fma(u.x, q.y, fma(u.y, q.x, c.y)));
+    return along(u, along(u, sum, c.zw), c.xy);
 }
 
 // Written out, as a loop is slower.
@@ -76,4 +72,9 @@ fn start_of(at: vec2f) -> Start {
         slope = horner(first + vec2u(2u + TERMS / 2u, 0u), u);
     }
     return Start(w, bitcast<i32>(head.z), head.w, skip, bitcast<i32>(more.y), slope);
+}
+
+// dz/dc there.
+fn dz_of(start: Start) -> Dzdc {
+    return dz_from(start.slope, start.k - params.scale_exponent);
 }

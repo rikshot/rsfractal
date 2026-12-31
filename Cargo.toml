@@ -5,13 +5,11 @@ default-members = ["mandelbrot", "gpu", "viewer", "gui"]
 resolver = "3"
 
 [workspace.package]
-description = "Rusty fractals with WebAssembly"
+description = "A Mandelbrot explorer for the desktop and the web"
 version = "0.1.0"
 authors = ["Ville Orkas <ville@orkas.fi>"]
 edition = "2024"
 publish = false
-homepage = "https://rsfractal.orkas.fi"
-repository = "https://github.com/rikshot/rsfractal"
 license = "MIT"
 
 [workspace.dependencies]
@@ -34,9 +32,6 @@ wgpu = { version = "30", default-features = false }
 [profile.release]
 lto = "fat"
 codegen-units = 1
-
-[profile.bench]
-debug = true
 
 [profile.dev.package.rsfractal-mandelbrot]
 opt-level = 2

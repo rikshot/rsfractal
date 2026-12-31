@@ -2,7 +2,6 @@
 .vscode
 
 /target
-**/*.rs.bk
 
 perf.data*
 debug_dump_*/

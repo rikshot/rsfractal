@@ -3,18 +3,17 @@
 //! The page's thread must never block: browsers trap `Atomics.wait` there. So rayon's locks spin (`web_spin_lock`), the
 //! threads are queued before any worker asks for one, and `build_global` is avoided, as it waits for them to start.
 
-use std::io;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Mutex, OnceLock};
 
 use js_sys::{Array, JsString, Promise};
 use rayon::{ThreadBuilder, ThreadPool, ThreadPoolBuilder};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 
-pub const WORKER_TIMEOUT_MS: u32 = 10_000;
+const WORKER_TIMEOUT_MS: u32 = 10_000;
 
-/// Workers start one after another, and each takes a stack from the 1 GB heap.
+/// Each worker takes a stack from the 1 GB heap.
 const MAX_THREADS: usize = 64;
 
 /// Browsers may leave out `navigator.hardwareConcurrency` or misreport it.
@@ -48,11 +47,6 @@ impl Started {
         })
     }
 
-    fn answered(asked: usize, started: Option<f64>, failure: Option<String>) -> Result<Self, String> {
-        let threads = started.map_or(0, |n| n as usize).min(asked);
-        Self::new(asked, threads, failure)
-    }
-
     pub fn shortfall(&self) -> Option<String> {
         let why = self.failure.as_deref().unwrap_or("no reason was given");
         (self.threads < self.asked).then(|| format!("Running on {} of {} threads: {why}.", self.threads, self.asked))
@@ -80,31 +74,29 @@ static POOL: OnceLock<ThreadPool> = OnceLock::new();
 
 /// The workers start loading at the call, before the future is polled.
 pub fn start(asked: usize) -> impl Future<Output = Result<Started, String>> {
-    let loading = queue(asked).map(|sender| {
-        let (module, memory) = (wasm_bindgen::module(), wasm_bindgen::memory());
-        let main_js = MAIN_JS.with(Clone::clone);
-        let workers = start_workers(module, memory, main_js, asked, WORKER_TIMEOUT_MS);
-        (sender, JsFuture::from(workers))
-    });
+    let sender = queue(asked);
+    let (module, memory) = (wasm_bindgen::module(), wasm_bindgen::memory());
+    let main_js = MAIN_JS.with(Clone::clone);
+    let workers = start_workers(module, memory, main_js, asked, WORKER_TIMEOUT_MS);
     async move {
-        let (sender, workers) = loading?;
-        let answer = workers
+        let answer = JsFuture::from(workers)
             .await
             .map_err(|e| format!("The render threads did not start: {}", describe(&e)))?;
         let answer = Array::from(&answer);
-        let started = Started::answered(asked, answer.get(0).as_f64(), answer.get(1).as_string())?;
+        let threads = answer.get(0).as_f64().unwrap_or_default() as usize;
+        let started = Started::new(asked, threads, answer.get(1).as_string())?;
         build(started.threads, sender)?;
         run_workers();
         Ok(started)
     }
 }
 
-fn queue(asked: usize) -> Result<SyncSender<ThreadBuilder>, String> {
+fn queue(asked: usize) -> SyncSender<ThreadBuilder> {
     let (sender, receiver) = sync_channel(asked);
-    if THREADS.set(Mutex::new(receiver)).is_err() {
-        return Err("The render threads were started twice.".into());
-    }
-    Ok(sender)
+    THREADS
+        .set(Mutex::new(receiver))
+        .expect("the render threads are started once");
+    sender
 }
 
 /// `sender` must have room for every thread, or this blocks.
@@ -112,16 +104,14 @@ fn build(threads: usize, sender: SyncSender<ThreadBuilder>) -> Result<(), String
     let pool = ThreadPoolBuilder::new()
         .num_threads(threads)
         .spawn_handler(move |thread| {
-            sender
-                .send(thread)
-                .map_err(|_| io::Error::other("the render threads stopped waiting"))
+            sender.send(thread).expect("the receiver is static");
+            Ok(())
         })
         .build()
         .map_err(|e| format!("The render threads did not start: {e}"))?;
-    POOL.set(pool)
-        .map_err(|_| "The render pool was built twice.".to_string())?;
+    POOL.set(pool).expect("the render pool is built once");
     // Only this thread calls `spawn`, so no job is added meanwhile.
-    for job in std::mem::take(&mut *waiting()) {
+    for job in std::mem::take(&mut *WAITING.lock().unwrap()) {
         spawn(job);
     }
     Ok(())
@@ -132,14 +122,10 @@ type Job = Box<dyn FnOnce() + Send>;
 /// Jobs spawned before the pool was built.
 static WAITING: Mutex<Vec<Job>> = Mutex::new(Vec::new());
 
-fn waiting() -> MutexGuard<'static, Vec<Job>> {
-    WAITING.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 pub fn spawn(job: Job) {
     match POOL.get() {
         Some(pool) => pool.spawn(job),
-        None => waiting().push(job),
+        None => WAITING.lock().unwrap().push(job),
     }
 }
 
@@ -189,24 +175,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_workers_answer_is_held_to_what_was_asked() {
-        assert_eq!(Started::answered(8, Some(8.0), None), Started::new(8, 8, None));
-        assert_eq!(Started::answered(8, Some(12.0), None).unwrap().threads, 8);
-        let failure = Some("worker 4: its script failed to load".to_string());
-        assert_eq!(
-            Started::answered(8, Some(3.0), failure.clone()),
-            Started::new(8, 3, failure.clone())
-        );
-        assert!(
-            Started::answered(8, None, failure.clone())
-                .unwrap_err()
-                .contains("worker 4")
-        );
-        assert!(Started::answered(8, Some(f64::NAN), None).is_err());
-        assert!(Started::answered(8, Some(-1.0), None).is_err());
-    }
-
     /// The only test that touches the pool's statics, because tests may share a process.
     #[test]
     fn workers_take_the_queued_threads_and_run_the_renders() {
@@ -215,8 +183,7 @@ mod tests {
         spawn(Box::new(move || early.send(rayon::current_num_threads()).unwrap()));
         assert!(ran.try_recv().is_err());
 
-        let sender = queue(8).unwrap();
-        assert!(queue(8).unwrap_err().contains("twice"));
+        let sender = queue(8);
         // Must not wait for the threads to start: no worker runs yet.
         build(3, sender).unwrap();
         let workers: Vec<_> = (0..3).map(|_| std::thread::spawn(rsfractal_pool_thread)).collect();
@@ -242,19 +209,5 @@ mod tests {
         // One worker too many returns instead of waiting.
         rsfractal_pool_thread();
         assert!(workers.iter().all(|worker| !worker.is_finished()));
-
-        let (sender, _waiting) = sync_channel(3);
-        assert!(build(3, sender).unwrap_err().contains("twice"));
-    }
-
-    #[test]
-    fn a_pool_whose_threads_cannot_be_queued_is_an_error() {
-        let (sender, receiver) = sync_channel(2);
-        drop(receiver);
-        let error = build(2, sender).unwrap_err();
-        assert!(
-            error.contains("did not start") && error.contains("stopped waiting"),
-            "{error}"
-        );
     }
 }

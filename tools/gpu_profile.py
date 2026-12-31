@@ -5,7 +5,7 @@ Profiles the GPU drawing each state with rsfractal-gui --bench and prints how bu
 the GPU's units are, for the passes that take most of the time. Needs macOS 27 and
 an M3 or newer. With --save, keeps the captures, which gpudebug and Xcode can open.
 
-    tools/perf_lock.py exclusive -- tools/gpu_profile.py --size 2560x1440 tools/states/deep10
+    tools/perf_lock.py exclusive -- tools/gpu_profile.py --size 1280x720 tools/states/deep10
 """
 
 import argparse

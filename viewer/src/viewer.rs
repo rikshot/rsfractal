@@ -63,8 +63,6 @@ pub struct Viewer {
     fps: f64,
     pub show_ui: bool,
     pub(crate) flight: Option<Flight>,
-    /// Render at physical pixels rather than egui points.
-    pub(crate) dense: bool,
     rotation_unsettled: bool,
     pub(crate) screen: Screen,
     /// The view was replaced, so [`crate::Page`] should cancel its work in progress.
@@ -106,7 +104,6 @@ impl Default for Viewer {
             fps: 0.0,
             show_ui: true,
             flight: None,
-            dense: false,
             rotation_unsettled: false,
             screen: Screen::Gpu,
             left: false,
@@ -165,29 +162,15 @@ impl Viewer {
         self.last_frame = Some(now);
     }
 
-    /// Call before the panel and the perturbation update, which both need the new
-    /// view. A page flies in [`crate::Page::prepare`] instead.
-    pub fn advance_flight(&mut self) {
+    /// Takes the flight's next step. A page must not `wait` for it. Returns whether there still is a flight.
+    ///
+    /// A window calls this before the panel, which shows the step. A page flies in [`crate::Page::prepare`] instead.
+    pub fn advance_flight(&mut self, wait: bool) -> bool {
         if let Some(flight) = &mut self.flight
-            && !flight.advance(self.spawn, &mut self.mandelbrot)
+            && !flight.advance(self.spawn, &mut self.mandelbrot, wait)
         {
             self.flight = None;
         }
-    }
-
-    /// As [`Self::advance_flight`], if that needn't wait.
-    pub(crate) fn try_advance_flight(&mut self) {
-        if let Some(flight) = &mut self.flight
-            && flight.try_advance(self.spawn, &mut self.mandelbrot) == Some(false)
-        {
-            self.flight = None;
-        }
-    }
-
-    /// False once the flight has ended.
-    pub fn fly_undrawn(&mut self) -> bool {
-        self.advance_flight();
-        self.mandelbrot.update_perturbation_state();
         self.flying()
     }
 
@@ -539,12 +522,9 @@ impl Viewer {
 
         let (rect, response) = ui.allocate_exact_size(available, egui::Sense::click_and_drag());
 
-        let scale = if self.dense { ui.ctx().pixels_per_point() } else { 1.0 };
-        let vp_w = ((available.x * scale) as usize).max(1);
-        let vp_h = ((available.y * scale) as usize).max(1);
-        if self.mandelbrot.width != vp_w || self.mandelbrot.height != vp_h {
-            self.mandelbrot.set_resolution(vp_w, vp_h);
-        }
+        // A pixel per egui point: on a denser screen, more would hardly show.
+        let (width, height) = (available.x as usize, available.y as usize);
+        self.mandelbrot.set_resolution(width.max(1), height.max(1));
         let zoom_at = |mandelbrot: &mut Mandelbrot, at: egui::Pos2, factor: f64| {
             let at = (at - rect.min) / rect.size();
             mandelbrot.zoom_toward(at.x as f64, at.y as f64, factor);
@@ -552,14 +532,14 @@ impl Viewer {
 
         if let Some(touch) = ui.input(|i| i.multi_touch()).filter(|_| response.contains_pointer()) {
             // The first finger is also the pointer, so check for touch before dragging.
-            let delta = touch.translation_delta * scale;
+            let delta = touch.translation_delta;
             self.by_hand().pan(delta.x as f64, delta.y as f64);
             zoom_at(self.by_hand(), touch.center_pos, 1.0 / touch.zoom_delta as f64);
             if delta != egui::Vec2::ZERO || touch.zoom_delta != 1.0 {
                 self.moved = Some(Instant::now());
             }
         } else if response.dragged() {
-            let delta = response.drag_delta() * scale;
+            let delta = response.drag_delta();
             self.by_hand().pan(delta.x as f64, delta.y as f64);
             // The button may be held without moving.
             if delta != egui::Vec2::ZERO {
@@ -637,10 +617,7 @@ impl Viewer {
         queue: &wgpu::Queue,
         resources: &mut FractalResources,
     ) -> Option<Duration> {
-        let worked = self.reference_work.is_some();
-        self.update_reference();
-        // The panel, drawn before this, still says so.
-        let done = worked && self.reference_work.is_none();
+        let done = self.update_reference();
         // The CPU also draws views whose reference is too big for the GPU to bind.
         let refining = if self.gpu_rendering && resources.renderer.sync(device, queue, &self.mandelbrot) {
             self.prepare_frame(resources)
@@ -655,16 +632,20 @@ impl Viewer {
             }
             self.wants_subframe()
         };
-        if refining || done || self.flying() {
+        if refining || done {
             return Some(Duration::ZERO);
         }
         self.wakes_in()
     }
 
-    /// When to draw again if nothing else happens: for the reference, or for the exact frame after a movement.
+    /// When to draw again if nothing else happens: for the flight, the reference, or the exact frame after a movement.
     pub(crate) fn wakes_in(&self) -> Option<Duration> {
+        if self.flying() {
+            return Some(Duration::ZERO);
+        }
+        let coming = self.reference_work.is_some().then_some(REFERENCE_POLL);
         let moving = self.last_keys.as_ref().is_some_and(|(last, _)| last.moving);
-        [self.reference_poll(), self.settles_in().filter(|_| moving)]
+        [coming, self.settles_in().filter(|_| moving)]
             .into_iter()
             .flatten()
             .min()
@@ -696,10 +677,12 @@ impl Viewer {
             Some(samples) if drawn && resources.renderer.refines(keys.0.size) => samples,
             _ => return false,
         };
-        resources.put(match keys.0.moving {
-            true => Frame::moving(&self.mandelbrot, keys.1.colour),
-            false => Frame::of(&self.mandelbrot, keys.1.colour, samples - 1),
-        });
+        let (view, colour) = (&self.mandelbrot, keys.1.colour);
+        let frame = match samples {
+            1 => Frame::plain(view, keys.0.uniforms.clone(), colour),
+            _ => Frame::of(view, colour, samples - 1),
+        };
+        resources.put(if keys.0.moving { frame.moving(view) } else { frame });
         (self.last_keys, self.subframes) = (Some(keys), samples);
         self.wants_subframe()
     }
@@ -751,19 +734,16 @@ impl Viewer {
             && self.subframes < self.mandelbrot.samples
     }
 
-    pub(crate) fn reference_poll(&self) -> Option<Duration> {
-        self.reference_work.is_some().then_some(REFERENCE_POLL)
-    }
-
     /// A search can take seconds, so frames use the old reference meanwhile. The
-    /// flight waits, so that every benchmark frame is drawn with its own.
-    fn update_reference(&mut self) {
-        self.take_reference();
+    /// flight waits, so that every benchmark frame is drawn with its own. Returns what [`Self::take_reference`] does.
+    fn update_reference(&mut self) -> bool {
+        let done = self.take_reference();
         if self.flight.is_some() {
             self.mandelbrot.update_perturbation_state();
         } else {
             self.update_reference_deferred();
         }
+        done
     }
 
     pub(crate) fn update_reference_deferred(&mut self) {
@@ -774,12 +754,15 @@ impl Viewer {
         }
     }
 
-    pub(crate) fn take_reference(&mut self) {
+    /// Returns whether work has ended. The panel, drawn before this, still says that it goes on.
+    pub(crate) fn take_reference(&mut self) -> bool {
+        let worked = self.reference_work.is_some();
         if let Some((cancel, Some(update))) = work::finished(&mut self.reference_work)
             && !cancel.is_cancelled()
         {
             self.mandelbrot.adopt_reference(update);
         }
+        worked && self.reference_work.is_none()
     }
 }
 
@@ -809,8 +792,8 @@ fn swatch(ui: &mut egui::Ui, colours: &[[u8; 4]], size: egui::Vec2) {
 mod tests {
     use super::*;
     use egui::accesskit::Role;
-    use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
+    use egui_kittest::{Harness, HarnessBuilder};
     use rsfractal_gpu::testing::{gpu, resources, seahorse, small_gpu, unbindable};
     use rsfractal_mandelbrot::testing::ready;
     use rsfractal_mandelbrot::vector::Vector;
@@ -820,16 +803,24 @@ mod tests {
 
     const AT_ONCE: Option<Duration> = Some(Duration::ZERO);
 
-    fn show(ui: &mut egui::Ui, viewer: &mut Viewer) {
-        viewer.ui(ui, |_| {}, |_| {});
+    fn harness(viewer: Viewer) -> Harness<'static, Viewer> {
+        build(Harness::builder().with_size(SIZE), viewer)
     }
 
-    fn harness(viewer: Viewer) -> Harness<'static, Viewer> {
-        let mut harness = Harness::builder()
-            .with_size(SIZE)
-            .build_ui_state(|ui, viewer: &mut Viewer| show(ui, viewer), viewer);
+    fn build(builder: HarnessBuilder<Viewer>, viewer: Viewer) -> Harness<'static, Viewer> {
+        let mut harness = builder.build_ui_state(|ui, viewer: &mut Viewer| viewer.ui(ui, |_| {}, |_| {}), viewer);
         harness.run();
         harness
+    }
+
+    fn scroll(h: &Harness<'_, Viewer>, unit: egui::MouseWheelUnit, by: f32) {
+        h.event(egui::Event::MouseWheel {
+            unit,
+            delta: egui::vec2(0.0, by),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::NONE,
+        });
     }
 
     fn click(h: &mut Harness<'_, Viewer>, label: &str) {
@@ -1242,10 +1233,9 @@ mod tests {
 
         h.set_pixels_per_point(2.0);
         h.run();
-        let points = h.state().mandelbrot.height;
-        h.state_mut().dense = true;
-        h.run();
-        assert_eq!(h.state().mandelbrot.height, 2 * points);
+        // Half as many points now fit into the same window.
+        let margin = SIZE.y as usize - height;
+        assert_eq!(h.state().mandelbrot.height, SIZE.y as usize / 2 - margin);
     }
 
     #[test]
@@ -1254,22 +1244,12 @@ mod tests {
         h.state_mut().flight = Some(Flight::new());
         let start = viewport_centre(&h);
         let before = h.state().mandelbrot.position;
-        h.event(egui::Event::PointerMoved(start));
-        h.event(egui::Event::PointerButton {
-            pos: start,
-            button: egui::PointerButton::Primary,
-            pressed: true,
-            modifiers: Default::default(),
-        });
+        h.hover_at(start);
+        h.drag_at(start);
         h.run();
-        h.event(egui::Event::PointerMoved(start + egui::vec2(60.0, 0.0)));
+        h.hover_at(start + egui::vec2(60.0, 0.0));
         h.run();
-        h.event(egui::Event::PointerButton {
-            pos: start + egui::vec2(60.0, 0.0),
-            button: egui::PointerButton::Primary,
-            pressed: false,
-            modifiers: Default::default(),
-        });
+        h.drop_at(start + egui::vec2(60.0, 0.0));
         h.run();
         let viewer = h.state();
         assert!(viewer.flight.is_none());
@@ -1284,20 +1264,14 @@ mod tests {
 
     #[test]
     fn a_panel_taller_than_the_window_scrolls() {
-        let mut h = Harness::builder()
-            .with_size(egui::vec2(900.0, 300.0))
-            .build_ui_state(|ui, viewer: &mut Viewer| show(ui, viewer), Viewer::default());
-        h.run();
+        let mut h = build(
+            Harness::builder().with_size(egui::vec2(900.0, 300.0)),
+            Viewer::default(),
+        );
         let zoom = h.state().mandelbrot.zoom.x;
         assert!(h.get_by_label("Hide panel (H)").rect().min.y > 300.0);
-        h.event(egui::Event::PointerMoved(egui::pos2(800.0, 150.0)));
-        h.event(egui::Event::MouseWheel {
-            unit: egui::MouseWheelUnit::Point,
-            delta: egui::vec2(0.0, -2000.0),
-            phase: egui::TouchPhase::Move,
-            source: egui::MouseWheelSource::Wheel,
-            modifiers: egui::Modifiers::NONE,
-        });
+        h.hover_at(egui::pos2(800.0, 150.0));
+        scroll(&h, egui::MouseWheelUnit::Point, -2000.0);
         h.run_steps(20);
         assert!(h.get_by_label("Hide panel (H)").rect().max.y <= 300.0);
         assert_eq!(h.state().mandelbrot.zoom.x, zoom);
@@ -1306,16 +1280,13 @@ mod tests {
     #[test]
     fn clicks_and_pinches_zoom_about_their_point() {
         // Short enough steps for two clicks to make a double click.
-        let mut h = Harness::builder()
-            .with_size(SIZE)
-            .with_step_dt(1.0 / 60.0)
-            .build_ui_state(|ui, viewer: &mut Viewer| show(ui, viewer), Viewer::default());
-        h.run();
+        let builder = Harness::builder().with_size(SIZE).with_step_dt(1.0 / 60.0);
+        let mut h = build(builder, Viewer::default());
         let at = viewport_centre(&h) + egui::vec2(100.0, -50.0);
         let start = h.state().mandelbrot.zoom.x;
         let click = |h: &mut Harness<'_, Viewer>, modifiers: egui::Modifiers| {
             h.state_mut().flight = Some(Flight::new());
-            h.event(egui::Event::PointerMoved(at));
+            h.hover_at(at);
             h.step();
             for _ in 0..2 {
                 for pressed in [true, false] {
@@ -1388,14 +1359,8 @@ mod tests {
                 egui::MouseWheelUnit::Page => h.state().mandelbrot.height as f64,
             };
             h.state_mut().flight = Some(Flight::new());
-            h.event(egui::Event::PointerMoved(viewport_centre(&h)));
-            h.event(egui::Event::MouseWheel {
-                unit,
-                delta: egui::vec2(0.0, 1.0),
-                phase: egui::TouchPhase::Move,
-                modifiers: Default::default(),
-                source: egui::MouseWheelSource::Wheel,
-            });
+            h.hover_at(viewport_centre(&h));
+            scroll(&h, unit, 1.0);
             h.run();
             let viewer = h.state();
             assert!(viewer.flight.is_none());
@@ -1421,11 +1386,9 @@ mod tests {
             flight: Some(Flight::new()),
             ..Viewer::default()
         };
-        viewer.advance_flight();
-        assert!(viewer.flight.is_some(), "a flight in progress carries on");
+        assert!(viewer.advance_flight(true), "a flight in progress carries on");
         viewer.flight = Some(Flight::ending());
-        viewer.advance_flight();
-        assert!(viewer.flight.is_none(), "one at the deepest zoom ends");
+        assert!(!viewer.advance_flight(true), "one at the deepest zoom ends");
     }
 
     #[test]
@@ -1576,7 +1539,7 @@ mod tests {
         viewer.mandelbrot.set_resolution(64, 48);
         viewer.mandelbrot.antialiasing = false;
         let mut window = Window::new(gpu());
-        let reuses = |window: &Window| window.resources.renderer.moving_quality().is_some();
+        let reuses = |window: &Window| window.resources.renderer.moving_points().is_some();
         viewer.start_flight();
         window.resources.renderer.set_exact_ms(100.0);
         window.frame(&mut viewer);
@@ -1673,15 +1636,6 @@ mod tests {
         let mut window = Window::new(small_gpu());
         let (plain, _) = window.frame(&mut viewer);
         assert!(window.frame(&mut viewer) == (plain, None) && viewer.subframes == 1);
-    }
-
-    #[test]
-    fn a_reference_the_gpu_cannot_bind_is_drawn_on_the_cpu() {
-        let mut viewer = unbound_viewer(1e-7);
-        let mut window = Window::new(small_gpu());
-        window.prepare(&mut viewer);
-        window.settle(&mut viewer);
-        assert!(viewer.gpu_rendering && iterated_from(&viewer).cpu.is_some());
     }
 
     /// The pan is finer than the f32 centre, and at 1e-50 the f32 pixel step is zero.

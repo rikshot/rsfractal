@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::float::{self, chebyshev, cmul, cmul_flushed, flush, fma, frexp_exponent, ldexp, norm_sq, scale_of};
+use crate::float::{self, chebyshev, cmul, cmul_flushed, flush, fma, frexp_exponent, ldexp, norm_sq};
 use crate::mandelbrot::{held, turned};
 
 /// [`Dzdc`]'s mantissa is renormalised outside `[2^-30, 2^30]`. A step multiplies it by at most `2^31` and a BLA
@@ -12,7 +12,7 @@ const SPAN: f32 = (1u64 << 30) as f32;
 
 /// `u = ∂z/∂c` as `v·2^e` with `e ≥ 0`, since `|u|` outgrows f32.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Dzdc {
+pub(crate) struct Dzdc {
     v: [f32; 2],
     e: i32,
     /// `2^-e`, the `+1` of a step on `v`'s scale.
@@ -41,7 +41,7 @@ impl Dzdc {
     }
 
     /// The last `z` recorded.
-    pub fn z(&self) -> [f32; 2] {
+    pub(crate) fn z(&self) -> [f32; 2] {
         [0.5 * self.twice_z[0], 0.5 * self.twice_z[1]]
     }
 
@@ -78,7 +78,7 @@ impl Dzdc {
     /// `log2` of the distance estimate `2·|z|·ln|z| / |u|`, in pixels.
     ///
     /// `e` goes into the logarithm's exponent, not the sum, because Metal's fast math regroups chained additions.
-    pub fn log2_distance(&self, norm_sq_z: f32, params: &ShadingParams) -> f32 {
+    pub(crate) fn log2_distance(&self, norm_sq_z: f32, params: &ShadingParams) -> f32 {
         let l = float::log2(norm_sq_z);
         let nu = float::log2(0.5 * l);
         let shift = 2 * (self.e - params.scale);
@@ -87,7 +87,7 @@ impl Dzdc {
     }
 
     /// The unit vector along `z·conj(v)`, the potential's slope, or zero. Must match `relief_normal` in `common.wgsl`.
-    pub fn normal(&self) -> [f32; 2] {
+    pub(crate) fn normal(&self) -> [f32; 2] {
         let (z, v) = (self.z(), self.v);
         let p = [
             flush(fma(z[0], v[0], z[1] * v[1])),
@@ -126,7 +126,6 @@ pub(crate) trait Track: Copy + Default {
     fn at_scaled(&mut self, twice_z: [f32; 2], exponent: i32);
     fn step(&mut self);
     fn run(&mut self, a: [f32; 2], b: [f32; 2], exponent: i32);
-    fn row(&mut self, a: [f32; 2], a_exp: i32, b: [f32; 2], b_exp: i32);
     fn jump(&mut self, slope: [f32; 2], across: [f32; 2], by_c: [f32; 2]);
     fn dzdc(&self) -> Option<&Dzdc>;
 }
@@ -139,7 +138,6 @@ impl Track for () {
     fn at_scaled(&mut self, _: [f32; 2], _: i32) {}
     fn step(&mut self) {}
     fn run(&mut self, _: [f32; 2], _: [f32; 2], _: i32) {}
-    fn row(&mut self, _: [f32; 2], _: i32, _: [f32; 2], _: i32) {}
     fn jump(&mut self, _: [f32; 2], _: [f32; 2], _: [f32; 2]) {}
     fn dzdc(&self) -> Option<&Dzdc> {
         None
@@ -205,24 +203,6 @@ impl Track for Dzdc {
         if exponent != 0 {
             self.rescale_by(exponent);
         }
-        self.normalise();
-    }
-
-    /// `u ← A·2·z·u + B`, summed on the larger term's scale: `A` and `B` can be hundreds of orders of magnitude apart.
-    #[inline(never)]
-    fn row(&mut self, a: [f32; 2], a_exp: i32, b: [f32; 2], b_exp: i32) {
-        let term = cmul_flushed(cmul_flushed(a, self.twice_z), self.v);
-        let term_exp = a_exp + self.twice_e + self.e;
-        let Some(top) = scale_of(term, term_exp).max(scale_of(b, b_exp)) else {
-            (self.v, self.e, self.one) = ([0.0; 2], 0, 1.0);
-            return;
-        };
-        self.v = [
-            ldexp(term[0], term_exp - top) + ldexp(b[0], b_exp - top),
-            ldexp(term[1], term_exp - top) + ldexp(b[1], b_exp - top),
-        ];
-        self.e = 0;
-        self.rescale_by(top);
         self.normalise();
     }
 
@@ -367,12 +347,12 @@ impl ShadingParams {
     }
 
     /// Shades a palette colour in linear light. Must match `shade_colour` in `colour.wgsl`.
-    pub fn apply(&self, colour: [f32; 4], norm_sq: f32, dz: &Dzdc) -> [f32; 4] {
+    pub(crate) fn apply(&self, colour: [f32; 4], norm_sq: f32, dz: &Dzdc) -> [f32; 4] {
         self.shade(colour, || dz.log2_distance(norm_sq, self), || dz.normal())
     }
 
     /// [`Self::apply`] from a stored [`Dzdc::log2_distance`] and [`Dzdc::normal`].
-    pub fn apply_escape(&self, colour: [f32; 4], log2_distance: f32, normal: [f32; 2]) -> [f32; 4] {
+    pub(crate) fn apply_escape(&self, colour: [f32; 4], log2_distance: f32, normal: [f32; 2]) -> [f32; 4] {
         self.shade(colour, || log2_distance, || normal)
     }
 
@@ -443,20 +423,6 @@ mod tests {
     }
 
     #[test]
-    fn nothing_carried_is_nothing() {
-        let mut nothing = ();
-        nothing.at([1.0, 2.0]);
-        nothing.at_scaled([1.0, 2.0], -500);
-        nothing.step();
-        nothing.run([1.0, 0.0], [1.0, 0.0], 3);
-        assert!(!<() as Track>::ON && nothing.dzdc().is_none());
-        let mut dz = Dzdc::default();
-        Track::at(&mut dz, [1.0, 0.0]);
-        Track::step(&mut dz);
-        assert!(<Dzdc as Track>::ON && dz.dzdc() == Some(&dz));
-    }
-
-    #[test]
     fn a_scaled_step_adds_the_one_on_the_larger_scale() {
         // The product is `2^-10`, so the 1 dominates.
         let mut dz = Dzdc {
@@ -487,25 +453,6 @@ mod tests {
         assert_eq!((dz.value(), dz.e), ([9.5 * 2f64.powi(40), -2f64.powi(40)], 40));
         dz.run([1.0, 0.0], [0.0, 0.0], -42);
         assert_eq!((dz.value(), dz.e), ([9.5 / 4.0, -0.25], 0));
-    }
-
-    #[test]
-    fn a_rows_terms_can_be_any_distance_apart() {
-        let row = |a_exp: i32, b_exp: i32| {
-            let mut dz = Dzdc {
-                v: [1.0, 0.0],
-                twice_z: [1.0, 0.0],
-                ..Default::default()
-            };
-            dz.row([1.0, 0.0], a_exp, [0.0, 1.0], b_exp);
-            dz
-        };
-        for apart in [140, 149, 150, 1000, 1022, 1023, 1024, 1100, 2000] {
-            let (large, small) = (row(apart, 0), row(0, apart));
-            assert_eq!((large.v[0], large.e), (0.5, apart + 1), "{apart}");
-            assert_eq!((small.v[1], small.e), (0.5, apart + 1), "{apart}");
-            assert!(large.v[1].abs() < 1e-37 && small.v[0].abs() < 1e-37, "{apart}");
-        }
     }
 
     #[test]

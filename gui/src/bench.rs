@@ -9,7 +9,7 @@ use rsfractal_gpu::device::request_device;
 use rsfractal_gpu::{ColourParams, FRACTAL_FORMAT, GpuTimer, MandelbrotRenderer, Uniforms, read_back, texture, wgpu};
 use rsfractal_mandelbrot::mandelbrot::PIXEL_CENTRE;
 
-use crate::headless::{fits, load_dump, save_png};
+use crate::headless::{dump_name, fits, load_dump, save_png};
 
 /// Median, minimum and 90th percentile in milliseconds; zeroes if empty.
 pub(crate) fn summary(times: &[Duration]) -> (f64, f64, f64) {
@@ -161,13 +161,7 @@ impl Bench {
                 println!("  accumulate: {accumulated}");
             }
             if let Some(out) = &self.out {
-                std::fs::create_dir_all(out).with_context(|| format!("creating {}", out.display()))?;
-                // Canonical, because `.` and `..` have no file name.
-                let whole = dir
-                    .canonicalize()
-                    .with_context(|| format!("finding {}", dir.display()))?;
-                let name = whole.file_name().map_or("state".into(), |name| name.to_string_lossy());
-                let path = out.join(format!("{name}.png"));
+                let path = out.join(format!("{}.png", dump_name(&dir)?));
                 save_png(&path, &mandelbrot, read_back(&device, &queue, &target))?;
             }
         }

@@ -1,22 +1,23 @@
 //! How the table of [`crate::jumps`] divides the plane, and points held in two parts, as the centre of a cell and the
 //! rest.
 
-use crate::float::{chebyshev, flush, fma, frexp_exponent};
+use crate::float::{chebyshev, flush, fma, frexp_exponent, pow2_f32};
 
 /// A point as the centre of a cell near it and the rest.
 pub(crate) type Split = ([f32; 2], [f32; 2]);
 
-/// What `Cell::base` counts in, as a power of two. Half as wide as any cell, or less.
-pub const UNIT: i32 = -13;
+/// `Cell::base` is in units of `2^UNIT`, at most half the width of any cell.
+pub(crate) const UNIT: i32 = -13;
 
-/// Squares of cells around zero, each half as large as the one before and with cells half as wide, as squaring moves
-/// points apart by less there. As `f(-z) = f(z)`, only the upper halves are stored. The table has to fit the GPU's cache.
+/// Nested squares of cells around zero. Each is half the size of the one before, with cells half as wide, because
+/// squaring spreads points less near zero. As `f(-z) = f(z)`, only the upper halves are stored. The table has to fit the
+/// GPU's cache.
 ///
 /// Widths are powers of two, for exact arithmetic, and given as their exponents.
 #[derive(Debug, PartialEq)]
 pub struct Layout {
-    /// Along each side of the largest square. It has to hold every point that doesn't escape, so `|z| ≤ 2`, with room for
-    /// the whole cell that a jump lands with.
+    /// Along each side of the largest square, which must cover `|z| ≤ 2` and one cell more, as a jump lands with a whole
+    /// cell.
     pub cells: usize,
     pub width: i32,
     /// The same for the smaller squares, of which the first reaches `2^near` from zero.
@@ -46,16 +47,16 @@ pub static DEEP: Layout = Layout {
 impl Layout {
     /// Half a side of the largest square.
     pub(crate) fn extent(&self) -> f64 {
-        0.5 * self.cells as f64 * power(self.width) as f64
+        0.5 * self.cells as f64 * pow2_f32(self.width) as f64
     }
 
     /// The cells of the largest square.
-    pub fn large(&self) -> usize {
+    pub(crate) fn large(&self) -> usize {
         self.cells * self.cells / 2
     }
 
     /// The cells of a smaller square.
-    pub fn small(&self) -> usize {
+    pub(crate) fn small(&self) -> usize {
         self.near_cells * self.near_cells / 2
     }
 
@@ -88,7 +89,7 @@ impl Layout {
         let side = cells as f32;
         // Below the real axis a point uses the cell of its opposite.
         let sign = if base[1] < 0.0 { -1.0 } else { 1.0 };
-        let per_cell = power(-self.width_at(level));
+        let per_cell = pow2_f32(-self.width_at(level));
         let [x, y] = base.map(|part| fma(sign * part, per_cell, 0.5 * side));
         let inside = x >= 0.0 && x < side && y < side;
         inside.then(|| (level, (y as usize - cells / 2) * cells + x as usize))
@@ -100,16 +101,16 @@ impl Layout {
         self.settled_beside(base, rest, [0.0; 2])
     }
 
-    /// With a tail that is too small to matter for which cell it is, or next to zero.
+    /// `tail` is too small to change the cell, and is dropped next to zero.
     #[inline(always)]
     pub(crate) fn settled_beside(&self, base: [f32; 2], rest: [f32; 2], tail: [f32; 2]) -> Split {
         let z = [0, 1].map(|part| base[part] + rest[part]);
         let size = chebyshev(z[0], z[1]);
-        if size < power(self.finest()) {
+        if size < pow2_f32(self.finest()) {
             return ([0.0; 2], z);
         }
         let half = self.width_at(self.level_of(size)) - 1;
-        let (wide, per_half) = (power(half), power(-half));
+        let (wide, per_half) = (pow2_f32(half), pow2_f32(-half));
         // The cell's centre, in half cells. A point on an edge belongs to the cell farther from zero, as its square does.
         let place = z.map(|part| place_of(part * (0.5 * per_half)));
         // By how many of them the base moves.
@@ -146,10 +147,4 @@ const NEAR_ZERO: f32 = 1.0 / 16.0;
 #[inline(always)]
 pub(crate) fn place_of(cells: f32) -> f32 {
     2.0 * cells.trunc() + if cells < 0.0 { -1.0 } else { 1.0 }
-}
-
-/// `2^e`, for `e` from -126 to 127.
-#[inline(always)]
-pub(crate) fn power(e: i32) -> f32 {
-    f32::from_bits(((e + 127) as u32) << 23)
 }

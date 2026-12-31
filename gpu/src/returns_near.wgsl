@@ -117,8 +117,7 @@ fn iterate() {
                 off = scaled(start.w, start.k);
                 m = start.m;
                 n = start.n;
-                let e = start.k - params.scale_exponent;
-                dz = dz_from(start.slope, e);
+                dz = dz_of(start);
             }
             near = reference_at(m);
             full = near + off;

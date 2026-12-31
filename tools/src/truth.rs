@@ -1,10 +1,15 @@
 //! The truth that renders are measured against: every pixel iterated in f64 around a high-precision reference, with
-//! rebasing but no BLA or LA table. Corrections are scaled, `δ = 2^k·w`, because f64 underflows at deep zooms.
+//! rebasing but no BLA table. Corrections are scaled, `δ = 2^k·w`, because f64 underflows at deep zooms.
 use dashu::complex::CBig;
 use rayon::prelude::*;
-use rsfractal_mandelbrot::mandelbrot::{Mandelbrot, PerturbationBasis, ViewBasis, pixel_centre, with_precision};
-use rsfractal_mandelbrot::perturbation::{complex_from_f64, norm_sqr_f64, required_precision_bits, to_f64_parts};
+use rsfractal_mandelbrot::mandelbrot::{
+    EscapeFrame, Mandelbrot, NOT_ESCAPED, PerturbationBasis, ViewBasis, pixel_centre,
+};
+use rsfractal_mandelbrot::perturbation::{complex_from_f64, required_precision_bits, to_f64_parts, with_precision};
+use rsfractal_mandelbrot::plane::norm_sqr_f64;
 use rsfractal_mandelbrot::wide::ldexp;
+
+use crate::timing::percent;
 
 /// `(|z|², iterations)`, with the whole budget for a point that never escapes.
 pub type Escape = (f64, usize);
@@ -12,7 +17,7 @@ pub type Escape = (f64, usize);
 const GUARD_BITS: usize = 96;
 
 /// From zero up to and including the first value past the bailout.
-pub fn orbit(centre: &CBig, max_iterations: usize, bailout: f32) -> Vec<[f64; 2]> {
+fn orbit(centre: &CBig, max_iterations: usize, bailout: f32) -> Vec<[f64; 2]> {
     let mut z = complex_from_f64(0.0, 0.0, centre.precision());
     let mut values = vec![[0.0, 0.0]];
     for _ in 0..max_iterations {
@@ -36,58 +41,10 @@ pub fn step(z: [f64; 2], w: [f64; 2], s: f64, d: [f64; 2]) -> [f64; 2] {
 }
 
 pub struct Landed {
-    /// Index into the reference orbit.
-    pub m: usize,
-    /// `δ = 2^k·w`.
-    pub w: [f64; 2],
-    pub k: i32,
     pub z: [f64; 2],
     /// `z / 2^k`, which stays accurate where `z` underflows f64.
     pub scaled: [f64; 2],
-}
-
-/// Iterates the point `δc = 2^k·d` from the reference. `each` sees every iteration, the escaping one too.
-pub fn perturbed(
-    orbit: &[[f64; 2]],
-    mut d: [f64; 2],
-    mut k: i32,
-    max_iterations: usize,
-    bailout: f64,
-    mut each: impl FnMut(&Landed),
-) -> Escape {
-    let mut s = ldexp(1.0, k);
-    let mut w = [0.0, 0.0];
-    let mut m = 0;
-    for n in 1..=max_iterations {
-        w = step(orbit[m], w, s, d);
-        m += 1;
-        let z = orbit[m];
-        let landed = Landed {
-            m,
-            w,
-            k,
-            z: [z[0] + s * w[0], z[1] + s * w[1]],
-            scaled: [z[0] / s + w[0], z[1] / s + w[1]],
-        };
-        each(&landed);
-        let norm = norm_sqr_f64(landed.z);
-        if norm > bailout {
-            return (norm, n);
-        }
-        if m + 1 >= orbit.len() || norm_sqr_f64(landed.scaled) < norm_sqr_f64(w) {
-            w = landed.scaled;
-            m = 0;
-        }
-        let size = norm_sqr_f64(w);
-        if size > 1e100 || (size < 1e-100 && size > 0.0) {
-            let shift = (size.log2() * 0.5).round() as i32;
-            w = w.map(|v| ldexp(v, -shift));
-            d = d.map(|v| ldexp(v, -shift));
-            k += shift;
-            s = ldexp(1.0, k);
-        }
-    }
-    (0.0, max_iterations)
+    pub k: i32,
 }
 
 pub struct Truth<'a> {
@@ -137,22 +94,48 @@ impl<'a> Truth<'a> {
             let (re, im) = self.view.reference_offset();
             [d[0] as f64 * s + re, d[1] as f64 * s + im]
         } else {
-            let c = self.direct.at(x, y);
+            let [x, y] = self.direct.at(x, y).map(f64::from);
             let [re, im] = to_f64_parts(&self.centre);
-            [c.re as f64 - re, c.im as f64 - im]
+            [x - re, y - im]
         }
     }
 
-    pub fn perturbed(&self, dc: [f64; 2], each: impl FnMut(&Landed)) -> Escape {
-        let s = ldexp(1.0, self.k);
-        perturbed(
-            &self.orbit,
-            dc.map(|v| v / s),
-            self.k,
-            self.view.max_iterations,
-            self.view.bailout as f64,
-            each,
-        )
+    /// Iterates a point from the reference. `each` sees every iteration, the escaping one too.
+    pub fn perturbed(&self, dc: [f64; 2], mut each: impl FnMut(&Landed)) -> Escape {
+        let (orbit, max_iterations) = (&self.orbit, self.view.max_iterations);
+        let mut k = self.k;
+        let mut s = ldexp(1.0, k);
+        let mut d = dc.map(|v| v / s);
+        let mut w = [0.0, 0.0];
+        let mut m = 0;
+        for n in 1..=max_iterations {
+            w = step(orbit[m], w, s, d);
+            m += 1;
+            let z = orbit[m];
+            let landed = Landed {
+                z: [z[0] + s * w[0], z[1] + s * w[1]],
+                scaled: [z[0] / s + w[0], z[1] / s + w[1]],
+                k,
+            };
+            each(&landed);
+            let norm = norm_sqr_f64(landed.z);
+            if norm > self.view.bailout as f64 {
+                return (norm, n);
+            }
+            if m + 1 >= orbit.len() || norm_sqr_f64(landed.scaled) < norm_sqr_f64(w) {
+                w = landed.scaled;
+                m = 0;
+            }
+            let size = norm_sqr_f64(w);
+            if size > 1e100 || (size < 1e-100 && size > 0.0) {
+                let shift = (size.log2() * 0.5).round() as i32;
+                w = w.map(|v| ldexp(v, -shift));
+                d = d.map(|v| ldexp(v, -shift));
+                k += shift;
+                s = ldexp(1.0, k);
+            }
+        }
+        (0.0, max_iterations)
     }
 
     /// Iterates the same point from scratch in high precision.
@@ -162,13 +145,7 @@ impl<'a> Truth<'a> {
         for n in 1..=self.view.max_iterations {
             value = value.sqr() + &c;
             let z = to_f64_parts(&value);
-            each(&Landed {
-                m: n,
-                w: z,
-                k: 0,
-                z,
-                scaled: z,
-            });
+            each(&Landed { z, scaled: z, k: 0 });
             let norm = norm_sqr_f64(z);
             if norm > self.view.bailout as f64 {
                 return (norm, n);
@@ -191,19 +168,26 @@ impl<'a> Truth<'a> {
             .collect()
     }
 
-    pub fn verify(&self, count: usize) -> Vec<(usize, Escape)> {
-        self.scatter(count)
-            .into_par_iter()
-            .map(|index| (index, self.direct_hp(self.exact(index), |_| ())))
-            .collect()
+    /// The errors of `exact` at `count` pixels, against plain high-precision iteration.
+    pub fn check(&self, exact: &[Escape], count: usize) -> Errors {
+        let pixels = self.scatter(count).into_par_iter();
+        let (ours, precise): (Vec<_>, Vec<_>) = pixels
+            .map(|index| (exact[index], self.direct_hp(self.exact(index), |_| ())))
+            .unzip();
+        Errors::of(&ours, &precise, self.view.max_iterations)
     }
 }
 
 pub fn rendered(view: &Mandelbrot) -> Vec<Escape> {
-    view.escape_data()
-        .into_iter()
-        .map(|(norm, n)| (norm as f64, n))
-        .collect()
+    escapes_of(&view.escape_frame(), view.max_iterations)
+}
+
+pub fn escapes_of(frame: &EscapeFrame, max_iterations: usize) -> Vec<Escape> {
+    let escape = |&[n, norm_sq]: &[u32; 2]| match n {
+        NOT_ESCAPED => (0.0, max_iterations),
+        n => (f32::from_bits(norm_sq) as f64, n as usize),
+    };
+    frame.escape.iter().map(escape).collect()
 }
 
 /// The renderers' smoothed count, in f64.
@@ -215,7 +199,10 @@ pub fn smooth((norm_sq, iterations): Escape) -> f64 {
 #[derive(Default)]
 pub struct Errors {
     pixels: usize,
-    inside_out: usize,
+    /// Called inside, but they escape.
+    inside: usize,
+    /// Called escaped, but they are inside.
+    escaped: usize,
     count: usize,
     /// Smoothed counts more than 0.1 apart: the colour bands visibly shift.
     band: usize,
@@ -225,6 +212,7 @@ pub struct Errors {
 }
 
 impl Errors {
+    /// Of `a` against the truth `b`.
     pub fn of(a: &[Escape], b: &[Escape], max_iterations: usize) -> Self {
         let mut errors = Self {
             pixels: a.len(),
@@ -232,9 +220,9 @@ impl Errors {
         };
         for (&p, &q) in a.iter().zip(b) {
             let (inside_p, inside_q) = (p.1 >= max_iterations, q.1 >= max_iterations);
-            if inside_p != inside_q {
-                errors.inside_out += 1;
-            } else if !inside_p {
+            errors.inside += (inside_p && !inside_q) as usize;
+            errors.escaped += (!inside_p && inside_q) as usize;
+            if !inside_p && !inside_q {
                 errors.count += (p.1 != q.1) as usize;
                 let error = (smooth(p) - smooth(q)).abs();
                 errors.band += (error > 0.1) as usize;
@@ -248,11 +236,12 @@ impl Errors {
 
 impl std::fmt::Display for Errors {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        let pct = |n: usize| 100.0 * n as f64 / self.pixels as f64;
+        let pct = |n: usize| percent(n, self.pixels);
         write!(
             f,
-            "inside/out {:6.3}%  count {:6.3}%  band>0.1 {:6.3}%  >1e-3 {:6.3}%",
-            pct(self.inside_out),
+            "wrongly inside {:6.3}%  escaped {:6.3}%  count {:6.3}%  band>0.1 {:6.3}%  >1e-3 {:6.3}%",
+            pct(self.inside),
+            pct(self.escaped),
             pct(self.count),
             pct(self.band),
             pct(self.any)

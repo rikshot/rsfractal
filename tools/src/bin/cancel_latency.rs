@@ -5,10 +5,10 @@ use clap::Parser;
 use rsfractal_mandelbrot::cancel::Cancel;
 use rsfractal_mandelbrot::mandelbrot::{Mandelbrot, PIXEL_CENTRE, ReferenceJob};
 use rsfractal_tools::state::States;
-use rsfractal_tools::timing::{median, median_time, time};
+use rsfractal_tools::timing::{median_time, time};
 
-/// Measures how soon reference jobs and renders stop once cancelled, how much a
-/// job slows the renders beside it, and what `render_cancellable` costs.
+/// Measures how soon reference jobs and renders stop once cancelled, and how much
+/// a job slows the renders beside it.
 ///
 /// Run it under `tools/perf_lock.py exclusive`: it measures wall time.
 #[derive(Parser)]
@@ -57,20 +57,6 @@ fn render_cancelled(m: &Mandelbrot, after: f64) -> (f64, bool) {
         let cancelled = canceller.join().expect("the canceller panicked");
         (ended.saturating_duration_since(cancelled).as_secs_f64() * 1000.0, drawn)
     })
-}
-
-fn render_medians(m: &Mandelbrot) -> (f64, f64) {
-    let mut pixels = vec![0u8; m.width * m.height * 4];
-    let cancel = Cancel::new();
-    let (plain, cancellable) = (0..11)
-        .map(|_| {
-            let (plain, ()) = time(|| m.render(&mut pixels));
-            let (cancellable, drawn) = time(|| m.render_cancellable(&mut pixels, PIXEL_CENTRE, Some(&cancel)));
-            drawn.expect("nothing cancels it");
-            (plain, cancellable)
-        })
-        .unzip();
-    (median(plain), median(cancellable))
 }
 
 fn main() {
@@ -130,12 +116,9 @@ fn main() {
 
         let mut warm = loaded;
         warm.update_perturbation_state();
-        let (plain, cancellable) = render_medians(&warm);
-        println!(
-            "  render at budget {}: {plain:.1} ms through render, {cancellable:.1} ms cancellable (medians of 11)",
-            warm.max_iterations
-        );
-        for &after in afters.iter().filter(|&&after| after < plain) {
+        let full = median_time(11, || warm.image(1));
+        println!("  render at budget {}: {full:.1} ms", warm.max_iterations);
+        for &after in afters.iter().filter(|&&after| after < full) {
             let (late, drawn) = render_cancelled(&warm, after);
             let drawn = if drawn { "FINISHED" } else { "gave up" };
             println!("  render cancelled at {after:.1} ms: stopped {late:.1} ms later, {drawn}");

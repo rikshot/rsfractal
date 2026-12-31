@@ -58,47 +58,31 @@ function started(worker, timeout) {
 }
 
 /// Resolves to `[started, failure]`: how many workers are ready, and why the
-/// next one is not, or null. One at a time, because WebKit fails workers whose
-/// loads overlap when a service worker serves the page (WebKit bug 322883).
+/// first of the others is not, or null.
 export async function startWorkers(module, memory, mainJS, count, timeout) {
-  let source;
-  try {
-    const signal = AbortSignal.timeout?.(timeout);
-    source = URL.createObjectURL(await (await fetch(import.meta.url, { signal })).blob());
-  } catch (error) {
-    return [0, `the worker's script could not be fetched: ${error}`];
-  }
-  let failure = null;
-  try {
-    while (workers.length < count) {
-      const worker = new Worker(source, { type: "module", name: `rsfractal ${workers.length + 1}` });
-      try {
-        // Throws if the page is not cross-origin isolated.
-        worker.postMessage({ type: INIT, module, memory, mainJS });
-      } catch (error) {
-        worker.terminate();
-        throw error;
-      }
-      const start = await started(worker, timeout);
-      if (start !== null) {
-        failure = `worker ${workers.length + 1}: ${start.message}`;
-        if (start.stalled) {
-          // Terminated now, it might leave the allocator locked for good. Once
-          // it answers, it is idle.
-          worker.addEventListener("message", () => worker.terminate());
-        } else {
-          worker.terminate();
-        }
-        break;
-      }
+  const signal = AbortSignal.timeout?.(timeout);
+  const source = URL.createObjectURL(await (await fetch(import.meta.url, { signal })).blob());
+  const start = async (_, index) => {
+    const name = `rsfractal ${index + 1}`;
+    const worker = new Worker(source, { type: "module", name });
+    worker.postMessage({ type: INIT, module, memory, mainJS });
+    const failure = await started(worker, timeout);
+    if (failure === null) {
       workers.push(worker);
+      return null;
     }
-  } catch (error) {
-    failure = String(error);
-  } finally {
-    URL.revokeObjectURL(source);
-  }
-  return [workers.length, failure];
+    if (failure.stalled) {
+      // Terminated now, it might leave the allocator locked for good. Once
+      // it answers, it is idle.
+      worker.addEventListener("message", () => worker.terminate());
+    } else {
+      worker.terminate();
+    }
+    return `worker ${index + 1}: ${failure.message}`;
+  };
+  const failures = await Promise.all(Array.from({ length: count }, start));
+  URL.revokeObjectURL(source);
+  return [workers.length, failures.find((failure) => failure !== null) ?? null];
 }
 
 export function runWorkers() {

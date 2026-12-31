@@ -120,7 +120,7 @@ fn iterate() {
         if state == LOST {
             stray(pixel);
         } else if state != JUMPING {
-            finish(pixel, state == ESCAPED && n < cap, n, size, select(vec2f(1.0, 0.0), z, WITHIN), dz);
+            finish(pixel, state == ESCAPED && n < cap, n, size, select(vec2f(1.0, 0.0), z, WITHIN), 0.0, dz);
         }
     }
 }

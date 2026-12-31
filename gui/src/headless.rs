@@ -15,7 +15,11 @@ use rsfractal_viewer::paint::{self, egui_renderer};
 use crate::bench::summary;
 use crate::shell::{PendingFrame, Shell};
 
+/// Makes the directory too.
 pub(crate) fn save_png(path: &Path, mandelbrot: &Mandelbrot, pixels: Vec<u8>) -> Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
     image::RgbaImage::from_raw(mandelbrot.width as u32, mandelbrot.height as u32, pixels)
         .context("a render fills its buffer")?
         .save(path)
@@ -39,6 +43,16 @@ pub(crate) fn load_dump(arg: &str) -> Result<(PathBuf, Mandelbrot)> {
     let json = std::fs::read_to_string(&state).with_context(|| format!("reading {}", state.display()))?;
     let mandelbrot = Mandelbrot::load_state(&json).with_context(|| format!("parsing {}", state.display()))?;
     Ok((dir, mandelbrot))
+}
+
+pub(crate) fn dump_name(dir: &Path) -> Result<String> {
+    // Canonical, because `.` and `..` have no file name.
+    let whole = dir
+        .canonicalize()
+        .with_context(|| format!("finding {}", dir.display()))?;
+    Ok(whole
+        .file_name()
+        .map_or("state".into(), |name| name.to_string_lossy().into_owned()))
 }
 
 /// An error where wgpu's validation would panic.
@@ -170,6 +184,24 @@ impl Offscreen {
         frame.finish(&self.queue, &mut self.renderer, Some(&self.target));
         delay
     }
+
+    /// The CPU time of a frame, and the wait for the GPU after it.
+    pub(crate) fn timed_frame(&mut self, shell: &mut Shell) -> Result<(Duration, Duration)> {
+        let begun = Instant::now();
+        self.frame(shell);
+        let submitted = Instant::now();
+        self.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .context("waiting for the GPU")?;
+        Ok((submitted - begun, submitted.elapsed()))
+    }
+
+    /// The fractal alone, without the panel.
+    pub(crate) fn shown(&mut self) -> Result<Vec<u8>> {
+        let resources = paint::resources(&mut self.renderer);
+        let texture = resources.shown().context("no frame was drawn")?;
+        Ok(read_back(&self.device, &self.queue, texture))
+    }
 }
 
 /// Flies the benchmark without a window and times it.
@@ -231,7 +263,7 @@ impl Flight {
             Some(path) => {
                 let file = std::fs::File::create(&path).with_context(|| format!("creating {}", path.display()))?;
                 let mut file = std::io::BufWriter::new(file);
-                writeln!(file, "frame,seconds,cpu_ms,gpu_ms,zoom,budget,orbit,skipped,table,rows")?;
+                writeln!(file, "frame,seconds,cpu_ms,gpu_ms,zoom,budget,orbit,skipped,table")?;
                 Some(file)
             }
             None => None,
@@ -250,7 +282,7 @@ impl Flight {
         }
         shell.viewer.start_flight();
         for _ in 0..skip {
-            if !shell.viewer.fly_undrawn() {
+            if !shell.viewer.advance_flight(true) {
                 break;
             }
         }
@@ -260,24 +292,18 @@ impl Flight {
         let (mut cpu, mut gpu) = (Vec::new(), Vec::new());
         for frame in 1..=frames {
             if sample.is_some_and(|every| (frame - 1) % every >= SAMPLED) {
-                if !shell.viewer.fly_undrawn() {
+                if !shell.viewer.advance_flight(true) {
                     break;
                 }
                 last = Instant::now();
                 continue;
             }
             let begun = Instant::now();
-            window.frame(&mut shell);
-            let submitted = Instant::now();
-            window
-                .device
-                .poll(wgpu::PollType::wait_indefinitely())
-                .context("waiting for the GPU")?;
-            let cpu_time = submitted - begun;
+            let (cpu_time, waited) = window.timed_frame(&mut shell)?;
             // `None` if the CPU drew the frame.
             let gpu_time = match &paint::resources(&mut window.renderer).timer {
                 Some(timer) => timer.read(&window.device, &window.queue),
-                None => Some(submitted.elapsed()),
+                None => Some(waited),
             };
             cpu.push(cpu_time);
             gpu.extend(gpu_time);
@@ -288,7 +314,7 @@ impl Flight {
                 let starts = orbit.and_then(|_| view.perturbation_basis().starts);
                 writeln!(
                     log,
-                    "{},{:.3},{:.3},{:.3},{:e},{},{},{},{},{}",
+                    "{},{:.3},{:.3},{:.3},{:e},{},{},{},{}",
                     frame + skip,
                     start_of_flight.elapsed().as_secs_f64(),
                     ms(cpu_time),
@@ -298,7 +324,6 @@ impl Flight {
                     orbit.map_or(0, |orbit| orbit.values.len()),
                     starts.map_or(0, |starts| starts.mean_skip() as usize),
                     orbit.map_or(0, |orbit| orbit.bla.levels()),
-                    view.linear_table().is_some() as u8,
                 )?;
             }
             if paced {
@@ -306,12 +331,8 @@ impl Flight {
             }
             let sampled = sample.is_some_and(|every| (frame - 1) % every == SAMPLED - 1);
             if let (true, Some(out)) = (sampled, &out) {
-                std::fs::create_dir_all(out).with_context(|| format!("creating {}", out.display()))?;
-                let view = shell.viewer.mandelbrot.clone();
-                let (device, queue) = (&window.device, &window.queue);
-                let resources = paint::resources(&mut window.renderer);
-                let shown = read_back(device, queue, resources.shown().context("no frame was drawn")?);
-                save_png(&out.join(format!("{}.png", frame + skip)), &view, shown)?;
+                let path = out.join(format!("{}.png", frame + skip));
+                save_png(&path, &shell.viewer.mandelbrot, window.shown()?)?;
             }
             if frame % 100 == 0 || sampled || frame == frames || !shell.viewer.flying() {
                 let now = Instant::now();
@@ -385,7 +406,7 @@ pub(crate) mod tests {
         save_png(&path, &m, m.image(1)).unwrap();
         assert_eq!(image::open(&path).unwrap().width(), 8);
 
-        assert!(save_png(&dir.join("no/such/dir/out.png"), &m, m.image(1)).is_err());
+        assert!(save_png(&path.join("in_a_file.png"), &m, m.image(1)).is_err());
         assert!(save_png(&path, &m, vec![0; 3]).is_err());
     }
 

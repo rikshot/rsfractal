@@ -42,8 +42,6 @@ struct Work {
 @group(0) @binding(6)
 var<storage, read_write> work: Work;
 
-const NEW_LINE: u32 = 0xffffffffu;
-
 fn list(cell: vec2u) {
     work.pixels[atomicAdd(&work.listed, 1u)] = cell.x | (cell.y << 16u);
 }

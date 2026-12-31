@@ -1,4 +1,4 @@
-// Points held in two parts, as in jumps.rs.
+// Points held in two parts, as in cells.rs.
 
 // The square for points this far from zero, by the larger part, or a negative number for the largest
 // one.
@@ -15,11 +15,6 @@ fn width_at(level: i32) -> i32 {
 struct Split {
     base: vec2f,
     rest: vec2f,
-}
-
-// c0 + u*c1 for complex numbers.
-fn along(u: vec2f, c1: vec2f, c0: vec2f) -> vec2f {
-    return vec2f(fma(u.x, c1.x, fma(-u.y, c1.y, c0.x)), fma(u.x, c1.y, fma(u.y, c1.x, c0.y)));
 }
 
 struct Landing {
@@ -59,7 +54,7 @@ fn settled(base: vec2f, rest: vec2f) -> Split {
 }
 
 fn squared_once(z: vec2f) -> vec2f {
-    return vec2f(fma(z.x - z.y, z.x + z.y, 0.0), fma(2.0 * z.x, z.y, 0.0));
+    return square_plus(z, vec2f(0.0, 0.0));
 }
 
 // z^2 + c. What the bases alone give is exact.

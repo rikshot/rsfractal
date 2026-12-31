@@ -48,11 +48,6 @@ enum Command {
         #[command(flatten)]
         states: States,
     },
-    /// A Fast render of the default view.
-    Fast {
-        #[arg(value_parser = count, default_value = "1e6")]
-        max_iterations: usize,
-    },
 }
 
 /// Accepts 1e6 as well.
@@ -232,19 +227,6 @@ fn render(name: &str, mut m: Mandelbrot) {
     );
 }
 
-fn fast(max_iterations: usize) {
-    let mut m = Mandelbrot::default();
-    m.set_resolution(640, 360);
-    m.rendering = Rendering::Fast;
-    m.max_iterations = max_iterations;
-    let mut pixels = vec![0u8; m.width * m.height * 4];
-    let ((), render) = measure(|| m.render(&mut pixels));
-    println!(
-        "fast render at {max_iterations}: {:.0} ms, peak {:.2} MiB in {} allocations",
-        render.ms, render.peak, render.calls
-    );
-}
-
 fn main() {
     match Args::parse().command {
         Command::Orbit {
@@ -255,6 +237,5 @@ fn main() {
         } => orbit(max_iterations, zoom, (re, im)),
         Command::Flight { frames, every } => flight(frames, every),
         Command::Render { states } => states.load().for_each(|(name, m)| render(&name, m)),
-        Command::Fast { max_iterations } => fast(max_iterations),
     }
 }

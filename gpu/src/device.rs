@@ -56,11 +56,7 @@ async fn with_limits(adapter: &wgpu::Adapter, limits: wgpu::Limits) -> Result<(w
     adapter
         .request_device(&wgpu::DeviceDescriptor {
             required_limits: limits,
-            // Unused in a browser, where making them can fail.
-            required_features: match cfg!(target_arch = "wasm32") {
-                true => wgpu::Features::empty(),
-                false => adapter.features() & wgpu::Features::TIMESTAMP_QUERY,
-            },
+            required_features: adapter.features() & wgpu::Features::TIMESTAMP_QUERY,
             ..Default::default()
         })
         .await

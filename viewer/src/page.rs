@@ -38,7 +38,6 @@ impl Page {
         let mut viewer = Viewer::default();
         viewer.spawn = spawn;
         viewer.gpu_rendering = gpu;
-        viewer.dense = true;
         if !gpu {
             viewer.screen = Screen::Texture(None);
         }
@@ -56,12 +55,12 @@ impl Page {
         if left {
             work::stop(&self.render);
         }
-        self.viewer.take_reference();
+        let done = self.viewer.take_reference();
         self.take_render(&mut canvas);
         let drawing = matches!(&canvas, Canvas::Gpu(_, _, resources) if resources.needs_render);
         // Wait for the last step's frame, so that every step is shown.
         if !drawing && self.render.is_none() {
-            self.viewer.try_advance_flight();
+            self.viewer.advance_flight(false);
         }
         let viewer = &mut self.viewer;
         if let (true, Canvas::Gpu(device, queue, resources)) = (viewer.gpu_rendering, &mut canvas) {
@@ -79,7 +78,7 @@ impl Page {
                 return if refining || resources.needs_render {
                     Some(Duration::ZERO)
                 } else {
-                    self.poll()
+                    self.poll(done)
                 };
             }
         } else {
@@ -88,11 +87,11 @@ impl Page {
             viewer.reference_work = None;
         }
         self.render_ahead();
-        self.poll()
+        self.poll(done)
     }
 
-    fn poll(&self) -> Option<Duration> {
-        let working = self.viewer.flying() || self.render.is_some();
+    fn poll(&self, done: bool) -> Option<Duration> {
+        let working = done || self.render.is_some();
         working.then_some(Duration::ZERO).or_else(|| self.viewer.wakes_in())
     }
 
@@ -101,7 +100,6 @@ impl Page {
             return;
         };
         let viewer = &mut self.viewer;
-        self.refining = false;
         viewer.cpu_frame = frame;
         if cancel.is_cancelled() {
             // The buffer on show was drawn over: force a redraw.
@@ -170,7 +168,7 @@ mod tests {
     use crate::flight::Flight;
     use crate::work::thread;
     use rsfractal_gpu::testing::{gpu, seahorse, small_gpu, unbindable};
-    use rsfractal_gpu::{FRACTAL_FORMAT, MandelbrotRenderer, read_back};
+    use rsfractal_gpu::{FRACTAL_FORMAT, read_back};
     use rsfractal_mandelbrot::flight;
     use rsfractal_mandelbrot::histogram::HistogramMode;
     use rsfractal_mandelbrot::mandelbrot::{Coloring, Mapping};
@@ -196,28 +194,28 @@ mod tests {
 
     impl Browser {
         fn new((device, queue): (wgpu::Device, wgpu::Queue)) -> Self {
-            let renderer = MandelbrotRenderer::new(&device, &queue, FRACTAL_FORMAT);
             Self {
-                resources: FractalResources::in_pieces(renderer, clock),
+                resources: FractalResources::in_pieces(&device, &queue, FRACTAL_FORMAT, clock),
                 device,
                 queue,
             }
         }
 
-        /// Returns whether the page wants another.
-        fn frame(&mut self, page: &mut Page) -> bool {
-            page.viewer.tick(web_time::Instant::now());
-            let next = page.prepare(Canvas::Gpu(&self.device, &self.queue, &mut self.resources));
-            let mut encoder = self.device.create_command_encoder(&Default::default());
-            self.resources.draw(&self.device, &self.queue, &mut encoder);
-            self.queue.submit(std::iter::once(encoder.finish()));
+        fn prepare(&mut self, page: &mut Page) -> Option<Duration> {
+            page.prepare(Canvas::Gpu(&self.device, &self.queue, &mut self.resources))
+        }
+
+        /// Returns how soon the page wants another.
+        fn frame(&mut self, page: &mut Page) -> Option<Duration> {
+            let next = self.prepare(page);
+            self.resources.draw_once(&self.device, &self.queue);
             self.device.poll(wgpu::PollType::Poll).unwrap();
-            next.is_some() || self.resources.needs_render
+            next
         }
 
         fn rest(&mut self, page: &mut Page) -> Vec<u8> {
             let start = Instant::now();
-            while self.frame(page) {
+            while self.frame(page).is_some() {
                 assert!(
                     start.elapsed() < Duration::from_secs(30),
                     "the page never comes to rest"
@@ -272,7 +270,7 @@ mod tests {
         page.viewer.mandelbrot.antialiasing = false;
         let mut screen = Browser::new(gpu());
         screen.rest(&mut page);
-        let reuses = |screen: &Browser| screen.resources.renderer.moving_quality().is_some();
+        let reuses = |screen: &Browser| screen.resources.renderer.moving_points().is_some();
         for (exact_ms, heavy) in [(1.0, false), (100.0, true)] {
             let start = Instant::now();
             loop {
@@ -289,14 +287,8 @@ mod tests {
         }
         let start = Instant::now();
         while reuses(&screen) {
-            page.viewer.tick(web_time::Instant::now());
-            let canvas = Canvas::Gpu(&screen.device, &screen.queue, &mut screen.resources);
-            let wait = page.prepare(canvas).expect("the exact frame is still to come");
+            let wait = screen.frame(&mut page).expect("the exact frame is still to come");
             std::thread::sleep(wait);
-            let mut encoder = screen.device.create_command_encoder(&Default::default());
-            screen.resources.draw(&screen.device, &screen.queue, &mut encoder);
-            screen.queue.submit(std::iter::once(encoder.finish()));
-            screen.device.poll(wgpu::PollType::Poll).unwrap();
             assert!(start.elapsed() < Duration::from_secs(5), "never exact");
         }
         assert!(screen.rest(&mut page) == wanted(&page));
@@ -316,8 +308,7 @@ mod tests {
             let mut longest = Duration::ZERO;
             for _ in 0..5 {
                 let start = Instant::now();
-                let canvas = Canvas::Gpu(&screen.device, &screen.queue, &mut screen.resources);
-                assert!(page.prepare(canvas).is_some());
+                assert!(screen.prepare(&mut page).is_some());
                 longest = longest.max(start.elapsed());
             }
             assert!(longest < Duration::from_millis(60), "{longest:?}");
@@ -328,6 +319,17 @@ mod tests {
             let start = Instant::now();
             assert!(screen.rest(&mut page) == wanted(&page));
             assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+        }
+    }
+
+    #[test]
+    fn the_panel_is_drawn_again_once_the_reference_is_there() {
+        let mut page = page(0.01, true);
+        let mut screen = Browser::new(gpu());
+        screen.rest(&mut page);
+        page.viewer.reference_work = Some(Work::start(thread, |_| None));
+        while page.viewer.reference_work.is_some() {
+            assert!(screen.frame(&mut page).is_some());
         }
     }
 

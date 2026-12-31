@@ -45,9 +45,8 @@ extern "C" {
 
 /// Waits until the GPU has done all it was given.
 pub(crate) async fn idle(device: &wgpu::Device) {
-    if let Some(raw) = device.as_webgpu() {
-        let _ = JsFuture::from(when_idle(raw)).await;
-    }
+    let raw = device.as_webgpu().expect("the only backend");
+    let _ = JsFuture::from(when_idle(raw)).await;
 }
 
 /// What `build` returns, which must create one compute pipeline. Also whether the GPU, if it was idle, could do nothing
@@ -56,9 +55,7 @@ pub(crate) async fn compute_pipeline(
     device: &wgpu::Device,
     build: impl Fn() -> wgpu::ComputePipeline,
 ) -> (wgpu::ComputePipeline, bool) {
-    let Some(raw) = device.as_webgpu() else {
-        return (build(), true);
-    };
+    let raw = device.as_webgpu().expect("the only backend");
     let coming = ask(raw, &mut || drop(build()));
     let blocks = blocks(raw, &coming);
     let mut built = None;

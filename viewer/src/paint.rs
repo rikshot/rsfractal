@@ -1,12 +1,11 @@
 //! Draws the fractal offscreen and blits it into egui's frame.
 
 use egui_wgpu::CallbackTrait;
-use rsfractal_gpu::{FractalResources, MandelbrotRenderer, wgpu};
+use rsfractal_gpu::{FractalResources, wgpu};
 
 pub fn egui_renderer(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> egui_wgpu::Renderer {
     let mut renderer = egui_wgpu::Renderer::new(device, format, Default::default());
-    let resources = FractalResources::new(MandelbrotRenderer::new(device, queue, format));
-    install(&mut renderer, resources);
+    install(&mut renderer, FractalResources::new(device, queue, format));
     renderer
 }
 
@@ -22,7 +21,7 @@ pub fn resources(renderer: &mut egui_wgpu::Renderer) -> &mut FractalResources {
 }
 
 /// Carries no data: the parameters are in [`FractalResources`].
-pub struct FractalCallback;
+pub(crate) struct FractalCallback;
 
 impl CallbackTrait for FractalCallback {
     fn prepare(
