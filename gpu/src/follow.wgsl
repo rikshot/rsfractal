@@ -194,7 +194,10 @@ fn iterate() {
             }
             if steps > 0u && (cell.head & ESCAPES) != 0u {
                 if WITHIN {
-                    n += step_out(&o.at, fma(vec2f(S), d, reference[1]), cap - n);
+                    // Not &o.at: for Vulkan, naga panics on a pointer to a part of a variable.
+                    var point = o.at;
+                    n += step_out(&point, fma(vec2f(S), d, reference[1]), cap - n);
+                    o.at = point;
                     escaped = o.at.size > bailout;
                     break;
                 }
