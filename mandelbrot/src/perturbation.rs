@@ -10,7 +10,7 @@ use crate::jumps::End;
 use crate::kept::unless_taken;
 use crate::la::{Climb, LaOptions, LaTable, Linear, MIN_ROW, row_factor, size_of};
 use crate::ladder::Ladder;
-use crate::series::{Grid, Head, HeadStarts, Loops, Precise, Start, Starts};
+use crate::series::{Grid, Head, HeadStarts, KeptStarts, Loops, Precise, Start, Starts};
 use crate::shading::Track;
 use crate::stripes::{Stripe, StripeSetup, StripeTable};
 use crate::wide;
@@ -361,6 +361,14 @@ impl ReferenceOrbit {
     pub(crate) fn starts(&self, grid: &Grid, max_iterations: usize, loops: (Loops, bool)) -> Option<Arc<Starts>> {
         let values = self.precise();
         self.starts.tiles(values, self.bailout, grid, max_iterations, loops)
+    }
+
+    pub(crate) fn lend_starts(&self, starts: &Arc<Starts>) -> Option<KeptStarts> {
+        self.starts.lend(starts)
+    }
+
+    pub(crate) fn take_back_starts(&self, starts: &KeptStarts) {
+        self.starts.take_back(starts);
     }
 
     /// One head start for every point with `|d| <= reach`, at scale `2^k0`.

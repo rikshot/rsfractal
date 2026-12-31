@@ -38,6 +38,25 @@ const PANEL: ScreenshotClip = ScreenshotClip {
     height: 40.0,
 };
 
+/// The button that starts the benchmark.
+const BENCHMARK: (f64, f64) = (735.0, 552.0);
+
+/// Notes when each new picture is coloured. Pictures can come much more seldom than the page's own frames.
+const COUNT_PICTURES: &str = r#"window.pictures = [];
+if (window.GPUDevice) {
+  const make = GPUDevice.prototype.createRenderPipeline, use = GPURenderPassEncoder.prototype.setPipeline;
+  const colours = new WeakSet();
+  GPUDevice.prototype.createRenderPipeline = function (d) {
+    const made = make.call(this, d);
+    if (d.fragment?.entryPoint === "fs_colour") colours.add(made);
+    return made;
+  };
+  GPURenderPassEncoder.prototype.setPipeline = function (pipeline) {
+    if (colours.has(pipeline)) pictures.push(performance.now());
+    return use.call(this, pipeline);
+  };
+}"#;
+
 /// Where the mouse zooms and drags.
 const AT: (f64, f64) = (300.0, 280.0);
 
@@ -100,6 +119,11 @@ macro_rules! in_each_browser {
             #[tokio::test]
             async fn follows_the_hand() {
                 super::follows_the_hand(NAME, true).await;
+            }
+
+            #[tokio::test]
+            async fn flies_smoothly() {
+                super::flies_smoothly(NAME).await;
             }
 
             #[tokio::test]
@@ -170,6 +194,28 @@ async fn follows_the_hand(browser: &str, gpu: bool) {
         "{:.1}% of the picture is not the address's",
         100.0 * share
     );
+    tab.close().await;
+}
+
+/// It should do 60 a second, but a new shader may hold Firefox up, and not every GPU is fast.
+async fn flies_smoothly(browser: &str) {
+    let tab = Tab::open(browser, true, "flight").await;
+    tab.page.add_init_script(COUNT_PICTURES).await.unwrap();
+    tab.visit("").await;
+    tab.rest("before").await;
+    let mouse = tab.page.mouse();
+    mouse.move_to(BENCHMARK.0, BENCHMARK.1, None).await.unwrap();
+    sleep(Duration::from_millis(100)).await;
+    mouse.click(BENCHMARK.0, BENCHMARK.1, None).await.unwrap();
+    // The first frames are easy.
+    sleep(Duration::from_secs(4)).await;
+    let count = "() => { const from = performance.now() - 6000; return pictures.filter((at) => at > from).length; }";
+    sleep(Duration::from_secs(6)).await;
+    let rate = tab.page.evaluate::<f64>(count, ()).await.unwrap() / 6.0;
+    println!("{rate:.0} pictures a second");
+    fs::write(tab.pictures.join("after.png"), tab.page.screenshot(None).await.unwrap()).unwrap();
+    assert!(rate > 0.0, "the benchmark isn't flying: was its button moved?");
+    assert!(rate > 30.0, "only {rate:.0} pictures a second");
     tab.close().await;
 }
 

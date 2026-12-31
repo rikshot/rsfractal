@@ -150,7 +150,8 @@ In each browser, by GPU and by CPU, it opens a few links and waits for each
 picture to come to rest, then drives the page by the wheel, a drag, a double
 click and a key. The address has to follow, the console to show no errors, and
 the picture to be the one its address gives when opened afresh. In Chromium it
-also crashes the GPU's process, which the page has to outlive.
+also crashes the GPU's process, which the page has to outlive. By GPU it flies
+the benchmark, too, which must show at least 30 new pictures a second.
 
 - Firefox has a GPU only in a window, so one opens for a while. It needs a
   screen of scale 2, such as a Mac's own.

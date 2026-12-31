@@ -11,7 +11,7 @@ use crate::float::{flush, fma, norm_sq};
 use crate::jumps::{add, along, over};
 use crate::perturbation::{cmul, norm_sqr_f64};
 use crate::returns::Series as Way;
-use crate::series::{Grid, TILE};
+use crate::series::Grid;
 
 type C = [f64; 2];
 
@@ -21,6 +21,9 @@ const ORDER: usize = TERMS + 2;
 
 /// A series in a point's distance from its tile's centre, where the corners are at about one.
 type Series = [C; ORDER];
+
+/// Pixels a side. In a browser the main thread has to look alone, so there are fewer tiles.
+pub const TILE: usize = if cfg!(target_arch = "wasm32") { 256 } else { 64 };
 
 /// The longest cycle to look for.
 const LONGEST: usize = 256;

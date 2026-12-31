@@ -175,6 +175,15 @@ impl Viewer {
         }
     }
 
+    /// As [`Self::advance_flight`], if that needn't wait.
+    pub(crate) fn try_advance_flight(&mut self) {
+        if let Some(flight) = &mut self.flight
+            && flight.try_advance(self.spawn, &mut self.mandelbrot) == Some(false)
+        {
+            self.flight = None;
+        }
+    }
+
     /// False once the flight has ended.
     pub fn fly_undrawn(&mut self) -> bool {
         self.advance_flight();

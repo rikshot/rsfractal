@@ -39,12 +39,10 @@ fn two_of_start(sum: vec2f, first: vec2u, i: u32, u: vec2f) -> vec2f {
 // Written out, as a loop is slower.
 fn horner(first: vec2u, u: vec2f) -> vec2f {
     var q = vec2f(0.0, 0.0);
-    if TERMS == 16u {
-        q = two_of_start(q, first, 7u, u);
-        q = two_of_start(q, first, 6u, u);
-        q = two_of_start(q, first, 5u, u);
-        q = two_of_start(q, first, 4u, u);
-    }
+    q = two_of_start(q, first, 7u, u);
+    q = two_of_start(q, first, 6u, u);
+    q = two_of_start(q, first, 5u, u);
+    q = two_of_start(q, first, 4u, u);
     q = two_of_start(q, first, 3u, u);
     q = two_of_start(q, first, 2u, u);
     q = two_of_start(q, first, 1u, u);

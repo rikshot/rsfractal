@@ -28,7 +28,7 @@ use crate::perturbation::{
     required_precision_bits, scale_by, scale_exponent_for, tally_perturbation, test_orbit_f64, to_f64_parts,
 };
 use crate::returns::{self, Map, Places};
-use crate::series::{Grid, Head, Loops, Shallow, Starts};
+use crate::series::{Grid, Head, KeptStarts, Loops, Shallow, Starts};
 use crate::shading::{Dzdc, Shading, ShadingParams, Track};
 use crate::stripes::{self, Stripe, StripeFrame, StripeTable, Stripes};
 use crate::vector::Vector;
@@ -2405,11 +2405,18 @@ impl Mandelbrot {
         ReferenceJob { view: self.clone() }
     }
 
-    /// Fills the stripe table and series caches, which a frame would otherwise wait for.
-    pub fn work_out_ahead(&self) {
+    /// Fills the stripe table and series caches, which a frame would otherwise wait for. They only keep the last few
+    /// views' starts, so these are also returned, for [`Self::take_back`].
+    pub fn work_out_ahead(&self) -> Option<KeptStarts> {
         self.stripe_table();
-        if self.perturbation_active {
-            self.perturbation_basis();
+        let orbit = self.active_orbit()?;
+        orbit.lend_starts(&self.perturbation_basis().starts?)
+    }
+
+    /// Must be this view's own.
+    pub fn take_back(&self, starts: &KeptStarts) {
+        if let Some(orbit) = self.active_orbit() {
+            orbit.take_back_starts(starts);
         }
     }
 
@@ -2905,6 +2912,21 @@ impl Place {
         let x = along(cos * re + sin * im, self.size.0, earlier.size.0);
         let y = along(cos * im - sin * re, self.size.1, earlier.size.1);
         (scale, [x, y])
+    }
+
+    /// How much larger this view shows things than the `earlier` one, and how many of its pixels were outside that.
+    pub fn compared_to(&self, earlier: &Self) -> (f64, f64) {
+        let area = (self.size.0 * self.size.1) as f64;
+        if self.rotation != earlier.rotation {
+            return (1.0, area);
+        }
+        let (scale, [x, y]) = self.motion_from(earlier);
+        let shared = |start: f64, before: usize, now: usize| {
+            let end = start + scale * before as f64;
+            (end.min(now as f64) - start.max(0.0)).max(0.0)
+        };
+        let seen = shared(x, earlier.size.0, self.size.0) * shared(y, earlier.size.1, self.size.1);
+        (scale, area - seen)
     }
 }
 

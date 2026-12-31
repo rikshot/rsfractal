@@ -17,7 +17,7 @@ use crate::stripes::{STRIPE_TERMS, StripeSetup, StripeStart, TileStep};
 use crate::wide::ldexp;
 
 /// Terms a pixel evaluates.
-pub const TERMS: usize = if cfg!(target_arch = "wasm32") { 8 } else { 16 };
+pub const TERMS: usize = 16;
 
 /// Further terms, only for estimating the truncation error.
 const DROPPED: usize = 2;
@@ -35,12 +35,18 @@ const SMALLEST: f64 = 1e-240;
 /// Fewer iterations are not worth skipping.
 const SHORTEST: usize = 8;
 
-/// Pixels a side. In a browser the main thread has to work the tiles out alone, so there are fewer.
-pub const TILE: usize = if cfg!(target_arch = "wasm32") { 256 } else { 64 };
+/// Pixels a side.
+pub const TILE: usize = 64;
+
+/// The smallest tiles that a lone thread, such as a browser's main thread, carries on. Smaller ones start where these end.
+const LONE_TILE: usize = 256;
 
 /// The most iterations that all tiles of a size carry on together. Inside the set they could go on for the whole
 /// budget.
 const WORK: usize = 1 << 18;
+
+/// The same for a lone thread.
+const LONE_WORK: usize = 1 << 16;
 
 /// About how many steps of a series a return is worth.
 const RETURN_COST: usize = 16;
@@ -271,6 +277,10 @@ impl Shallow {
 
 type StartsKey = (GridKey, Loops);
 
+/// A view's starts, for a [`HeadStarts`] that may have dropped them since.
+#[derive(Clone, Debug)]
+pub struct KeptStarts(StartsKey, Arc<Starts>);
+
 #[derive(Debug, Default)]
 struct Kept {
     starts: Vec<(StartsKey, Option<Arc<Starts>>)>,
@@ -413,6 +423,21 @@ impl HeadStarts {
             push(&mut kept.starts, (key, starts.clone()));
         }
         starts
+    }
+
+    pub(crate) fn lend(&self, starts: &Arc<Starts>) -> Option<KeptStarts> {
+        let kept = unless_taken(&self.0)?;
+        let is_it = |(key, kept): &(StartsKey, Option<Arc<Starts>>)| {
+            let kept = kept.as_ref().filter(|kept| Arc::ptr_eq(kept, starts))?;
+            Some(KeptStarts(*key, kept.clone()))
+        };
+        kept.starts.iter().find_map(is_it)
+    }
+
+    pub(crate) fn take_back(&self, KeptStarts(key, starts): &KeptStarts) {
+        if self.kept(*key).is_none() {
+            self.keep(*key, Some(starts.clone()));
+        }
     }
 
     /// One start for every `|δc|` up to `2^k0·reach`, around the reference itself.
@@ -710,13 +735,18 @@ impl<const N: usize> Cluster<N> {
             side *= 2;
         }
         let (mut across, mut clusters) = (1, vec![self]);
+        let alone = rayon::current_num_threads() == 1;
         loop {
             // Half a tile's diagonal, and a few pixels for points just outside.
             let radius = (side as f64 * std::f64::consts::FRAC_1_SQRT_2 + 3.0) * pixel;
             // The first level only covers what the whole view's series already does.
             if side == TILE || clusters.len() > 1 || side < width.max(height) {
                 let (columns, rows) = (width.div_ceil(side).max(1), height.div_ceil(side).max(1));
-                let longest = (WORK / (columns * rows)).max(SHORTEST);
+                let longest = match alone {
+                    true if side < LONE_TILE => 0,
+                    true => (LONE_WORK / (columns * rows)).max(SHORTEST),
+                    false => (WORK / (columns * rows)).max(SHORTEST),
+                };
                 let carried = |index: usize| {
                     let (x, y) = (index % columns, index / columns);
                     let parent: &Self = match clusters.len() {
@@ -727,13 +757,7 @@ impl<const N: usize> Cluster<N> {
                     let limit = limit.min(parent.n + longest);
                     carry(parent.moved(grid.at(middle(x), middle(y))), radius, limit)
                 };
-                let count = 0..columns * rows;
-                // A browser's main thread must not wait for others.
-                clusters = if cfg!(target_arch = "wasm32") {
-                    count.map(carried).collect()
-                } else {
-                    count.into_par_iter().map(carried).collect()
-                };
+                clusters = (0..columns * rows).into_par_iter().map(carried).collect();
                 across = columns;
             }
             if side == TILE {
@@ -999,8 +1023,24 @@ mod tests {
         }
     }
 
+    fn alone<T: Send>(work: impl FnOnce() -> T + Send) -> T {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        pool.install(work)
+    }
+
     #[test]
     fn a_pixel_starts_where_iterating_takes_it() {
+        starts_are_right(|starts, whole| assert!(starts.mean_skip() > whole.skip as f64 + 5.0));
+        alone(|| {
+            starts_are_right(|starts, whole| {
+                let skips = |x: usize, y: usize| starts.tiles[y * starts.across + x].skip;
+                assert!((0..4).all(|i| skips(i, i) == skips(0, 0)), "where the larger tile ends");
+                assert!(starts.mean_skip() > whole.skip as f64);
+            });
+        });
+    }
+
+    fn starts_are_right(check: impl Fn(&Starts, &Start)) {
         let values = orbit_of([-0.743_643_9, 0.131_825_9], 20_000);
         let mut random = Random::new();
         for k0 in [-14, -20, -30, -40] {
@@ -1016,11 +1056,7 @@ mod tests {
                 (640 / TILE, 640 / TILE * 400usize.div_ceil(TILE))
             );
             assert!(starts.tiles.iter().all(|tile| tile.skip >= whole.skip));
-            assert!(
-                starts.mean_skip() > whole.skip as f64 + 5.0,
-                "2^{k0}: {}",
-                starts.mean_skip()
-            );
+            check(&starts, &whole);
             for _ in 0..200 {
                 let (x, y) = (random.below(640) as f32 + 0.5, random.below(400) as f32 + 0.5);
                 let (tile, e) = starts.at(x, y);
@@ -1216,6 +1252,15 @@ mod tests {
         let starts = m.perturbation_basis().starts.expect("a head start");
         assert!(Arc::ptr_eq(&starts, &m.perturbation_basis().starts.unwrap()));
         assert_eq!(starts.across, m.width.div_ceil(TILE));
+        // Even after others have pushed them out.
+        let lent = m.work_out_ahead().expect("its starts");
+        let mut other = m.clone();
+        for _ in 0..=KEPT {
+            other.max_iterations -= 1;
+            other.perturbation_basis();
+        }
+        m.take_back(&lent);
+        assert!(Arc::ptr_eq(&starts, &m.perturbation_basis().starts.unwrap()));
         // Points just outside belong to the nearest tile.
         assert_eq!(starts.at(-1.0, -1.0).0, 0);
         assert_eq!(starts.at(1e6, 1e6).0, starts.tiles.len() - 1);

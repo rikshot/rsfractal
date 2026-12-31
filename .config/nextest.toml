@@ -16,6 +16,11 @@ slow-timeout = { period = "60s", terminate-after = 6 }
 filter = "binary(browsers)"
 test-group = "browsers"
 
+# It counts frames, so nothing else may run.
+[[profile.default.overrides]]
+filter = "binary(browsers) & test(flies_smoothly)"
+threads-required = "num-test-threads"
+
 # For `cargo cov`, whose counters make the tests many times slower.
 [profile.cov]
 slow-timeout = { period = "60s", terminate-after = 15 }

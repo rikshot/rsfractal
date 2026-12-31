@@ -1,13 +1,15 @@
 //! The benchmark zoom as a window flies it, on top of
 //! [`rsfractal_mandelbrot::flight`].
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, sync_channel};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use rsfractal_mandelbrot::cancel::Cancel;
 use rsfractal_mandelbrot::flight;
 use rsfractal_mandelbrot::mandelbrot::Mandelbrot;
+use rsfractal_mandelbrot::series::KeptStarts;
 use web_time::Instant;
 
 use crate::work::Spawn;
@@ -23,24 +25,33 @@ pub(crate) struct Flight {
     ahead: Option<Ahead>,
 }
 
-pub(crate) struct Step {
-    pub(crate) route: flight::Flight,
+struct Step {
+    route: flight::Flight,
     view: Mandelbrot,
-    pub(crate) alive: bool,
+    starts: Option<KeptStarts>,
+    alive: bool,
 }
 
 impl Step {
     /// Discard the result if `stop` was set meanwhile.
-    pub(crate) fn fly(mut route: flight::Flight, mut view: Mandelbrot, stop: &Cancel) -> Self {
+    fn fly(mut route: flight::Flight, mut view: Mandelbrot, stop: &Cancel) -> Self {
         let alive = route.advance_cancellable(&mut view, Some(stop)).unwrap_or(false);
-        view.work_out_ahead();
-        Self { route, view, alive }
+        let starts = view.work_out_ahead();
+        Self {
+            route,
+            view,
+            starts,
+            alive,
+        }
     }
 
-    pub(crate) fn lead(&self, window: &mut Mandelbrot) {
+    fn lead(&self, window: &mut Mandelbrot) {
         window.follow(&self.view);
         if let Some(reference) = self.view.reference_update() {
             window.adopt_reference(reference);
+        }
+        if let Some(starts) = &self.starts {
+            self.view.take_back(starts);
         }
     }
 }
@@ -48,33 +59,69 @@ impl Step {
 /// The route depends only on the frame number, so these are the steps the window
 /// would have flown itself.
 struct Ahead {
+    ready: VecDeque<Step>,
+    /// More of them, from the thread that flies them.
     steps: Receiver<Step>,
+    /// How many that thread still has to fly.
+    coming: usize,
     /// The window's current size, which references depend on.
     size: Arc<[AtomicUsize; 2]>,
     stop: Cancel,
 }
 
 impl Ahead {
-    fn start(spawn: Spawn, mut route: flight::Flight, mut view: Mandelbrot) -> Self {
-        let (sender, steps) = sync_channel(AHEAD);
-        let size = Arc::new([view.width, view.height].map(AtomicUsize::new));
-        let stop = Cancel::new();
-        let (window, stopped) = (size.clone(), stop.clone());
+    fn new(window: &Mandelbrot) -> Self {
+        Self {
+            ready: VecDeque::new(),
+            steps: channel().1,
+            coming: 0,
+            size: Arc::new([window.width, window.height].map(AtomicUsize::new)),
+            stop: Cancel::new(),
+        }
+    }
+
+    fn take(&mut self, step: Step) {
+        self.coming = if step.alive { self.coming - 1 } else { 0 };
+        self.ready.push_back(step);
+    }
+
+    /// Takes the steps that are done. False if their thread panicked.
+    fn collect(&mut self) -> bool {
+        while self.coming > 0 {
+            match self.steps.try_recv() {
+                Ok(step) => self.take(step),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => return false,
+            }
+        }
+        true
+    }
+
+    /// Has more steps flown once half of them are used up. The thread never waits for the window, as a page has few.
+    fn fly_more(&mut self, spawn: Spawn, route: &flight::Flight, window: &Mandelbrot) {
+        let last = self.ready.back();
+        if self.coming > 0 || self.ready.len() > AHEAD / 2 || last.is_some_and(|last| !last.alive) {
+            return;
+        }
+        let (route, view) = last.map_or((route, window), |last| (&last.route, &last.view));
+        let (mut route, mut view) = (route.clone(), view.clone());
+        let (sender, steps) = channel();
+        (self.steps, self.coming) = (steps, AHEAD - self.ready.len());
+        let (count, window, stop) = (self.coming, self.size.clone(), self.stop.clone());
         spawn(Box::new(move || {
-            loop {
+            for _ in 0..count {
                 let [width, height] = [&window[0], &window[1]].map(|side| side.load(Ordering::Relaxed));
                 if (view.width, view.height) != (width, height) {
                     view.set_resolution(width, height);
                 }
-                let step = Step::fly(route, view, &stopped);
+                let step = Step::fly(route, view, &stop);
                 (route, view) = (step.route.clone(), step.view.clone());
                 let alive = step.alive;
-                if sender.send(step).is_err() || !alive || stopped.is_cancelled() {
+                if sender.send(step).is_err() || !alive || stop.is_cancelled() {
                     return;
                 }
             }
         }));
-        Self { steps, size, stop }
     }
 }
 
@@ -93,21 +140,35 @@ impl Flight {
         }
     }
 
-    /// Waits for the next step if necessary. False once the flight has ended.
+    /// Shows the next step, once it is flown. False once the flight has ended.
     pub(crate) fn advance(&mut self, spawn: Spawn, window: &mut Mandelbrot) -> bool {
-        let ahead = self
-            .ahead
-            .get_or_insert_with(|| Ahead::start(spawn, self.route.clone(), window.clone()));
+        self.next(spawn, window, true).unwrap_or(false)
+    }
+
+    /// As [`Self::advance`], but returns `None` instead of waiting.
+    pub(crate) fn try_advance(&mut self, spawn: Spawn, window: &mut Mandelbrot) -> Option<bool> {
+        self.next(spawn, window, false)
+    }
+
+    fn next(&mut self, spawn: Spawn, window: &mut Mandelbrot, wait: bool) -> Option<bool> {
+        let ahead = self.ahead.get_or_insert_with(|| Ahead::new(window));
         for (side, now) in ahead.size.iter().zip([window.width, window.height]) {
             side.store(now, Ordering::Relaxed);
         }
-        // The flight's thread panicked.
-        let Ok(step) = ahead.steps.recv() else {
-            return false;
+        let mut lost = !ahead.collect();
+        ahead.fly_more(spawn, &self.route, window);
+        if wait && !lost && ahead.ready.is_empty() {
+            match ahead.steps.recv() {
+                Ok(step) => ahead.take(step),
+                Err(_) => lost = true,
+            }
+        }
+        let Some(step) = ahead.ready.pop_front() else {
+            return lost.then_some(false);
         };
         step.lead(window);
         self.route = step.route;
-        step.alive
+        Some(step.alive)
     }
 
     /// One step from the end: at the deepest zoom, outside the set.
@@ -131,6 +192,29 @@ impl Flight {
 mod tests {
     use super::*;
     use crate::work;
+
+    #[test]
+    fn a_page_does_not_wait_for_a_step() {
+        let mut window = Mandelbrot::default();
+        window.set_resolution(96, 64);
+        let mut flight = Flight::new();
+        assert_eq!(flight.try_advance(std::mem::forget, &mut window), None);
+        let mut lost = Flight::new();
+        lost.try_advance(drop, &mut window);
+        assert_eq!(lost.try_advance(drop, &mut window), Some(false), "a panicked thread's");
+
+        let (mut flight, mut frames) = (Flight::new(), 0);
+        while frames < 2 * AHEAD as u64 {
+            match flight.try_advance(work::thread, &mut window) {
+                Some(alive) => {
+                    frames += 1;
+                    assert!(alive && flight.route.frames() == frames);
+                    assert!(flight.ahead.as_ref().unwrap().ready.len() <= AHEAD);
+                }
+                None => std::thread::yield_now(),
+            }
+        }
+    }
 
     #[test]
     fn the_steps_flown_ahead_are_the_routes_own() {

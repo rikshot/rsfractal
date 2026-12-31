@@ -7,7 +7,6 @@ use rsfractal_gpu::{FractalResources, wgpu};
 use rsfractal_mandelbrot::cancel::Cancelled;
 use rsfractal_mandelbrot::mandelbrot::Mandelbrot;
 
-use crate::flight::Step;
 use crate::viewer::{CpuFrame, Screen, Viewer};
 use crate::work::{self, Spawn, Work, finished};
 
@@ -17,7 +16,6 @@ const MAX_REFINED_AREA: usize = 1 << 23;
 
 pub struct Page {
     pub viewer: Viewer,
-    step: Option<Work<Step>>,
     render: Option<Work<Render>>,
     /// The render is a subframe, useless once the view changes.
     refining: bool,
@@ -46,7 +44,6 @@ impl Page {
         }
         Self {
             viewer,
-            step: None,
             render: None,
             refining: false,
         }
@@ -57,21 +54,16 @@ impl Page {
     pub fn prepare(&mut self, mut canvas: Canvas) -> Option<Duration> {
         let left = std::mem::take(&mut self.viewer.left);
         if left {
-            self.abandon();
+            work::stop(&self.render);
         }
         self.viewer.take_reference();
         self.take_render(&mut canvas);
         let drawing = matches!(&canvas, Canvas::Gpu(_, _, resources) if resources.needs_render);
         // Wait for the last step's frame, so that every step is shown.
         if !drawing && self.render.is_none() {
-            self.take_step();
+            self.viewer.try_advance_flight();
         }
         let viewer = &mut self.viewer;
-        if let (Some(flight), None) = (&viewer.flight, &self.step) {
-            let (route, view) = (flight.route.clone(), viewer.mandelbrot.clone());
-            self.step = Some(Work::start(viewer.spawn, move |stop| Step::fly(route, view, stop)));
-        }
-
         if let (true, Canvas::Gpu(device, queue, resources)) = (viewer.gpu_rendering, &mut canvas) {
             // Finish a frame even if the view has moved, or a drag would show nothing.
             // A subframe isn't worth it.
@@ -100,28 +92,8 @@ impl Page {
     }
 
     fn poll(&self) -> Option<Duration> {
-        let working = self.step.is_some() || self.render.is_some();
+        let working = self.viewer.flying() || self.render.is_some();
         working.then_some(Duration::ZERO).or_else(|| self.viewer.wakes_in())
-    }
-
-    fn abandon(&self) {
-        work::stop(&self.step);
-        work::stop(&self.render);
-    }
-
-    fn take_step(&mut self) {
-        let Some((cancel, step)) = finished(&mut self.step) else {
-            return;
-        };
-        let viewer = &mut self.viewer;
-        let Some(flight) = viewer.flight.as_mut().filter(|_| !cancel.is_cancelled()) else {
-            return;
-        };
-        step.lead(&mut viewer.mandelbrot);
-        flight.route = step.route;
-        if !step.alive {
-            viewer.flight = None;
-        }
     }
 
     fn take_render(&mut self, canvas: &mut Canvas) {

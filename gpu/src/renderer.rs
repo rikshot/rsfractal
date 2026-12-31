@@ -11,8 +11,8 @@ use rsfractal_mandelbrot::jumps::{JUMP_TERMS, Jumps, RUNGS, layout_for};
 use rsfractal_mandelbrot::la::PackedRow;
 use rsfractal_mandelbrot::ladder::Ladder;
 use rsfractal_mandelbrot::mandelbrot::{
-    COLORING_LUT_SIZE, DirectStarts, LutKey, Mandelbrot, Mapping, NOT_ESCAPED, PerturbationBasis, SRGB_ENCODE_SIZE,
-    srgb_encode_table,
+    COLORING_LUT_SIZE, DirectStarts, LutKey, Mandelbrot, Mapping, NOT_ESCAPED, PerturbationBasis, Place,
+    SRGB_ENCODE_SIZE, srgb_encode_table,
 };
 use rsfractal_mandelbrot::perturbation::{BlaTable, OrbitValue, PINNED_BAILOUT, ReferenceOrbit, fixed_scale};
 use rsfractal_mandelbrot::returns::{Map, Places, WORDS_ACROSS};
@@ -872,7 +872,10 @@ static SHARED: LazyLock<String> = LazyLock::new(|| {
                 _ => format!("override {name}: i32 = {value};\n"),
             })
             .concat()
-        + &format!("const TILE: f32 = {TILE}.0;\n")
+        + &format!(
+            "const TILE: f32 = {TILE}.0;\nconst BLACK_TILE: f32 = {}.0;\n",
+            black::TILE
+        )
 });
 
 macro_rules! shader_source {
@@ -2894,6 +2897,7 @@ impl FractalResources {
 
 pub struct Frame {
     size: (u32, u32),
+    place: Place,
     uniforms: Uniforms,
     colour: ColourParams,
     /// Zero for the plain frame, otherwise an anti-aliasing subframe.
@@ -2905,6 +2909,7 @@ impl Frame {
     pub fn of(mandelbrot: &Mandelbrot, colour: ColourParams, index: usize) -> Self {
         Self {
             size: (mandelbrot.width as u32, mandelbrot.height as u32),
+            place: mandelbrot.place(),
             uniforms: Uniforms::of(mandelbrot, subframe_offset(index)),
             colour,
             index,
@@ -4653,10 +4658,10 @@ fn twins(@builtin(global_invocation_id) id: vec3u) {
     fn quick_pieces_do_not_wait_for_each_other() {
         fn quick() -> f64 {
             static TICKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-            0.5 * TICKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) as f64
+            0.25 * TICKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) as f64
         }
         let (device, queue) = gpu();
-        let mut m = seahorse(0.01, 640, 360, 500);
+        let mut m = seahorse(0.01, 960, 540, 500);
         let renderer = MandelbrotRenderer::new(&device, &queue, FRACTAL_FORMAT);
         let mut resources = FractalResources::in_pieces(renderer, quick);
         assert!(resources.renderer.sync(&device, &queue, &m));
@@ -4671,8 +4676,8 @@ fn twins(@builtin(global_invocation_id) id: vec3u) {
         device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         let before = resources.renderer.iterations_drawn();
         draw_once(&mut resources, (&device, &queue));
-        assert_eq!(resources.renderer.iterations_drawn() - before, 4);
-        assert!(resources.needs_render, "a frame of {} pieces", 640 * 360 / (1 << 15));
+        assert_eq!(resources.renderer.iterations_drawn() - before, 8);
+        assert!(resources.needs_render, "a frame of {} pieces", 960 * 540 / (1 << 15));
         let (drawn, _) = pieced(&mut resources, (&device, &queue));
         assert!(drawn == m.image(1));
         // Its subframe is known to be as quick, and isn't cut.
@@ -4683,6 +4688,14 @@ fn twins(@builtin(global_invocation_id) id: vec3u) {
             "{}",
             resources.renderer.exact_ms()
         );
+        // Nor is a zoom in, which shows nothing new. A pan does.
+        for (shift, whole) in [(0.0, true), (400.0, false)] {
+            m.zoom_toward(0.5, 0.5, 0.96);
+            m.pan(shift, 0.0);
+            resources.put(frame(&m, 0));
+            let (_, pieces) = pieced(&mut resources, (&device, &queue));
+            assert_eq!(pieces == 1, whole, "{pieces}");
+        }
     }
 
     #[test]

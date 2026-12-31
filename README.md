@@ -283,8 +283,9 @@ to detect.
   of their iterations, so those are done once for all of them, on the CPU
   (`mandelbrot/src/series.rs`). A power series of 16 terms around the reference
   serves the whole view until its corners drift apart, then one per quarter, and
-  so on down to tiles of 64 pixels. Each pixel starts where its tile's series
-  stops being exact to f32's rounding. At 1e-160 that leaves about 700 of 33,000
+  so on down to tiles of 64 pixels. On a web page's own thread, which has to do
+  this alone while you move the view by hand, only down to 256 pixels. Each pixel
+  starts where its tile's series stops being exact to f32's rounding. At 1e-160 that leaves about 700 of 33,000
   iterations per pixel. Against the ground truth it is as accurate as taking
   every step. Shallow views less than 1/64 wide get one too, which also spares
   them most of the error of rounding `c` to f32. With stripes on, which need
@@ -370,7 +371,7 @@ to detect.
   The benchmark flight draws every frame with its own view's reference instead,
   and as its route depends on the frame number alone, a thread flies it up to 90
   steps ahead of the window, which so seldom has to wait for one. The web app
-  works them out on its worker pool, the flight's with each of its steps.
+  does all of this on its worker pool.
 - **Moving a heavy view by hand.** If the exact frame takes more than 11 ms,
   points are reused while you zoom or drag (`gpu/src/renderer/lattice.rs`),
   because each frame shows almost the same ones as the last. They lie on columns

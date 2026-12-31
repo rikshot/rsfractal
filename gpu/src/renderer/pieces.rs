@@ -5,13 +5,16 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, OnceLock};
 
+use rsfractal_mandelbrot::mandelbrot::Place;
+
 use super::{Frame, MandelbrotRenderer, Planes, Region};
 
 /// How much work the GPU may have at a time: little enough to react quickly when the view changes.
 const PIECE_MS: f64 = 40.0;
 
-/// The most pieces under way. With only one, the GPU would wait for the next screen refresh after each.
-const UNDER_WAY: usize = 4;
+/// The most pieces under way. With only one, the GPU would wait for the next screen refresh after each, and Firefox tells
+/// that one is done a refresh late.
+const UNDER_WAY: usize = 8;
 
 /// The same for frames that reuse points.
 const MOVING_UNDER_WAY: usize = 2;
@@ -19,7 +22,7 @@ const MOVING_UNDER_WAY: usize = 2;
 /// Cap on a piece's pixels × max iterations, in case it is all interior.
 const LARGEST_WORK: f64 = (1u64 << 34) as f64;
 
-/// A subframe needs no cap if its frame took less than this, as it takes as long.
+/// A frame needs no cap if it is known to take less than this.
 const SHORT_MS: f64 = 200.0;
 
 /// What a frame takes besides its iteration: the colours, and until the page hears of it.
@@ -44,8 +47,40 @@ pub(super) struct Pieces {
     free_since: f64,
     /// Counts the plain frames.
     frame: u32,
-    /// How long the pieces of this one took so far.
-    taken: f64,
+    /// The last one that has finished a piece, and how long its pieces took so far.
+    taken: (u32, f64),
+    /// The last one timed, and how long it took.
+    timed: Option<(View, f64)>,
+}
+
+/// What decides how long a frame takes.
+struct View {
+    place: Place,
+    max_iterations: u32,
+    shaded: bool,
+    striped: bool,
+}
+
+impl View {
+    fn of(frame: &Frame) -> Self {
+        Self {
+            place: frame.place.clone(),
+            max_iterations: frame.uniforms.max_iterations(),
+            shaded: frame.uniforms.variant.shaded,
+            striped: frame.uniforms.variant.striped,
+        }
+    }
+
+    /// The most time it can take, if a `timed` view took `ms`. `None` if it shows much that wasn't in that one, which
+    /// may be all interior.
+    fn at_most(&self, timed: &Self, ms: f64) -> Option<f64> {
+        let (scale, unseen) = self.place.compared_to(&timed.place);
+        let alike = (self.shaded, self.striped) == (timed.shaded, timed.striped);
+        // The slowest part may fill all of it now.
+        let slower =
+            scale.max(1.0).powi(2) * (self.max_iterations as f64 / timed.max_iterations.max(1) as f64).max(1.0);
+        (alike && unseen * self.max_iterations as f64 <= LARGEST_WORK).then_some(ms * slower)
+    }
 }
 
 enum Stage {
@@ -63,12 +98,11 @@ struct Sent {
 }
 
 /// What a submission is part of.
-#[derive(Clone, Copy, PartialEq)]
 enum Part {
-    /// The plain frame with this number.
+    /// The plain frame with this number, and its view if this is the last piece.
     Plain {
         frame: u32,
-        last: bool,
+        ends: Option<View>,
     },
     /// A frame that reuses points, with so many new ones.
     Moving {
@@ -133,7 +167,8 @@ impl Pieces {
             sent: VecDeque::new(),
             free_since: 0.0,
             frame: 0,
-            taken: 0.0,
+            taken: (0, 0.0),
+            timed: None,
         }
     }
 
@@ -186,7 +221,7 @@ impl Pieces {
                 self.stage = Some(stage);
                 return false;
             }
-            let most = self.most_pixels(renderer, frame);
+            let most = self.most_pixels(frame);
             let Some(region) = cut.next(spare.min(most).max(LEAST_PIXELS)) else {
                 stage = Stage::Count;
                 break;
@@ -210,7 +245,7 @@ impl Pieces {
             let part = match frame.index {
                 0 => Part::Plain {
                     frame: self.frame,
-                    last: done,
+                    ends: done.then(|| View::of(frame)),
                 },
                 _ => Part::Other,
             };
@@ -290,7 +325,7 @@ impl Pieces {
         } else if renderer.fit_anchor(device, frame) {
             return Some(Stage::Count);
         } else {
-            (self.frame, self.taken) = (self.frame.wrapping_add(1), 0.0);
+            self.frame = self.frame.wrapping_add(1);
         }
         Some(Stage::Iterate(Cut::new(frame.size)))
     }
@@ -303,13 +338,12 @@ impl Pieces {
     }
 
     /// The most pixels in a piece.
-    fn most_pixels(&self, renderer: &MandelbrotRenderer, frame: &Frame) -> f64 {
-        let plain = |sent: &Sent| matches!(sent.part, Part::Plain { .. });
-        let timed = frame.index > 0 && !self.sent.iter().any(plain);
-        if timed && renderer.exact_ms < SHORT_MS {
-            return f64::INFINITY;
+    fn most_pixels(&self, frame: &Frame) -> f64 {
+        let timed = self.timed.as_ref();
+        match timed.and_then(|(timed, ms)| View::of(frame).at_most(timed, *ms)) {
+            Some(ms) if ms < SHORT_MS => f64::INFINITY,
+            _ => LARGEST_WORK / frame.uniforms.max_iterations().max(1) as f64,
         }
-        LARGEST_WORK / frame.uniforms.max_iterations().max(1) as f64
     }
 
     /// Returns a callback for when the GPU has finished the submission.
@@ -339,10 +373,13 @@ impl Pieces {
                 (pixels, ms) = (pixels + sent.pixels, ms + took);
             }
             match sent.part {
-                Part::Plain { frame, last } if frame == self.frame => {
-                    self.taken += took;
-                    if last {
-                        renderer.exact_ms = (self.taken - REST_MS).max(0.0);
+                Part::Plain { frame, ends } => {
+                    // The one before may have been given up.
+                    let before = if self.taken.0 == frame { self.taken.1 } else { 0.0 };
+                    self.taken = (frame, before + took);
+                    if let Some(view) = ends {
+                        renderer.exact_ms = (self.taken.1 - REST_MS).max(0.0);
+                        self.timed = Some((view, self.taken.1.max(1.0)));
                     }
                 }
                 Part::Moving { points } => {
@@ -350,7 +387,7 @@ impl Pieces {
                         lattice.took(points, took - REST_MS);
                     }
                 }
-                _ => {}
+                Part::Other => {}
             }
         }
         if pixels > 0.0 {
@@ -391,6 +428,23 @@ mod tests {
         assert_eq!(resized(1e5, 4096.0, 2.0 * PIECE_MS), 2048.0);
         // Many pieces are capped at much less than the GPU has time for.
         assert_eq!(resized(1e5, 1e4, 1.0), 4e5);
+    }
+
+    #[test]
+    fn a_frame_like_the_last_is_known_to_be_as_short() {
+        let mut m = seahorse(1e-12, 640, 360, 200_000);
+        let view = |m: &rsfractal_mandelbrot::mandelbrot::Mandelbrot| View::of(&Frame::of(m, ColourParams::of(m), 0));
+        let timed = view(&m);
+        assert_eq!(timed.at_most(&timed, 10.0), Some(10.0));
+        m.zoom_toward(0.5, 0.5, 0.5);
+        m.max_iterations *= 2;
+        let slower = view(&m).at_most(&timed, 10.0).expect("all of it was seen");
+        assert!((slower - 80.0).abs() < 1e-6, "{slower}");
+        m.pan(1000.0, 0.0);
+        assert_eq!(view(&m).at_most(&timed, 10.0), None, "the rest may be inside");
+        m.pan(-1000.0, 0.0);
+        m.shading.relief = true;
+        assert_eq!(view(&m).at_most(&timed, 10.0), None);
     }
 
     /// Moving frames are short, but a slow GPU must not get more and more of them.

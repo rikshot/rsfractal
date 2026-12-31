@@ -123,7 +123,7 @@ fn is_black(at: vec2f) -> bool {
         return false;
     }
     let tiles = size / vec2u(BLACK_TEXELS, 1u);
-    let cell = min(vec2u(max(at / TILE, vec2f(0.0))), tiles - 1u);
+    let cell = min(vec2u(max(at / BLACK_TILE, vec2f(0.0))), tiles - 1u);
     let first = vec2u(cell.x * BLACK_TEXELS, cell.y);
     let head = textureLoad(black, first, 0);
     if head.x != 2u {
@@ -133,7 +133,7 @@ fn is_black(at: vec2f) -> bool {
     let a = bitcast<vec4f>(textureLoad(black, first + vec2u(2u, 0u), 0));
     let b = bitcast<vec4f>(textureLoad(black, first + vec2u(3u, 0u), 0));
     let c = bitcast<vec4f>(textureLoad(black, first + vec2u(4u, 0u), 0));
-    let e = at - (vec2f(cell) + 0.5) * TILE;
+    let e = at - (vec2f(cell) + 0.5) * BLACK_TILE;
     let u = fma(vec2f(e.x), bitcast<vec2f>(head.zw), e.y * more.xy);
     var off = along(u, c.zw, c.xy);
     off = along(u, off, b.zw);
