@@ -2,9 +2,10 @@
 // Checks that the built web app (wasm/dist) works in a headless browser, on a
 // temporary profile.
 //
-//   node tools/browser_check.mjs chrome|firefox [--no-gpu] [--shots DIR] [--link '#re=...']
+//   node tools/browser_check.mjs chrome|firefox [--window] [--no-gpu] [--shots DIR] [--link '#re=...']
 //
-// --no-gpu  hides WebGPU, to test the CPU fallback (headless Firefox never has it)
+// --window  shows the browser: Firefox has WebGPU only then
+// --no-gpu  hides WebGPU, to test the CPU fallback
 // --shots   saves screenshots in DIR
 // --link    opens only that link
 
@@ -18,17 +19,17 @@ import { inflateSync } from "node:zlib";
 
 const usage = (error) => {
   if (error) console.error(error.message);
-  console.error("usage: node tools/browser_check.mjs chrome|firefox [--no-gpu] [--shots DIR] [--link '#re=...']");
+  console.error("usage: node tools/browser_check.mjs chrome|firefox [--window] [--no-gpu] [--shots DIR] [--link '#re=...']");
   process.exit(2);
 };
-const options = { "no-gpu": { type: "boolean" }, shots: { type: "string" }, link: { type: "string" } };
+const options = { window: { type: "boolean" }, "no-gpu": { type: "boolean" }, shots: { type: "string" }, link: { type: "string" } };
 let parsed;
 try {
   parsed = parseArgs({ options, allowPositionals: true });
 } catch (error) {
   usage(error);
 }
-const { "no-gpu": noGpu, shots, link } = parsed.values;
+const { window: windowed, "no-gpu": noGpu, shots, link } = parsed.values;
 const [browser, ...more] = parsed.positionals;
 if (!["chrome", "firefox"].includes(browser) || more.length) usage();
 if (shots) mkdirSync(shots, { recursive: true });
@@ -60,12 +61,12 @@ const profile = mkdtempSync(join(tmpdir(), "rsfractal-browser-"));
 const [binary, flags] = {
   chrome: [
     process.env.CHROME ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-    ["--headless=new", `--user-data-dir=${profile}`, "--remote-debugging-port=0", "--no-first-run",
+    [...(windowed ? [] : ["--headless=new"]), `--user-data-dir=${profile}`, "--remote-debugging-port=0", "--no-first-run",
       "--no-default-browser-check", "--use-mock-keychain", "--hide-scrollbars", `--window-size=${WIDTH},${HEIGHT}`, "about:blank"],
   ],
   firefox: [
     process.env.FIREFOX ?? "/Applications/Firefox.app/Contents/MacOS/firefox",
-    ["--headless", "--no-remote", "--profile", profile, "--remote-debugging-port", "0", `--width=${WIDTH}`, `--height=${HEIGHT}`],
+    [...(windowed ? [] : ["--headless"]), "--no-remote", "--profile", profile, "--remote-debugging-port", "0", `--width=${WIDTH}`, `--height=${HEIGHT}`],
   ],
 }[browser];
 const child = spawn(binary, flags, { stdio: ["ignore", "ignore", "pipe"] });
@@ -114,6 +115,16 @@ const send = (method, params = {}) =>
   });
 
 const HIDE_GPU = "delete Navigator.prototype.gpu";
+/// Makes the shaders new on every page, so that they take as long as on a first visit: macOS remembers those it has
+/// compiled.
+const NEW_SHADERS = `if (window.GPUDevice) {
+  const make = GPUDevice.prototype.createShaderModule;
+  const never = "if params.max_iterations == " + (3e9 + Math.floor(Math.random() * 1e9)) + "u { return; }";
+  GPUDevice.prototype.createShaderModule = function (d) {
+    return make.call(this, { ...d, code: d.code.replace(/fn iterate\\(.*\\) \\{/, (start) => start + never) });
+  };
+}`;
+const PRELOAD = noGpu ? HIDE_GPU : NEW_SHADERS;
 let page;
 if (browser === "chrome") {
   const { targetInfos } = await send("Target.getTargets");
@@ -121,7 +132,7 @@ if (browser === "chrome") {
   session = (await send("Target.attachToTarget", { targetId, flatten: true })).sessionId;
   for (const domain of ["Page", "Runtime", "Log"]) await send(`${domain}.enable`);
   await send("Emulation.setDeviceMetricsOverride", { width: WIDTH, height: HEIGHT, deviceScaleFactor: 1, mobile: false });
-  if (noGpu) await send("Page.addScriptToEvaluateOnNewDocument", { source: HIDE_GPU });
+  await send("Page.addScriptToEvaluateOnNewDocument", { source: PRELOAD });
   const mouse = (type, x, y, more = {}) => send("Input.dispatchMouseEvent", { type, x, y, ...more });
   page = {
     open: (url) => send("Page.navigate", { url }),
@@ -142,8 +153,8 @@ if (browser === "chrome") {
   await send("session.subscribe", { events: ["log.entryAdded"] });
   // Not the first tab: BiDi may not control the browser's start page.
   const { context } = await send("browsingContext.create", { type: "tab" });
-  await send("browsingContext.setViewport", { context, viewport: { width: WIDTH, height: HEIGHT }, devicePixelRatio: 1 });
-  if (noGpu) await send("script.addPreloadScript", { functionDeclaration: `() => { ${HIDE_GPU} }` });
+  await send("browsingContext.setViewport", { context, viewport: { width: WIDTH, height: HEIGHT }, ...(!windowed && { devicePixelRatio: 1 }) });
+  await send("script.addPreloadScript", { functionDeclaration: `() => { ${PRELOAD} }` });
   const act = (type, id, actions) =>
     send("input.performActions", { context, actions: [{ type, id, ...(type === "pointer" && { parameters: { pointerType: "mouse" } }), actions }] });
   const at = (x, y) => ({ type: "pointerMove", x: Math.round(x), y: Math.round(y) });
@@ -200,6 +211,14 @@ function left({ width, height, channels, data }) {
   const rows = [];
   for (let y = 0; y < height; y++) rows.push(data.subarray(y * width * channels, (y * width + Math.floor(width * 0.7)) * channels));
   return Buffer.concat(rows);
+}
+
+/// The share of bytes that clearly differ.
+function difference(one, other) {
+  const [a, b] = [one, other].map((png) => left(decode(png)));
+  let differing = 0;
+  for (let i = 0; i < a.length; i++) differing += Math.abs(a[i] - b[i]) > 32;
+  return differing / a.length;
 }
 
 let failures = 0;
@@ -307,6 +326,12 @@ async function drive() {
   const bare = await rest("no-panel");
   check(!bare.equals(after), "H puts the panel away");
   check(await page.run("document.getElementById('message').hidden"), "the page has nothing to complain of");
+  // A page that lags behind shows an earlier view, which has changed too.
+  const link = await address();
+  await page.open("about:blank");
+  await page.open(site + link);
+  const share = difference(after, await rest("driven-1-afresh"));
+  check(share < 0.02, `the picture is the address's: ${(100 * share).toFixed(2)}% differs from it opened afresh`);
 }
 
 /// The page must come back with the same view, drawn by the CPU.

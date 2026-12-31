@@ -1475,14 +1475,18 @@ impl Pipelines {
         #[cfg(not(target_arch = "wasm32"))]
         std::thread::spawn(move || pipelines.get(variant));
         #[cfg(target_arch = "wasm32")]
-        wasm_bindgen_futures::spawn_local(async move { pipelines.build_in_background(variant).await });
+        wasm_bindgen_futures::spawn_local(async move {
+            pipelines.build_in_background(variant).await;
+        });
     }
 
+    /// Whether it held up the GPU, if that was idle.
     #[cfg(target_arch = "wasm32")]
-    async fn build_in_background(&self, variant: Variant) {
-        let pipeline = crate::background::compute_pipeline(&self.device, || self.build(variant)).await;
+    async fn build_in_background(&self, variant: Variant) -> bool {
+        let (pipeline, blocked) = crate::background::compute_pipeline(&self.device, || self.build(variant)).await;
         let mut built = self.built.lock().expect("nothing panics holding it");
         built.entry(variant).or_insert(pipeline);
+        blocked
     }
 
     /// Builds without the lock, so that precompiling doesn't block a frame.
@@ -1825,7 +1829,8 @@ impl MandelbrotRenderer {
             .expect("a thread to build the pipelines on")
     }
 
-    /// Builds the pipelines that a frame may need later, one at a time, as the page is in use.
+    /// Builds the pipelines that a frame may need later, one at a time, as the page is in use. Gives up in a browser
+    /// where that stops the GPU: there are over 200, and frames would hardly be drawn until the last.
     #[cfg(target_arch = "wasm32")]
     pub fn precompile(&self) {
         let pipelines = Arc::downgrade(&self.pipelines);
@@ -1834,13 +1839,14 @@ impl MandelbrotRenderer {
                 let Some(pipelines) = pipelines.upgrade() else {
                     return;
                 };
-                if pipelines
+                crate::background::idle(&pipelines.device).await;
+                let new = pipelines
                     .building
                     .lock()
                     .expect("nothing panics holding it")
-                    .insert(variant)
-                {
-                    pipelines.build_in_background(variant).await;
+                    .insert(variant);
+                if new && pipelines.build_in_background(variant).await {
+                    return;
                 }
             }
         });

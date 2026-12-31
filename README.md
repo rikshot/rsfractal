@@ -73,7 +73,8 @@ path.
 rustup toolchain install nightly --profile minimal --component rust-src --target wasm32-unknown-unknown
 trunk -C wasm serve --release              # http://127.0.0.1:8080, rebuilt on every change
 trunk -C wasm build --release              # into wasm/dist
-node tools/browser_check.mjs chrome        # opens the build in a browser and checks it: or firefox
+node tools/browser_check.mjs chrome        # opens the build in a browser and checks it
+node tools/browser_check.mjs firefox --window    # Firefox has a GPU only in a window
 cargo +nightly check -p rsfractal-wasm --target wasm32-unknown-unknown    # a quick check
 ```
 
@@ -416,7 +417,7 @@ accessibility tree, and so are the web page's frames, with threads standing in
 for its workers. What is left to be exercised by running the apps is their
 shells: the winit event loop in `gui/src/main.rs`, and the browser wiring in
 `wasm/src/page.rs` and `wasm/src/pool.js`, which `tools/browser_check.mjs` runs
-in a headless Chrome or Firefox.
+in Chrome or Firefox.
 
 ## Regression renders
 
