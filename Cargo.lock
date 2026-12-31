@@ -2563,7 +2563,10 @@ name = "rsfractal-gpu"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "js-sys",
  "rsfractal-mandelbrot",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
  "wgpu",
 ]
 

@@ -308,6 +308,7 @@ pub(super) struct Lattice {
     screen: wgpu::Buffer,
     lines_from: wgpu::Buffer,
     params: wgpu::Buffer,
+    /// `None` if [`Self::took`] is told instead.
     pace: Option<Pace>,
     /// The most new points in a frame, set by how long the last ones took.
     most_points: usize,
@@ -379,11 +380,15 @@ impl Lattice {
             screen,
             lines_from,
             params,
-            pace: Pace::new(device, queue),
+            pace: renderer.pace.as_ref().and_then(|_| Pace::new(device, queue)),
             most_points: FIRST_POINTS,
             last: (0, 1.0),
             frames: 0,
         }
+    }
+
+    pub(super) fn took(&mut self, points: usize, ms: f64) {
+        self.most_points = paced(self.most_points, points, ms);
     }
 }
 
@@ -407,7 +412,7 @@ impl MandelbrotRenderer {
         if let Some(pace) = &mut lattice.pace
             && let Some((ms, points)) = pace.advance(device, encoder)
         {
-            lattice.most_points = paced(lattice.most_points, points, ms);
+            lattice.took(points, ms);
         }
 
         let (scale, [x, y]) = moving.place.motion_from(&lattice.place);

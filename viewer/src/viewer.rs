@@ -77,7 +77,7 @@ pub struct Viewer {
     pub(crate) subframes: usize,
     pub(crate) cpu_frame: CpuFrame,
     /// When the user last zoomed or dragged.
-    moved: Option<Instant>,
+    pub(crate) moved: Option<Instant>,
 }
 
 pub(crate) enum Screen {
@@ -132,7 +132,7 @@ impl Viewer {
     }
 
     /// The view, for user input to move. Ends the flight, whose steering would fight it.
-    fn by_hand(&mut self) -> &mut Mandelbrot {
+    pub(crate) fn by_hand(&mut self) -> &mut Mandelbrot {
         self.flight = None;
         &mut self.mandelbrot
     }
@@ -649,6 +649,11 @@ impl Viewer {
         if refining || done || self.flying() {
             return Some(Duration::ZERO);
         }
+        self.wakes_in()
+    }
+
+    /// When to draw again if nothing else happens: for the reference, or for the exact frame after a movement.
+    pub(crate) fn wakes_in(&self) -> Option<Duration> {
         let moving = self.last_keys.as_ref().is_some_and(|(last, _)| last.moving);
         [self.reference_poll(), self.settles_in().filter(|_| moving)]
             .into_iter()
@@ -667,7 +672,7 @@ impl Viewer {
     /// is wanted.
     pub(crate) fn prepare_frame(&mut self, resources: &mut FractalResources) -> bool {
         let mut keys = self.keys(&self.mandelbrot, true);
-        keys.0.moving = self.settles_in().is_some() && resources.moves() && {
+        keys.0.moving = self.settles_in().is_some() && {
             // Once points are reused, there is no exact frame to time.
             let reusing = self.last_keys.as_ref().is_some_and(|(last, _)| last.moving);
             reusing || resources.renderer.exact_ms() > HEAVY_MS

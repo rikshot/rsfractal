@@ -29,10 +29,12 @@ to zoom in and shift-double-click to zoom out; H hides the panel, which starts
 out hidden on a narrow screen, with a button to bring it back.
 
 A browser forbids its page to wait, so what the window does in place is done a
-piece at a time here: a frame is cut into pieces of some 40 ms each, and the
-benchmark's steps, new references and the CPU's frames are worked out on the
-pool, while the last frame stays on show. The pictures are the window's own. A
-frame the CPU draws is refined only up to about 4K UHD.
+piece at a time here: a frame is cut into pieces, of which the GPU gets some
+40 ms at a time, and the benchmark's steps, new references and the CPU's frames
+are worked out on the pool, while the last frame stays on show. So it does until
+the shaders for a new kind of view are compiled, which happens in the background
+too. The pictures are the window's own. A frame the CPU draws is refined only up
+to about 4K UHD.
 
 The address follows the view: its fragment is a link to it, so a copied
 address opens the same view, drawn at the opening page's own size. A new view's
@@ -369,13 +371,12 @@ to detect.
   and as its route depends on the frame number alone, a thread flies it up to 90
   steps ahead of the window, which so seldom has to wait for one. The web app
   works them out on its worker pool, the flight's with each of its steps.
-- **Moving a heavy view by hand.** If the exact frame takes more than 11 ms, the
-  native viewer reuses points while you zoom or drag
-  (`gpu/src/renderer/lattice.rs`), because each frame shows almost the same ones
-  as the last. They lie on columns and rows that move apart as the view zooms,
-  and new lines are only added in the widest gaps, so the picture is only close
-  to exact. The exact frame follows once the view holds still. The benchmark
-  flight never does this.
+- **Moving a heavy view by hand.** If the exact frame takes more than 11 ms,
+  points are reused while you zoom or drag (`gpu/src/renderer/lattice.rs`),
+  because each frame shows almost the same ones as the last. They lie on columns
+  and rows that move apart as the view zooms, and new lines are only added in the
+  widest gaps, so the picture is only close to exact. The exact frame follows
+  once the view holds still. The benchmark flight never does this.
 - **On the GPU** the orbit and its table are storage buffers as long as the
   budget; a view whose orbit is longer than the adapter can bind is drawn on the
   CPU instead. The loops are compute shaders, whose invocations are not

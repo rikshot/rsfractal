@@ -1,6 +1,4 @@
-use std::collections::HashMap;
-#[cfg(not(target_arch = "wasm32"))]
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError, Weak};
 #[cfg(not(target_arch = "wasm32"))]
 use std::thread::JoinHandle;
@@ -578,7 +576,6 @@ impl Variant {
     }
 
     /// In the order a session is likely to need them.
-    #[cfg(not(target_arch = "wasm32"))]
     fn all() -> impl Iterator<Item = Self> {
         let perturbed = |interior, scale| Loop::Perturbed { interior, scale };
         let [untabled, tabled] = [false, true].map(|tabled| Scale::Fixed { tabled });
@@ -1360,8 +1357,7 @@ struct Pipelines {
     starts_layout: wgpu::BindGroupLayout,
     work_layout: wgpu::BindGroupLayout,
     built: Mutex<HashMap<Variant, wgpu::ComputePipeline>>,
-    /// For [`Self::get_for`].
-    #[cfg(not(target_arch = "wasm32"))]
+    /// Those that [`Self::build_apart`] has begun.
     building: Mutex<HashSet<Variant>>,
     carry_layout: wgpu::BindGroupLayout,
     carry: OnceLock<wgpu::ComputePipeline>,
@@ -1404,7 +1400,6 @@ impl Pipelines {
             carry_layout: layout(&lattice::carry_layout()),
             carry: OnceLock::new(),
             built: Default::default(),
-            #[cfg(not(target_arch = "wasm32"))]
             building: Default::default(),
             count_layout: layout(&[PLANE, WRITABLE]),
             count: OnceLock::new(),
@@ -1443,7 +1438,6 @@ impl Pipelines {
     }
 
     /// A pipeline made for this density, if it is ready. Until then the one for any density, which draws the same.
-    #[cfg(not(target_arch = "wasm32"))]
     fn get_for(self: &Arc<Self>, variant: Variant, density: u32) -> wgpu::ComputePipeline {
         if !variant.striped {
             return self.get(variant);
@@ -1455,17 +1449,40 @@ impl Pipelines {
         if let Some(pipeline) = self.built.lock().expect("nothing panics holding it").get(&own) {
             return pipeline.clone();
         }
-        if self.building.lock().expect("nothing panics holding it").insert(own) {
-            let pipelines = self.clone();
-            std::thread::spawn(move || pipelines.get(own));
-        }
+        self.build_apart(own);
         self.get(variant)
     }
 
-    /// In a browser always the one for any density, as making another would hold up the page.
+    /// Whether [`Self::get`] returns at once. If not, it soon will.
+    fn ready(self: &Arc<Self>, variant: Variant) -> bool {
+        let ready = self
+            .built
+            .lock()
+            .expect("nothing panics holding it")
+            .contains_key(&variant);
+        if !ready {
+            self.build_apart(variant);
+        }
+        ready
+    }
+
+    /// Without holding up the frame.
+    fn build_apart(self: &Arc<Self>, variant: Variant) {
+        if !self.building.lock().expect("nothing panics holding it").insert(variant) {
+            return;
+        }
+        let pipelines = self.clone();
+        #[cfg(not(target_arch = "wasm32"))]
+        std::thread::spawn(move || pipelines.get(variant));
+        #[cfg(target_arch = "wasm32")]
+        wasm_bindgen_futures::spawn_local(async move { pipelines.build_in_background(variant).await });
+    }
+
     #[cfg(target_arch = "wasm32")]
-    fn get_for(&self, variant: Variant, _: u32) -> wgpu::ComputePipeline {
-        self.get(variant)
+    async fn build_in_background(&self, variant: Variant) {
+        let pipeline = crate::background::compute_pipeline(&self.device, || self.build(variant)).await;
+        let mut built = self.built.lock().expect("nothing panics holding it");
+        built.entry(variant).or_insert(pipeline);
     }
 
     /// Builds without the lock, so that precompiling doesn't block a frame.
@@ -1783,8 +1800,7 @@ impl MandelbrotRenderer {
         }
     }
 
-    /// Not in a browser, where pipelines can't leave the thread that made the
-    /// device.
+    /// Builds the pipelines that a frame may need later.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn precompile(&self) -> JoinHandle<()> {
         let pipelines = Arc::clone(&self.pipelines);
@@ -1807,6 +1823,41 @@ impl MandelbrotRenderer {
                 });
             })
             .expect("a thread to build the pipelines on")
+    }
+
+    /// Builds the pipelines that a frame may need later, one at a time, as the page is in use.
+    #[cfg(target_arch = "wasm32")]
+    pub fn precompile(&self) {
+        let pipelines = Arc::downgrade(&self.pipelines);
+        wasm_bindgen_futures::spawn_local(async move {
+            for variant in Variant::all() {
+                let Some(pipelines) = pipelines.upgrade() else {
+                    return;
+                };
+                if pipelines
+                    .building
+                    .lock()
+                    .expect("nothing panics holding it")
+                    .insert(variant)
+                {
+                    pipelines.build_in_background(variant).await;
+                }
+            }
+        });
+    }
+
+    /// Whether the pipelines for a frame are built. If not, they soon are.
+    fn ready(&self, uniforms: &Uniforms, listed: bool) -> bool {
+        let inner = uniforms.inner.as_ref();
+        let inner = inner.is_none_or(|inner| self.ready(&inner.view, listed));
+        let variant = Variant {
+            listed,
+            ..uniforms.variant
+        };
+        // Asks for all of them, even if the first isn't.
+        variant
+            .passes()
+            .fold(inner, |ready, variant| self.pipelines.ready(variant) && ready)
     }
 
     /// How long the last exact frame of a window took, in milliseconds. Zero until one is timed, or if
@@ -2758,13 +2809,14 @@ impl FractalResources {
     pub fn in_pieces(renderer: MandelbrotRenderer, clock: fn() -> f64) -> Self {
         Self {
             pieces: Some(Pieces::new(clock)),
-            ..Self::new(renderer)
+            // A page hears when the GPU is done, and a browser may fail to make timers.
+            ..Self::new(MandelbrotRenderer { pace: None, ..renderer })
         }
     }
 
-    /// Whether [`Frame::moving`] is supported.
-    pub fn moves(&self) -> bool {
-        self.pieces.is_none()
+    /// Whether a frame is half drawn.
+    pub fn begun(&self) -> bool {
+        self.pieces.as_ref().is_some_and(Pieces::begun)
     }
 
     /// Drops an unfinished frame. A subframe may only follow a finished one.
@@ -4506,18 +4558,27 @@ fn twins(@builtin(global_invocation_id) id: vec3u) {
     }
 
     /// Also returns how often it waited for the GPU.
+    /// The frame, and how many pieces it took.
     fn pieced(resources: &mut FractalResources, (device, queue): (&wgpu::Device, &wgpu::Queue)) -> (Vec<u8>, usize) {
         assert!(resources.needs_render, "a frame was put up");
-        let mut waits = 0;
+        let before = resources.renderer.iterations_drawn();
         loop {
             let mut encoder = device.create_command_encoder(&Default::default());
             resources.draw(device, queue, &mut encoder);
             if !resources.needs_render {
-                return (read_back(device, queue, resources.shown().unwrap()), waits);
+                let pieces = resources.renderer.iterations_drawn() - before;
+                return (read_back(device, queue, resources.shown().unwrap()), pieces);
             }
             device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-            waits += 1;
+            std::thread::yield_now();
         }
+    }
+
+    /// Draws once, without waiting for the GPU.
+    fn draw_once(resources: &mut FractalResources, (device, queue): (&wgpu::Device, &wgpu::Queue)) {
+        let mut encoder = device.create_command_encoder(&Default::default());
+        resources.draw(device, queue, &mut encoder);
+        queue.submit(std::iter::once(encoder.finish()));
     }
 
     /// Each piece takes 40 ms on this clock, the target, so its size never
@@ -4557,9 +4618,9 @@ fn twins(@builtin(global_invocation_id) id: vec3u) {
             let mut pieced_up = in_pieces(&device, &queue);
             assert!(pieced_up.renderer.sync(&device, &queue, m));
             pieced_up.put(frame(m, 0));
-            let (plain, waits) = pieced(&mut pieced_up, gpu);
+            let (plain, pieces) = pieced(&mut pieced_up, gpu);
             assert!(plain == m.image(1), "{} {}", m.zoom.x, m.histogram);
-            assert!(waits >= 4, "{waits} pieces");
+            assert!(pieces >= 4, "{pieces} pieces");
 
             let mut refined = vec![];
             for index in 1..4 {
@@ -4579,6 +4640,103 @@ fn twins(@builtin(global_invocation_id) id: vec3u) {
             assert!(pieced(&mut pieced_up, gpu).0 == other.image(1));
             assert_eq!(pieced_up.renderer.iterations_drawn(), iterated);
         }
+    }
+
+    /// A minibrot's budget is so high that a frame takes many pieces, although they are quick.
+    #[test]
+    fn quick_pieces_do_not_wait_for_each_other() {
+        fn quick() -> f64 {
+            static TICKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            0.5 * TICKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) as f64
+        }
+        let (device, queue) = gpu();
+        let mut m = seahorse(0.01, 640, 360, 500);
+        let renderer = MandelbrotRenderer::new(&device, &queue, FRACTAL_FORMAT);
+        let mut resources = FractalResources::in_pieces(renderer, quick);
+        assert!(resources.renderer.sync(&device, &queue, &m));
+        // Learns how fast the GPU is.
+        for _ in 0..3 {
+            m.pan(1.0, 0.0);
+            resources.put(frame(&m, 0));
+            pieced(&mut resources, (&device, &queue));
+        }
+        m.max_iterations = 1 << 19;
+        resources.put(frame(&m, 0));
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let before = resources.renderer.iterations_drawn();
+        draw_once(&mut resources, (&device, &queue));
+        assert_eq!(resources.renderer.iterations_drawn() - before, 4);
+        assert!(resources.needs_render, "a frame of {} pieces", 640 * 360 / (1 << 15));
+        let (drawn, _) = pieced(&mut resources, (&device, &queue));
+        assert!(drawn == m.image(1));
+        // Its subframe is known to be as quick, and isn't cut.
+        resources.put(frame(&m, 1));
+        assert_eq!(pieced(&mut resources, (&device, &queue)).1, 1);
+        assert!(
+            resources.renderer.exact_ms() < 11.0,
+            "{}",
+            resources.renderer.exact_ms()
+        );
+    }
+
+    #[test]
+    fn a_page_moves_like_a_window() {
+        let (device, queue) = gpu();
+        for (zoom, mapping) in [
+            (1e-3, Mapping::Budget),
+            (1e-12, Mapping::Budget),
+            (1e-3, Mapping::Histogram),
+        ] {
+            let (mut window, mut page) = (resources(&device, &queue), in_pieces(&device, &queue));
+            let mut m = seahorse(zoom, 96, 64, 2000);
+            (m.mapping, m.histogram) = (mapping, HistogramMode::Frozen);
+            let still = frame(&m, 0);
+            for resources in [&mut window, &mut page] {
+                assert!(resources.renderer.sync(&device, &queue, &m));
+                resources.put(frame(&m, 0));
+            }
+            assert!(window.drawn(&device, &queue) == pieced(&mut page, (&device, &queue)).0);
+            while !page.renderer.ready(&still.uniforms, true) {
+                std::thread::yield_now();
+            }
+            for step in 0..6 {
+                m.zoom_toward(0.4, 0.6, 0.96);
+                m.update_perturbation_state();
+                for resources in [&mut window, &mut page] {
+                    assert!(resources.renderer.sync(&device, &queue, &m));
+                    resources.put(Frame::moving(&m, ColourParams::of(&m)));
+                }
+                let windows = window.drawn(&device, &queue);
+                assert!(windows == pieced(&mut page, (&device, &queue)).0, "{zoom}, step {step}");
+                assert!(page.renderer.moving_quality().is_some());
+            }
+            for resources in [&mut window, &mut page] {
+                resources.put(frame(&m, 0));
+            }
+            assert!(pieced(&mut page, (&device, &queue)).0 == window.drawn(&device, &queue));
+            assert!(page.renderer.moving_quality().is_none(), "the points are freed");
+        }
+    }
+
+    #[test]
+    fn a_page_keeps_its_picture_until_the_next_ones_pipelines_are_built() {
+        let (device, queue) = gpu();
+        let mut page = in_pieces(&device, &queue);
+        let shallow = seahorse(0.01, 96, 64, 500);
+        assert!(page.renderer.sync(&device, &queue, &shallow));
+        page.put(frame(&shallow, 0));
+        draw_once(&mut page, (&device, &queue));
+        assert!(page.needs_render && !page.begun() && page.renderer.iterations_drawn() == 0);
+        let before = pieced(&mut page, (&device, &queue)).0;
+
+        let deep = seahorse(1e-12, 96, 64, 3000);
+        assert!(page.renderer.sync(&device, &queue, &deep));
+        page.put(frame(&deep, 0));
+        let drawn = page.renderer.iterations_drawn();
+        draw_once(&mut page, (&device, &queue));
+        assert!(page.needs_render && page.renderer.iterations_drawn() == drawn);
+        assert!(read_back(&device, &queue, page.shown().unwrap()) == before);
+        assert!(pieced(&mut page, (&device, &queue)).0 == deep.image(1));
     }
 
     #[test]

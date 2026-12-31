@@ -2,16 +2,28 @@
 //! GPU, and a browser takes the GPU away if one submission runs for seconds.
 //! The result is the same as drawing it whole, to the bit.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, OnceLock};
 
 use super::{Frame, MandelbrotRenderer, Planes, Region};
 
-/// Target time for a piece: short enough to react quickly when the view
-/// changes.
+/// How much work the GPU may have at a time: little enough to react quickly when the view changes.
 const PIECE_MS: f64 = 40.0;
+
+/// The most pieces under way. With only one, the GPU would wait for the next screen refresh after each.
+const UNDER_WAY: usize = 4;
+
+/// The same for frames that reuse points.
+const MOVING_UNDER_WAY: usize = 2;
 
 /// Cap on a piece's pixels × max iterations, in case it is all interior.
 const LARGEST_WORK: f64 = (1u64 << 34) as f64;
+
+/// A subframe needs no cap if its frame took less than this, as it takes as long.
+const SHORT_MS: f64 = 200.0;
+
+/// What a frame takes besides its iteration: the colours, and until the page hears of it.
+const REST_MS: f64 = 3.0;
 
 const LEAST_PIXELS: f64 = 1024.0;
 
@@ -22,11 +34,18 @@ const STRIP: u32 = 16;
 pub(super) struct Pieces {
     /// Returns milliseconds, from any origin.
     clock: fn() -> f64,
-    /// The size to aim for next.
+    /// About what the GPU iterates in [`PIECE_MS`].
     pixels: f64,
     /// `None` before the frame has begun.
     stage: Option<Stage>,
-    sent: Option<Sent>,
+    /// What the GPU hasn't finished, oldest first.
+    sent: VecDeque<Sent>,
+    /// When it finished the last one.
+    free_since: f64,
+    /// Counts the plain frames.
+    frame: u32,
+    /// How long the pieces of this one took so far.
+    taken: f64,
 }
 
 enum Stage {
@@ -40,6 +59,22 @@ struct Sent {
     finished: Arc<OnceLock<f64>>,
     /// Zero if it iterates none.
     pixels: f64,
+    part: Part,
+}
+
+/// What a submission is part of.
+#[derive(Clone, Copy, PartialEq)]
+enum Part {
+    /// The plain frame with this number.
+    Plain {
+        frame: u32,
+        last: bool,
+    },
+    /// A frame that reuses points, with so many new ones.
+    Moving {
+        points: usize,
+    },
+    Other,
 }
 
 #[derive(Clone, Copy)]
@@ -95,62 +130,94 @@ impl Pieces {
             clock,
             pixels: LEAST_PIXELS,
             stage: None,
-            sent: None,
+            sent: VecDeque::new(),
+            free_since: 0.0,
+            frame: 0,
+            taken: 0.0,
         }
     }
 
-    /// The GPU still finishes a piece it already has.
+    /// The GPU still finishes the pieces it already has.
     pub(super) fn restart(&mut self) {
         self.stage = None;
     }
 
-    /// Submits the next piece if the GPU has finished the last one. Returns
-    /// true once the frame is on screen.
+    /// Whether giving up the frame would waste work.
+    pub(super) fn begun(&self) -> bool {
+        self.stage.is_some()
+    }
+
+    /// Submits as many pieces as the GPU has time for. Returns true once the
+    /// frame is on its way to the screen.
     pub(super) fn advance(
         &mut self,
         renderer: &mut MandelbrotRenderer,
         (device, queue): (&wgpu::Device, &wgpu::Queue),
         frame: &Frame,
     ) -> bool {
-        if !self.take_finished() {
+        self.take_finished(renderer);
+        // Reading counts that aren't back yet would wait for them.
+        if renderer.histogram.pending.is_some() && !self.sent.is_empty() {
             return false;
         }
-        // The submission with these counts has finished, so this doesn't wait.
         if renderer.histogram.lags() {
             renderer.histogram.settle(device, queue);
         }
-        let Some(mut stage) = self.stage.take().or_else(|| Self::begin(renderer, device, frame)) else {
+        if self.stage.is_none()
+            && let Some(shown) = self.show_moving(renderer, (device, queue), frame)
+        {
+            return shown;
+        }
+        // Until its pipelines are built, the last frame stays on screen.
+        if !renderer.ready(&frame.uniforms, false) {
+            return false;
+        }
+        let Some(mut stage) = self.stage.take().or_else(|| self.begin(renderer, device, frame)) else {
             return true;
         };
         let iterated = matches!(stage, Stage::Iterate(_));
-        if let Stage::Iterate(cut) = &mut stage {
+        while let Stage::Iterate(cut) = &mut stage {
             let Some(planes) = Self::planes(renderer, frame) else {
                 return true;
             };
-            let most = LARGEST_WORK / frame.uniforms.max_iterations().max(1) as f64;
-            if let Some(region) = cut.next(self.pixels.min(most).max(LEAST_PIXELS)) {
-                let mut encoder = device.create_command_encoder(&Default::default());
-                renderer.iterate(queue, &mut encoder, planes, &frame.uniforms, Some(region), None);
-                if cut.done()
-                    && frame.index == 0
-                    && let Some(anchor) = &mut renderer.anchor
-                {
-                    anchor.escapes = Some(frame.uniforms.clone());
-                }
-                // With no histogram to count, the last piece also finishes the
-                // frame.
-                let last = cut.done() && renderer.uncounted(frame).is_none();
-                if last {
-                    renderer.finish(device, queue, &mut encoder, frame, None);
-                }
-                queue.submit(std::iter::once(encoder.finish()));
-                queue.on_submitted_work_done(self.note(region.width as f64 * region.height as f64));
-                if !last {
-                    self.stage = Some(stage);
-                }
-                return last;
+            let spare = self.pixels - self.sent.iter().map(|sent| sent.pixels).sum::<f64>();
+            let busy = self.sent.len() >= UNDER_WAY || (!self.sent.is_empty() && spare < 0.25 * self.pixels);
+            if busy && !cut.done() {
+                self.stage = Some(stage);
+                return false;
             }
-            stage = Stage::Count;
+            let most = self.most_pixels(renderer, frame);
+            let Some(region) = cut.next(spare.min(most).max(LEAST_PIXELS)) else {
+                stage = Stage::Count;
+                break;
+            };
+            let mut encoder = device.create_command_encoder(&Default::default());
+            renderer.iterate(queue, &mut encoder, planes, &frame.uniforms, Some(region), None);
+            let done = cut.done();
+            if done
+                && frame.index == 0
+                && let Some(anchor) = &mut renderer.anchor
+            {
+                anchor.escapes = Some(frame.uniforms.clone());
+            }
+            // With no histogram to count, the last piece also finishes the
+            // frame.
+            let last = done && renderer.uncounted(frame).is_none();
+            if last {
+                renderer.finish(device, queue, &mut encoder, frame, None);
+            }
+            queue.submit(std::iter::once(encoder.finish()));
+            let part = match frame.index {
+                0 => Part::Plain {
+                    frame: self.frame,
+                    last: done,
+                },
+                _ => Part::Other,
+            };
+            queue.on_submitted_work_done(self.note(region.width as f64 * region.height as f64, part));
+            if last {
+                return true;
+            }
         }
         if matches!(stage, Stage::Count)
             && let Some(mode) = renderer.uncounted(frame)
@@ -164,9 +231,14 @@ impl Pieces {
                     renderer.finish(device, queue, &mut encoder, frame, None);
                 }
                 let planes = &renderer.anchor.as_ref().expect("counted above").planes;
-                renderer
-                    .histogram
-                    .send(device, queue, encoder, planes, (mode, !follows), self.note(0.0));
+                renderer.histogram.send(
+                    device,
+                    queue,
+                    encoder,
+                    planes,
+                    (mode, !follows),
+                    self.note(0.0, Part::Other),
+                );
                 if !follows {
                     self.stage = Some(Stage::Colour);
                 }
@@ -176,18 +248,49 @@ impl Pieces {
         let mut encoder = device.create_command_encoder(&Default::default());
         renderer.finish(device, queue, &mut encoder, frame, None);
         queue.submit(std::iter::once(encoder.finish()));
-        queue.on_submitted_work_done(self.note(0.0));
+        queue.on_submitted_work_done(self.note(0.0, Part::Other));
         true
     }
 
+    /// Draws a frame that reuses points. It is paced to be short, so it isn't
+    /// cut. `None` if it has to be drawn like others.
+    fn show_moving(
+        &mut self,
+        renderer: &mut MandelbrotRenderer,
+        (device, queue): (&wgpu::Device, &wgpu::Queue),
+        frame: &Frame,
+    ) -> Option<bool> {
+        let reuses = frame.moving.is_some()
+            && frame
+                .colour
+                .histogram
+                .is_none_or(|mode| renderer.histogram.keeps(device, queue, mode))
+            && renderer.ready(&frame.uniforms, true);
+        if !reuses {
+            return None;
+        }
+        if self.sent.len() >= MOVING_UNDER_WAY {
+            return Some(false);
+        }
+        let mut encoder = device.create_command_encoder(&Default::default());
+        renderer.show(device, queue, &mut encoder, frame, None);
+        queue.submit(std::iter::once(encoder.finish()));
+        let (points, _) = renderer.moving_quality().expect("just drawn");
+        queue.on_submitted_work_done(self.note(0.0, Part::Moving { points }));
+        Some(true)
+    }
+
     /// `None` for a subframe that can't be drawn.
-    fn begin(renderer: &mut MandelbrotRenderer, device: &wgpu::Device, frame: &Frame) -> Option<Stage> {
+    fn begin(&mut self, renderer: &mut MandelbrotRenderer, device: &wgpu::Device, frame: &Frame) -> Option<Stage> {
+        renderer.lattice = None;
         if frame.index > 0 {
             if !renderer.prepare_refinement(device, &frame.uniforms) {
                 return None;
             }
         } else if renderer.fit_anchor(device, frame) {
             return Some(Stage::Count);
+        } else {
+            (self.frame, self.taken) = (self.frame.wrapping_add(1), 0.0);
         }
         Some(Stage::Iterate(Cut::new(frame.size)))
     }
@@ -199,52 +302,81 @@ impl Pieces {
         }
     }
 
+    /// The most pixels in a piece.
+    fn most_pixels(&self, renderer: &MandelbrotRenderer, frame: &Frame) -> f64 {
+        let plain = |sent: &Sent| matches!(sent.part, Part::Plain { .. });
+        let timed = frame.index > 0 && !self.sent.iter().any(plain);
+        if timed && renderer.exact_ms < SHORT_MS {
+            return f64::INFINITY;
+        }
+        LARGEST_WORK / frame.uniforms.max_iterations().max(1) as f64
+    }
+
     /// Returns a callback for when the GPU has finished the submission.
-    fn note(&mut self, pixels: f64) -> impl FnOnce() + Send + use<> {
+    fn note(&mut self, pixels: f64, part: Part) -> impl FnOnce() + Send + use<> {
         let finished = Arc::new(OnceLock::new());
         let (clock, done) = (self.clock, Arc::clone(&finished));
-        self.sent = Some(Sent {
+        self.sent.push_back(Sent {
             at: clock(),
             finished,
             pixels,
+            part,
         });
         move || {
             let _ = done.set(clock());
         }
     }
 
-    /// Returns false while the GPU is busy.
-    fn take_finished(&mut self) -> bool {
-        let Some(Sent { at, finished, pixels }) = &self.sent else {
-            return true;
-        };
-        let Some(&then) = finished.get() else {
-            return false;
-        };
-        if *pixels > 0.0 {
-            self.pixels = resized(self.pixels, *pixels, then - at);
+    /// Learns from what the GPU has finished how fast it is.
+    fn take_finished(&mut self, renderer: &mut MandelbrotRenderer) {
+        let (mut pixels, mut ms) = (0.0, 0.0);
+        while let Some(&then) = self.sent.front().and_then(|sent| sent.finished.get()) {
+            let sent = self.sent.pop_front().expect("just seen");
+            // It may have waited for the ones before it.
+            let took = then - sent.at.max(self.free_since);
+            self.free_since = then;
+            if sent.pixels > 0.0 {
+                (pixels, ms) = (pixels + sent.pixels, ms + took);
+            }
+            match sent.part {
+                Part::Plain { frame, last } if frame == self.frame => {
+                    self.taken += took;
+                    if last {
+                        renderer.exact_ms = (self.taken - REST_MS).max(0.0);
+                    }
+                }
+                Part::Moving { points } => {
+                    if let Some(lattice) = &mut renderer.lattice {
+                        lattice.took(points, took - REST_MS);
+                    }
+                }
+                _ => {}
+            }
         }
-        self.sent = None;
-        true
+        if pixels > 0.0 {
+            self.pixels = resized(self.pixels, pixels, ms);
+        }
     }
 }
 
-/// The next piece's size, after one of `pixels` pixels (meant to be `asked`)
-/// took `ms`.
+/// How many pixels to give the GPU at a time, after `pixels` (meant to be
+/// `asked`) took `ms`.
 fn resized(asked: f64, pixels: f64, ms: f64) -> f64 {
+    let in_time = pixels / ms.max(0.1) * PIECE_MS;
     // A sliver at the end of a row or frame is mostly overhead, so it only
-    // counts if it was slow.
-    if pixels < 0.5 * asked && ms <= PIECE_MS {
+    // counts against the size if it was slow.
+    if in_time < asked && pixels < 0.5 * asked && ms <= PIECE_MS {
         return asked;
     }
     // Grow at most fourfold, since the next piece may be much slower.
-    let in_time = pixels / ms.max(0.1) * PIECE_MS;
-    in_time.min(4.0 * pixels).max(LEAST_PIXELS)
+    in_time.min(4.0 * asked).max(LEAST_PIXELS)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ColourParams;
+    use crate::testing::{gpu, resources, seahorse};
 
     #[test]
     fn a_piece_is_sized_by_the_last_ones_time() {
@@ -257,6 +389,36 @@ mod tests {
             assert_eq!(resized(LEAST_PIXELS, sliver, 10.0 * PIECE_MS), LEAST_PIXELS);
         }
         assert_eq!(resized(1e5, 4096.0, 2.0 * PIECE_MS), 2048.0);
+        // Many pieces are capped at much less than the GPU has time for.
+        assert_eq!(resized(1e5, 1e4, 1.0), 4e5);
+    }
+
+    /// Moving frames are short, but a slow GPU must not get more and more of them.
+    #[test]
+    fn a_page_leaves_moving_frames_out_that_the_gpu_has_no_time_for() {
+        let (device, queue) = gpu();
+        let mut resources = resources(&device, &queue);
+        let mut m = seahorse(1e-3, 96, 64, 2000);
+        assert!(resources.renderer.sync(&device, &queue, &m));
+        resources.put(Frame::of(&m, ColourParams::of(&m), 0));
+        resources.drawn(&device, &queue);
+        let mut pieces = Pieces::new(|| 0.0);
+        let mut next = |pieces: &mut Pieces| {
+            m.zoom_toward(0.4, 0.6, 0.96);
+            let frame = Frame::moving(&m, ColourParams::of(&m));
+            while !resources.renderer.ready(&frame.uniforms, true) {
+                std::thread::yield_now();
+            }
+            pieces.advance(&mut resources.renderer, (&device, &queue), &frame)
+        };
+        let first = pieces.note(0.0, Part::Other);
+        assert!(next(&mut pieces));
+        let second = pieces.note(0.0, Part::Other);
+        assert!(!next(&mut pieces));
+        first();
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        assert!(next(&mut pieces), "only one is left");
+        second();
     }
 
     #[test]

@@ -122,6 +122,7 @@ struct App {
     context: egui::Context,
     standing: Vec<String>,
     notice: Option<String>,
+    precompiling: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -153,6 +154,7 @@ impl App {
             context: context.egui_ctx.clone(),
             standing,
             notice: None,
+            precompiling: false,
         };
         app.follow_link();
         if let Some(state) = gpu {
@@ -233,6 +235,11 @@ impl eframe::App for App {
             Some(state) => {
                 let mut renderer = state.renderer.write();
                 let resources = paint::resources(&mut renderer);
+                // Once the first frame has what it needs.
+                if !self.precompiling && resources.shown().is_some() && !resources.needs_render {
+                    self.precompiling = true;
+                    resources.renderer.precompile();
+                }
                 self.page.prepare(Canvas::Gpu(&state.device, &state.queue, resources))
             }
             None => self.page.prepare(Canvas::Texture(ui.ctx())),

@@ -26,3 +26,6 @@ wgpu = { workspace = true, default-features = true }
 # Only the browser's WebGPU backend.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wgpu = { workspace = true, features = ["std", "wgsl", "webgpu"] }
+js-sys = "*"
+wasm-bindgen = "*"
+wasm-bindgen-futures = "*"

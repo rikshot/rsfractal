@@ -76,7 +76,7 @@ impl Page {
             // Finish a frame even if the view has moved, or a drag would show nothing.
             // A subframe isn't worth it.
             let moved = || !viewer.escapes_shown(&viewer.keys(&viewer.mandelbrot, true).0);
-            if drawing && !left && !(viewer.subframes > 1 && moved()) {
+            if drawing && resources.begun() && !left && !(viewer.subframes > 1 && moved()) {
                 return Some(Duration::ZERO);
             }
             viewer.update_reference_deferred();
@@ -101,9 +101,7 @@ impl Page {
 
     fn poll(&self) -> Option<Duration> {
         let working = self.step.is_some() || self.render.is_some();
-        working
-            .then_some(Duration::ZERO)
-            .or_else(|| self.viewer.reference_poll())
+        working.then_some(Duration::ZERO).or_else(|| self.viewer.wakes_in())
     }
 
     fn abandon(&self) {
@@ -293,6 +291,43 @@ mod tests {
                 assert!(shown == wanted(&page), "{what} at {zoom}, by the GPU: {by_gpu}");
             }
         }
+    }
+
+    /// As in the window, and with nothing else to wake the page.
+    #[test]
+    fn a_heavy_view_moved_by_hand_reuses_points_until_it_holds_still() {
+        let mut page = page(1e-3, true);
+        page.viewer.mandelbrot.antialiasing = false;
+        let mut screen = Browser::new(gpu());
+        screen.rest(&mut page);
+        let reuses = |screen: &Browser| screen.resources.renderer.moving_quality().is_some();
+        for (exact_ms, heavy) in [(1.0, false), (100.0, true)] {
+            let start = Instant::now();
+            loop {
+                screen.resources.renderer.set_exact_ms(exact_ms);
+                page.viewer.by_hand().zoom_toward(0.5, 0.5, 0.99);
+                page.viewer.moved = Some(web_time::Instant::now());
+                screen.frame(&mut page);
+                // The pipelines are built meanwhile.
+                if reuses(&screen) || start.elapsed() > Duration::from_secs(if heavy { 20 } else { 1 }) {
+                    break;
+                }
+            }
+            assert_eq!(reuses(&screen), heavy);
+        }
+        let start = Instant::now();
+        while reuses(&screen) {
+            page.viewer.tick(web_time::Instant::now());
+            let canvas = Canvas::Gpu(&screen.device, &screen.queue, &mut screen.resources);
+            let wait = page.prepare(canvas).expect("the exact frame is still to come");
+            std::thread::sleep(wait);
+            let mut encoder = screen.device.create_command_encoder(&Default::default());
+            screen.resources.draw(&screen.device, &screen.queue, &mut encoder);
+            screen.queue.submit(std::iter::once(encoder.finish()));
+            screen.device.poll(wgpu::PollType::Poll).unwrap();
+            assert!(start.elapsed() < Duration::from_secs(5), "never exact");
+        }
+        assert!(screen.rest(&mut page) == wanted(&page));
     }
 
     #[test]
