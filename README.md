@@ -116,14 +116,11 @@ or off, or a new stripe density or memory, changes what the loops carry, and
 iterates it. The pipelines are built in the background while the window opens,
 so that turning either on, or zooming in to where perturbation takes over, does
 not stall a frame while one compiles.
-The window and the page draw one dot of the image for each point of the screen,
-which on a Retina screen is a quarter of its pixels, and scale it up. The panel
-is drawn at full resolution.
-Debug Dump writes the view's `state.json` and its CPU and GPU renders to a new
-`debug_dump_<ms>/` in the working directory. Benchmark Zoom flies the
-benchmark: an endless zoom that steers itself toward the most finely
-structured part of the view, on a view of its own that the window follows, so
-its route depends on the frame number alone.
+While a view moves, the window and the page draw one dot of the image for each
+point of the screen, which on a Retina screen is a quarter of its pixels, and
+scale it up: in motion, more would hardly show. Once it has been still for an
+eighth of a second, every pixel is drawn, and refined. If the CPU draws, it stays
+with the points. The panel is always drawn at full resolution.
 
 ### Headless modes
 

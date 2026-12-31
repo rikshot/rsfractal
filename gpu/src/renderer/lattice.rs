@@ -16,6 +16,7 @@ use super::{
     uniform, uniform_size,
 };
 use crate::timer::GpuTimer;
+use crate::timer::Timed;
 
 /// For the iteration alone. A 60 Hz frame is 16.7 ms.
 const BUDGET_MS: f64 = 10.0;
@@ -450,7 +451,7 @@ impl MandelbrotRenderer {
         lattice.planes.swap(0, 1);
         lattice.carries.swap(0, 1);
         let mut pace = self.pace.take();
-        let writes = pace.as_mut().and_then(|pace| pace.times(Some(points)));
+        let writes = pace.as_mut().and_then(|pace| pace.times(Timed::Points(points)));
         self.iterate(
             queue,
             encoder,

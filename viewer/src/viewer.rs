@@ -64,6 +64,8 @@ pub struct Viewer {
     pub show_ui: bool,
     pub(crate) flight: Option<Flight>,
     rotation_unsettled: bool,
+    /// The fractal's size in egui points, and the screen's pixels per point.
+    pub(crate) canvas: Option<(egui::Vec2, f32)>,
     pub(crate) screen: Screen,
     /// The view was replaced, so [`crate::Page`] should cancel its work in progress.
     pub(crate) left: bool,
@@ -105,6 +107,7 @@ impl Default for Viewer {
             show_ui: true,
             flight: None,
             rotation_unsettled: false,
+            canvas: None,
             screen: Screen::Gpu,
             left: false,
             spawn: work::thread,
@@ -122,6 +125,7 @@ impl Viewer {
     pub fn start_flight(&mut self) {
         self.reset_view();
         self.flight = Some(Flight::new());
+        self.choose_resolution(self.gpu_rendering);
     }
 
     pub fn flying(&self) -> bool {
@@ -522,9 +526,10 @@ impl Viewer {
 
         let (rect, response) = ui.allocate_exact_size(available, egui::Sense::click_and_drag());
 
-        // A pixel per egui point: on a denser screen, more would hardly show.
-        let (width, height) = (available.x as usize, available.y as usize);
-        self.mandelbrot.set_resolution(width.max(1), height.max(1));
+        self.canvas = Some((available, ui.ctx().pixels_per_point()));
+        // Input is in points.
+        self.mandelbrot
+            .set_resolution((available.x as usize).max(1), (available.y as usize).max(1));
         let zoom_at = |mandelbrot: &mut Mandelbrot, at: egui::Pos2, factor: f64| {
             let at = (at - rect.min) / rect.size();
             mandelbrot.zoom_toward(at.x as f64, at.y as f64, factor);
@@ -609,6 +614,17 @@ impl Viewer {
         }
     }
 
+    /// Draws every pixel of the screen once the view is at rest, but one per egui point while it moves, where more would
+    /// hardly show, or if the CPU draws.
+    pub(crate) fn choose_resolution(&mut self, by_gpu: bool) {
+        let Some((points, dense)) = self.canvas else { return };
+        let rests = self.flight.is_none() && !self.rotation_unsettled && self.settles_in().is_none();
+        // Below one, the page is zoomed out.
+        let scale = if by_gpu && rests { dense } else { dense.min(1.0) };
+        let [width, height] = [points.x, points.y].map(|side| ((side * scale) as usize).max(1));
+        self.mandelbrot.set_resolution(width, height);
+    }
+
     /// Call after egui has applied the frame's input. Returns how long until the
     /// next frame is due, if one is.
     pub fn prepare_fractal(
@@ -617,11 +633,13 @@ impl Viewer {
         queue: &wgpu::Queue,
         resources: &mut FractalResources,
     ) -> Option<Duration> {
+        self.choose_resolution(self.gpu_rendering);
         let done = self.update_reference();
         // The CPU also draws views whose reference is too big for the GPU to bind.
         let refining = if self.gpu_rendering && resources.renderer.sync(device, queue, &self.mandelbrot) {
             self.prepare_frame(resources)
         } else {
+            self.choose_resolution(false);
             let keys = self.keys(&self.mandelbrot, false);
             if let Some(samples) = self.due(&keys) {
                 self.cpu_frame
@@ -644,11 +662,7 @@ impl Viewer {
             return Some(Duration::ZERO);
         }
         let coming = self.reference_work.is_some().then_some(REFERENCE_POLL);
-        let moving = self.last_keys.as_ref().is_some_and(|(last, _)| last.moving);
-        [coming, self.settles_in().filter(|_| moving)]
-            .into_iter()
-            .flatten()
-            .min()
+        [coming, self.settles_in()].into_iter().flatten().min()
     }
 
     /// `None` if the user isn't moving the view.
@@ -665,7 +679,7 @@ impl Viewer {
         keys.0.moving = self.settles_in().is_some() && {
             // Once points are reused, there is no exact frame to time.
             let reusing = self.last_keys.as_ref().is_some_and(|(last, _)| last.moving);
-            reusing || resources.renderer.exact_ms() > HEAVY_MS
+            reusing || resources.renderer.exact_ms(keys.0.size) > HEAVY_MS
         };
         let drawn = !resources.needs_render;
         let samples = match self.due(&keys) {
@@ -725,10 +739,11 @@ impl Viewer {
     }
 
     /// Not while a new reference is coming: subframes must not be averaged across a
-    /// change.
+    /// change. Nor before the view is at rest, which changes the resolution.
     pub(crate) fn wants_subframe(&self) -> bool {
         self.mandelbrot.antialiasing
             && self.flight.is_none()
+            && self.settles_in().is_none()
             && self.reference_work.is_none()
             && !self.last_keys.as_ref().is_some_and(|(last, _)| last.moving)
             && self.subframes < self.mandelbrot.samples
@@ -1541,17 +1556,17 @@ mod tests {
         let mut window = Window::new(gpu());
         let reuses = |window: &Window| window.resources.renderer.moving_points().is_some();
         viewer.start_flight();
-        window.resources.renderer.set_exact_ms(100.0);
+        window.resources.renderer.set_exact_ms(100.0, (64, 48));
         window.frame(&mut viewer);
         assert!(!reuses(&window));
 
         viewer.by_hand().zoom_toward(0.5, 0.5, 0.9);
         viewer.moved = Some(Instant::now());
-        window.resources.renderer.set_exact_ms(1.0);
+        window.resources.renderer.set_exact_ms(1.0, (64, 48));
         window.frame(&mut viewer);
         assert!(!reuses(&window));
 
-        window.resources.renderer.set_exact_ms(100.0);
+        window.resources.renderer.set_exact_ms(100.0, (64, 48));
         viewer.by_hand().zoom_toward(0.5, 0.5, 0.9);
         viewer.moved = Some(Instant::now());
         let (_, next) = window.frame(&mut viewer);
@@ -1560,6 +1575,73 @@ mod tests {
         let (shown, next) = window.frame(&mut viewer);
         assert!(!reuses(&window) && next.is_none());
         assert!(shown == viewer.mandelbrot.image(1));
+    }
+
+    #[test]
+    fn every_pixel_is_drawn_once_the_view_rests() {
+        let mut viewer = Viewer::default();
+        viewer.mandelbrot.samples = 2;
+        viewer.canvas = Some((egui::vec2(32.0, 24.0), 2.0));
+        let mut window = Window::new(gpu());
+        let mut drawn = |viewer: &mut Viewer| {
+            let next = window.prepare(viewer);
+            window.resources.drawn(&window.device, &window.queue);
+            (viewer.mandelbrot.width, viewer.mandelbrot.height, next)
+        };
+        let rest = (64, 48, Some(Duration::ZERO));
+        assert_eq!(drawn(&mut viewer), rest, "a subframe is next");
+
+        viewer.moved = Some(Instant::now());
+        let (width, height, next) = drawn(&mut viewer);
+        assert_eq!((width, height), (32, 24));
+        assert!(next.is_some_and(|next| !next.is_zero() && next <= SETTLED), "{next:?}");
+        viewer.moved = Instant::now().checked_sub(SETTLED);
+        assert_eq!(drawn(&mut viewer), rest);
+
+        viewer.rotation_unsettled = true;
+        assert_eq!(drawn(&mut viewer).0, 32);
+        viewer.rotation_unsettled = false;
+        viewer.gpu_rendering = false;
+        assert_eq!(drawn(&mut viewer).0, 32, "the CPU would take too long");
+        viewer.gpu_rendering = true;
+        viewer.start_flight();
+        assert_eq!(viewer.mandelbrot.width, 32, "the steps ahead are for this size");
+        assert_eq!(drawn(&mut viewer).0, 32);
+        viewer.flight = None;
+        assert_eq!(drawn(&mut viewer).0, 64);
+
+        viewer.canvas = Some((egui::vec2(32.0, 24.0), 0.5));
+        assert_eq!(drawn(&mut viewer).0, 16, "a page zoomed out");
+    }
+
+    #[test]
+    fn a_view_too_slow_at_rest_can_still_move_exactly() {
+        let mut viewer = Viewer::default();
+        viewer.mandelbrot.antialiasing = false;
+        viewer.canvas = Some((egui::vec2(32.0, 24.0), 2.0));
+        let mut window = Window::new(gpu());
+        window.frame(&mut viewer);
+        for (ms, reuses) in [(1.5, false), (6.0, true)] {
+            window.resources.renderer.set_exact_ms(ms * HEAVY_MS, (64, 48));
+            viewer.by_hand().zoom_toward(0.5, 0.5, 0.9);
+            viewer.moved = Some(Instant::now());
+            window.frame(&mut viewer);
+            assert_eq!(window.resources.renderer.moving_points().is_some(), reuses, "{ms}");
+        }
+    }
+
+    #[test]
+    fn a_view_the_gpu_cannot_bind_is_drawn_in_points() {
+        let mut viewer = Viewer {
+            mandelbrot: unbindable(1e-9, 32, 24),
+            canvas: Some((egui::vec2(32.0, 24.0), 2.0)),
+            ..Default::default()
+        };
+        let mut window = Window::new(small_gpu());
+        for _ in 0..3 {
+            window.prepare(&mut viewer);
+            assert_eq!(viewer.cpu_frame.pixels.len(), 32 * 24 * 4);
+        }
     }
 
     #[test]

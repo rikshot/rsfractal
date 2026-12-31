@@ -105,10 +105,19 @@ pub(crate) struct Pace {
     next: usize,
 }
 
+/// What is timed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Timed {
+    /// All of a frame of this size.
+    Frame((u32, u32)),
+    /// So many points of one that reuses the rest.
+    Points(usize),
+}
+
 struct Slot {
     timer: GpuTimer,
     stage: Stage,
-    points: Option<usize>,
+    what: Timed,
     mapped: Arc<AtomicBool>,
 }
 
@@ -127,7 +136,7 @@ impl Pace {
             Some(Slot {
                 timer: GpuTimer::new(device, queue)?,
                 stage: Stage::Idle,
-                points: None,
+                what: Timed::Points(0),
                 mapped: Arc::default(),
             })
         };
@@ -137,12 +146,8 @@ impl Pace {
         })
     }
 
-    /// Call once per frame, before [`Self::times`]. Returns new results in milliseconds, with the points they were for.
-    pub(crate) fn advance(
-        &mut self,
-        device: &wgpu::Device,
-        encoder: &mut wgpu::CommandEncoder,
-    ) -> Vec<(f64, Option<usize>)> {
+    /// Call once per frame, before [`Self::times`]. Returns new results in milliseconds.
+    pub(crate) fn advance(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder) -> Vec<(f64, Timed)> {
         let _ = device.poll(wgpu::PollType::Poll);
         let mut results = Vec::new();
         for slot in &mut self.slots {
@@ -162,7 +167,7 @@ impl Pace {
                 }
                 Stage::Mapping if slot.mapped.swap(false, Ordering::Acquire) => {
                     if let Ok(ticks) = slot.timer.readback.slice(..).get_mapped_range() {
-                        results.push((slot.timer.elapsed(&ticks).as_secs_f64() * 1e3, slot.points));
+                        results.push((slot.timer.elapsed(&ticks).as_secs_f64() * 1e3, slot.what));
                     }
                     slot.timer.readback.unmap();
                     Stage::Idle
@@ -173,15 +178,15 @@ impl Pace {
         results
     }
 
-    /// Times a frame's iteration, of only these `points` if it reuses the rest. `None` if the GPU is far behind.
-    pub(crate) fn times(&mut self, points: Option<usize>) -> Option<wgpu::ComputePassTimestampWrites<'_>> {
+    /// Times a frame's iteration. `None` if the GPU is far behind.
+    pub(crate) fn times(&mut self, what: Timed) -> Option<wgpu::ComputePassTimestampWrites<'_>> {
         let next = (self.next + 1) % self.slots.len();
         let slot = &mut self.slots[self.next];
         if slot.stage != Stage::Idle {
             return None;
         }
         self.next = next;
-        (slot.stage, slot.points) = (Stage::Timed, points);
+        (slot.stage, slot.what) = (Stage::Timed, what);
         Some(wgpu::ComputePassTimestampWrites {
             end_of_pass_write_index: Some(1),
             ..slot.timer.begins()

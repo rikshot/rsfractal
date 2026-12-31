@@ -53,6 +53,7 @@ pub(super) struct Pieces {
 
 /// What decides how long a frame takes.
 struct View {
+    size: (u32, u32),
     place: Place,
     max_iterations: u32,
     shaded: bool,
@@ -62,6 +63,7 @@ struct View {
 impl View {
     fn of(frame: &Frame) -> Self {
         Self {
+            size: frame.size,
             place: frame.place.clone(),
             max_iterations: frame.uniforms.max_iterations(),
             shaded: frame.uniforms.variant.shaded,
@@ -369,7 +371,7 @@ impl Pieces {
                     }
                     self.taken += took;
                     if let Some(view) = ends {
-                        renderer.exact_ms = (self.taken - REST_MS).max(0.0);
+                        renderer.exact_took((self.taken - REST_MS).max(0.0), view.size);
                         self.timed = Some((view, self.taken.max(1.0)));
                     }
                 }

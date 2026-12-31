@@ -63,6 +63,8 @@ impl Page {
             self.viewer.advance_flight(false);
         }
         let viewer = &mut self.viewer;
+        let by_gpu = viewer.gpu_rendering && matches!(canvas, Canvas::Gpu(..));
+        viewer.choose_resolution(by_gpu);
         if let (true, Canvas::Gpu(device, queue, resources)) = (viewer.gpu_rendering, &mut canvas) {
             // Finish a frame even if the view has moved, or a drag would show nothing.
             // A subframe isn't worth it.
@@ -86,6 +88,7 @@ impl Page {
             work::stop(&viewer.reference_work);
             viewer.reference_work = None;
         }
+        self.viewer.choose_resolution(false);
         self.render_ahead();
         self.poll(done)
     }
@@ -274,7 +277,7 @@ mod tests {
         for (exact_ms, heavy) in [(1.0, false), (100.0, true)] {
             let start = Instant::now();
             loop {
-                screen.resources.renderer.set_exact_ms(exact_ms);
+                screen.resources.renderer.set_exact_ms(exact_ms, (64, 48));
                 page.viewer.by_hand().zoom_toward(0.5, 0.5, 0.99);
                 page.viewer.moved = Some(web_time::Instant::now());
                 screen.frame(&mut page);
@@ -292,6 +295,23 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(5), "never exact");
         }
         assert!(screen.rest(&mut page) == wanted(&page));
+    }
+
+    #[test]
+    fn a_page_comes_to_rest_with_every_pixel_drawn() {
+        let mut page = page(1e-3, true);
+        page.viewer.canvas = Some((egui::vec2(32.0, 24.0), 2.0));
+        let mut screen = Browser::new(gpu());
+        let size = |page: &Page| (page.viewer.mandelbrot.width, page.viewer.mandelbrot.height);
+        for _ in 0..2 {
+            page.viewer.by_hand().zoom_toward(0.5, 0.5, 0.9);
+            page.viewer.moved = Some(web_time::Instant::now());
+            screen.frame(&mut page);
+            assert_eq!(size(&page), (32, 24));
+            let shown = screen.rest(&mut page);
+            assert_eq!((size(&page), shown.len()), ((64, 48), 64 * 48 * 4));
+            assert!(shown == wanted(&page));
+        }
     }
 
     #[test]

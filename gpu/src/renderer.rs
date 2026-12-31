@@ -19,7 +19,7 @@ use rsfractal_mandelbrot::shader;
 use rsfractal_mandelbrot::srgb::{srgb_decode_table, srgb_encode_table};
 use rsfractal_mandelbrot::stripes::{STRIPE_RUNS, StripeTable};
 
-use crate::timer::{GpuTimer, Pace};
+use crate::timer::{GpuTimer, Pace, Timed};
 
 mod lattice;
 mod pieces;
@@ -950,6 +950,10 @@ fn most_workgroups(gpu: &str) -> u32 {
     }
 }
 
+fn area((width, height): (u32, u32)) -> f64 {
+    width as f64 * height as f64
+}
+
 fn uniform<T>() -> wgpu::BindingType {
     wgpu::BindingType::Buffer {
         ty: wgpu::BufferBindingType::Uniform,
@@ -1073,6 +1077,7 @@ pub struct MandelbrotRenderer {
     lattice: Option<Lattice>,
     /// Times the frames of a window.
     pace: Option<Pace>,
+    /// How long the last exact frame of a window took, in milliseconds a pixel.
     exact_ms: f64,
     perturbation: Option<PerturbationBuffers>,
     /// Draws the inner view of a view beside a minibrot.
@@ -1836,15 +1841,20 @@ impl MandelbrotRenderer {
         frame.colour.histogram.is_none_or(kept).then_some(kind)
     }
 
-    /// How long the last exact frame of a window took, in milliseconds. Zero until one is timed, or if
-    /// the device can't tell.
-    pub fn exact_ms(&self) -> f64 {
-        self.exact_ms
+    /// How long an exact frame of this size takes, in milliseconds, if it is like the last one timed. Zero until then, or
+    /// if the device can't tell.
+    pub fn exact_ms(&self, size: (u32, u32)) -> f64 {
+        self.exact_ms * area(size)
+    }
+
+    fn exact_took(&mut self, ms: f64, size: (u32, u32)) {
+        self.exact_ms = ms / area(size);
     }
 
     #[cfg(any(test, feature = "testing"))]
-    pub fn set_exact_ms(&mut self, ms: f64) {
-        (self.exact_ms, self.pace) = (ms, None);
+    pub fn set_exact_ms(&mut self, ms: f64, size: (u32, u32)) {
+        self.exact_took(ms, size);
+        self.pace = None;
     }
 
     /// The points that a moving frame iterated.
@@ -2309,7 +2319,7 @@ impl MandelbrotRenderer {
         // The planes stay borrowed while the pass is recorded, so the clock is taken out.
         let mut pace = self.pace.take_if(|_| lag && timer.is_none());
         let begins = match &mut pace {
-            Some(pace) => pace.times(None),
+            Some(pace) => pace.times(Timed::Frame(planes.size())),
             None => timer.map(GpuTimer::begins),
         };
         match colour
@@ -2484,11 +2494,11 @@ impl MandelbrotRenderer {
             self.histogram.settle(device, queue);
         }
         let results = self.pace.as_mut().map(|pace| pace.advance(device, encoder));
-        for (ms, points) in results.into_iter().flatten() {
-            match (points, &mut self.lattice) {
-                (None, _) => self.exact_ms = ms,
-                (Some(points), Some(lattice)) => lattice.took(points, ms),
-                (Some(_), None) => {}
+        for (ms, what) in results.into_iter().flatten() {
+            match (what, &mut self.lattice) {
+                (Timed::Frame(size), _) => self.exact_took(ms, size),
+                (Timed::Points(points), Some(lattice)) => lattice.took(points, ms),
+                (Timed::Points(_), None) => {}
             }
         }
         if let Some(kind) = self.reuses(device, queue, frame) {
@@ -4468,9 +4478,9 @@ fn twins(@builtin(global_invocation_id) id: vec3u) {
         resources.put(frame(&m, 1));
         assert_eq!(pieced(&mut resources, (&device, &queue)).1, 1);
         assert!(
-            resources.renderer.exact_ms() < 11.0,
+            resources.renderer.exact_ms((960, 540)) < 11.0,
             "{}",
-            resources.renderer.exact_ms()
+            resources.renderer.exact_ms((960, 540))
         );
         // Nor is a zoom in, which shows nothing new. A pan does.
         for (shift, whole) in [(0.0, true), (400.0, false)] {
