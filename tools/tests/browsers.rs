@@ -22,6 +22,9 @@ const VIEWPORT: Viewport = Viewport {
     height: 700,
 };
 
+/// Pixels to a point, by GPU. Firefox opens a window, and only draws at the screen's own scale: a Mac's is Retina.
+const SCALE: f64 = if cfg!(target_os = "macos") { 2.0 } else { 1.0 };
+
 /// Left of the panel, whose frame rate keeps changing.
 const FRACTAL: ScreenshotClip = ScreenshotClip {
     x: 0.0,
@@ -60,10 +63,17 @@ if (window.GPUDevice) {
 /// Where the mouse zooms and drags.
 const AT: (f64, f64) = (300.0, 280.0);
 
-/// For a picture to come to rest.
+/// For a picture to come to rest, or the page to load.
 const PATIENCE: Duration = Duration::from_secs(30);
 
 const HIDE_GPU: &str = "delete Navigator.prototype.gpu";
+
+/// Answers which GPU to use before the page asks. An empty page has no storage.
+const KEEP_GPU: &str = "try { localStorage.setItem('gpu-kept', 'yes'); } catch {}";
+
+/// Whatever this machine has.
+const SLOW_GPU: &str = r#"Object.defineProperty(Navigator.prototype, "userAgent", { get: () => "Windows Chrome/ Edg/" });
+WebGLRenderingContext.prototype.getParameter = () => "ANGLE (Intel, Intel(R) UHD Graphics (0x00009BC4) Direct3D11, D3D11)";"#;
 
 /// Makes the shaders new on every page, so that they take as long as on a first visit: macOS remembers those it has
 /// compiled.
@@ -197,7 +207,7 @@ async fn follows_the_hand(browser: &str, gpu: bool) {
     tab.close().await;
 }
 
-/// It should do 60 a second, but a new shader may hold Firefox up, and not every GPU is fast.
+/// It should do 60 a second, but not every GPU is fast.
 async fn flies_smoothly(browser: &str) {
     let tab = Tab::open(browser, true, "flight").await;
     tab.page.add_init_script(COUNT_PICTURES).await.unwrap();
@@ -215,6 +225,49 @@ async fn flies_smoothly(browser: &str) {
     fs::write(tab.pictures.join("after.png"), tab.page.screenshot(None).await.unwrap()).unwrap();
     assert!(rate > 0.0, "the benchmark isn't flying: was its button moved?");
     assert!(rate > 30.0, "only {rate:.0} pictures a second");
+    tab.close().await;
+}
+
+/// Before the page can be used, and until the answer is to keep it.
+#[tokio::test]
+async fn chromium_asks_which_gpu_to_use() {
+    let tab = Tab::fresh("chromium", true, "choice").await;
+    tab.page.add_init_script(SLOW_GPU).await.unwrap();
+    let asks = "() => document.getElementById('gpu').open";
+    let text = "() => document.getElementById('gpu').innerText";
+    tab.visit("").await;
+    assert!(tab.page.evaluate::<bool>(asks, ()).await.unwrap());
+    let choice: String = tab.page.evaluate(text, ()).await.unwrap();
+    assert!(
+        choice.contains("Keep Intel") && !choice.contains("msedge.exe"),
+        "{choice}"
+    );
+    fs::write(
+        tab.pictures.join("choice.png"),
+        tab.page.screenshot(None).await.unwrap(),
+    )
+    .unwrap();
+
+    // Without Windows' settings.
+    let fast = "{ const link = document.querySelector('#gpu a'); link.removeAttribute('href'); link.click(); }";
+    tab.page.evaluate_expression(fast).await.unwrap();
+    let steps: String = tab.page.evaluate(text, ()).await.unwrap();
+    assert!(
+        steps.contains("Microsoft Edge") && steps.contains("msedge.exe"),
+        "{steps}"
+    );
+    fs::write(tab.pictures.join("steps.png"), tab.page.screenshot(None).await.unwrap()).unwrap();
+
+    tab.visit("").await;
+    assert!(
+        tab.page.evaluate::<bool>(asks, ()).await.unwrap(),
+        "it is still the slow one"
+    );
+    let keep = "document.querySelector('#gpu button').click()";
+    tab.page.evaluate_expression(keep).await.unwrap();
+    assert!(!tab.page.evaluate::<bool>(asks, ()).await.unwrap());
+    tab.visit("").await;
+    assert!(!tab.page.evaluate::<bool>(asks, ()).await.unwrap(), "it was kept");
     tab.close().await;
 }
 
@@ -254,6 +307,12 @@ struct Tab {
 
 impl Tab {
     async fn open(name: &str, gpu: bool, test: &str) -> Self {
+        let tab = Self::fresh(name, gpu, test).await;
+        tab.page.add_init_script(KEEP_GPU).await.unwrap();
+        tab
+    }
+
+    async fn fresh(name: &str, gpu: bool, test: &str) -> Self {
         let site = std::env::var("RSFRACTAL_SITE").unwrap_or_else(|_| serve(built_page()));
         let playwright = Playwright::launch().await.unwrap();
         let options = LaunchOptions::new();
@@ -262,7 +321,7 @@ impl Tab {
                 // Playwright's default is a smaller build without a GPU.
                 let mut options = options.channel(name.into());
                 if gpu {
-                    options = options.args(vec!["--force-device-scale-factor=2".into()]);
+                    options = options.args(vec![format!("--force-device-scale-factor={SCALE}")]);
                 }
                 playwright.chromium().launch_with_options(options)
             }
@@ -274,7 +333,7 @@ impl Tab {
             .expect("a browser, from `playwright-rs install`: see Tests in README.md");
         let context = BrowserContextOptions::builder()
             .viewport(VIEWPORT)
-            .device_scale_factor(if gpu { 2.0 } else { 1.0 })
+            .device_scale_factor(if gpu { SCALE } else { 1.0 })
             .build();
         let page = browser.new_context_with_options(context).await.unwrap();
         let page = page.new_page().await.unwrap();
@@ -300,6 +359,8 @@ impl Tab {
         self.page.goto(&format!("{}{link}", self.site), None).await.unwrap();
         let isolated: bool = self.page.evaluate("() => self.crossOriginIsolated", ()).await.unwrap();
         assert!(isolated, "the page may use threads");
+        // It compiles its shaders first.
+        self.until("() => document.getElementById('loading').hidden").await;
         // Playwright's scale is only for show in some browsers, and the mouse would miss.
         let fits = "() => { const view = document.getElementById('view');
             return view.width === view.clientWidth * devicePixelRatio; }";
@@ -358,7 +419,7 @@ impl Tab {
     }
 
     async fn until(&self, condition: &str) {
-        let options = WaitForFunctionOptions::default().timeout(10_000.0);
+        let options = WaitForFunctionOptions::default().timeout(PATIENCE.as_secs_f64() * 1e3);
         if let Err(error) = self.page.wait_for_function(condition, options).await {
             panic!("{condition}: {error}");
         }

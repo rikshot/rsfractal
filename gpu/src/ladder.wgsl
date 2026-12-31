@@ -1,8 +1,5 @@
 // The way out of a minibrot, for a view drawn through an inner one. Must match ladder.rs bit for bit.
 
-// Whether pixels come from an inner view.
-override NESTED: bool;
-
 // What it kept, see `keep` in pixels.wgsl: the returns and the slope's exponent, then zeta and the
 // slope.
 @group(3) @binding(1)

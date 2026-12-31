@@ -55,7 +55,7 @@ fn iterate() {
             }
         }
         if walk.state == JUMPING {
-            walk_on(&walk, c, off, &own, &own_slopes);
+            walk_some(&walk, c, off, &own, &own_slopes);
         }
         if walk.state == CLOSE {
             stray(pixel);

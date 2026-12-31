@@ -5,9 +5,9 @@ use std::thread::JoinHandle;
 
 use rsfractal_mandelbrot::antialias::{resolve_scale, subframe_offset};
 use rsfractal_mandelbrot::black::Black;
-use rsfractal_mandelbrot::cells::{DEEP, Layout, WIDE};
+use rsfractal_mandelbrot::cells::WIDE;
 use rsfractal_mandelbrot::histogram::{BINS, Bins, HistogramMode, HistogramState, QUANTILES, Quantiles};
-use rsfractal_mandelbrot::jumps::{Jumps, layout_for};
+use rsfractal_mandelbrot::jumps::{Jumps, RUNGS, layout_for};
 use rsfractal_mandelbrot::ladder::Ladder;
 use rsfractal_mandelbrot::mandelbrot::{
     COLORING_LUT_SIZE, DirectStarts, LutKey, Mandelbrot, Mapping, PerturbationBasis, Place,
@@ -432,19 +432,12 @@ impl PartialEq for Uniforms {
     }
 }
 
-/// Each variant has its own pipeline, so a frame doesn't pay for features it
-/// doesn't use.
+/// How to draw a view.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Variant {
     path: Loop,
     shaded: bool,
     striped: bool,
-    /// Iterates a list of points, for a [`Lattice`].
-    listed: bool,
-    /// Iterates only what the pass before left out.
-    strays: bool,
-    /// The stripes' density if it is made for one, else zero: see [`Pipelines::get_for`].
-    density: u8,
     nesting: Nesting,
 }
 
@@ -555,86 +548,8 @@ impl Variant {
             path,
             shaded: false,
             striped: false,
-            listed: false,
-            strays: false,
-            density: 0,
             nesting: Nesting::default(),
         }
-    }
-
-    /// In the order a session is likely to need them.
-    fn all() -> impl Iterator<Item = Self> {
-        let perturbed = |interior, scale| Loop::Perturbed { interior, scale };
-        let [untabled, tabled] = [false, true].map(|tabled| Scale::Fixed { tabled });
-        let [plain, scaled] = [false, true].map(|scaled| Scale::Moving { scaled });
-        let paths = [
-            perturbed(false, untabled),
-            perturbed(false, tabled),
-            Loop::Direct,
-            perturbed(true, untabled),
-            perturbed(true, tabled),
-            perturbed(false, Scale::Jumping { shift: 5 }),
-            perturbed(false, Scale::Jumping { shift: 3 }),
-            perturbed(false, Scale::Jumping { shift: 0 }),
-            perturbed(false, Scale::Alone),
-            perturbed(false, plain),
-            perturbed(false, scaled),
-            perturbed(true, scaled),
-            perturbed(true, plain),
-        ];
-        let nested = |path, shaded, within, listed| Self {
-            shaded,
-            listed,
-            nesting: Nesting {
-                within,
-                outside: !within,
-            },
-            ..Self::plain(path)
-        };
-        let outside = [0, 3, 5].into_iter().flat_map(move |shift| {
-            let path = perturbed(false, Scale::Jumping { shift });
-            [(false, false), (true, false), (false, true)].map(|(shaded, listed)| nested(path, shaded, false, listed))
-        });
-        let within = [Scale::Alone, plain].map(|scale| perturbed(false, scale));
-        let jumping = [0, 3, 5].map(|shift| Returns::Jumping { shift });
-        let bent = [Returns::Alone, Returns::Near { jumping: None }]
-            .into_iter()
-            .chain(jumping)
-            .flat_map(|kind| {
-                (2..=rsfractal_mandelbrot::returns::MOST as u8).map(move |degree| Loop::Returning { degree, kind })
-            });
-        let within = within.into_iter().chain(bent);
-        let within = within.flat_map(move |path| [false, true].map(|listed| nested(path, true, true, listed)));
-        let by_minibrots = outside.chain(within);
-        // Moving views with shading or stripes build their pipelines when they need them.
-        [
-            (false, false, false),
-            (false, false, true),
-            (true, false, false),
-            (false, true, false),
-            (true, true, false),
-        ]
-        .into_iter()
-        .flat_map(move |(shaded, striped, listed)| {
-            paths.map(|path| Self {
-                shaded,
-                striped,
-                listed,
-                ..Self::plain(path)
-            })
-        })
-        .chain(by_minibrots)
-        .filter(|variant| {
-            let alone = matches!(
-                variant.path,
-                Loop::Perturbed {
-                    scale: Scale::Alone,
-                    ..
-                }
-            );
-            !(variant.striped && alone)
-        })
-        .flat_map(Self::passes)
     }
 
     fn extra(&self) -> bool {
@@ -663,7 +578,6 @@ impl Variant {
                     degree,
                     kind: Returns::Near { jumping: Some(shift) },
                 },
-                strays: true,
                 ..*self
             });
         }
@@ -682,7 +596,6 @@ impl Variant {
         };
         Some(Self {
             path: Loop::Perturbed { interior, scale },
-            strays: true,
             nesting,
             ..*self
         })
@@ -693,52 +606,28 @@ impl Variant {
         std::iter::successors(Some(self), Self::for_strays)
     }
 
-    fn constants(&self) -> Vec<(&'static str, f64)> {
-        let on = |on: bool| on as u8 as f64;
-        let mut constants = vec![
-            ("SHADED", on(self.shaded)),
-            ("STRIPED", on(self.striped)),
-            ("LISTED", on(self.listed)),
-            ("STRAYS", on(self.strays)),
-            ("DENSITY", self.density as f64),
-            ("WITHIN", on(self.nesting.within)),
-        ];
-        let layout = |layout: &Layout| layout_constants(layout).map(|(name, value)| (name, value as f64));
-        if let Loop::Returning { degree, kind } = self.path {
-            constants.push(("DEGREE", degree as f64));
-            let shift = match kind {
-                Returns::Alone => None,
-                Returns::Near { jumping } => jumping,
-                Returns::Jumping { shift } => Some(shift),
-            };
-            constants.extend(layout(shift.map_or(&WIDE, |shift| layout_for(shift as usize))));
-            if kind != Returns::Alone {
-                constants.push(("SHIFT_WORDS", shift.unwrap_or(0) as f64));
-            }
-            if let Returns::Near { jumping } = kind {
-                constants.push(("JUMPS", on(jumping.is_some())));
-            }
+    fn shader(&self) -> Shader {
+        let file = match self.path {
+            Loop::Direct => File::Direct,
+            Loop::Returning { kind, .. } => match kind {
+                Returns::Alone => File::Returns,
+                Returns::Near { .. } => File::ReturnsNear,
+                Returns::Jumping { .. } => File::ReturnsJump,
+            },
+            Loop::Perturbed { scale, .. } => match scale {
+                Scale::Alone => File::Alone,
+                Scale::Jumping { .. } if self.striped => File::Striped,
+                Scale::Jumping { .. } => File::Jump,
+                Scale::Following { .. } => File::Follow,
+                Scale::Moving { .. } | Scale::Fixed { .. } => File::Perturbation,
+            },
+        };
+        Shader {
+            file,
+            shaded: self.shaded,
+            striped: self.striped,
+            density: 0,
         }
-        if let Loop::Perturbed { interior, scale } = self.path {
-            match scale {
-                Scale::Alone => {}
-                Scale::Jumping { shift } | Scale::Following { shift } => {
-                    constants.push(("SHIFT_WORDS", shift as f64));
-                    // `striped.wgsl` doesn't declare it.
-                    if !(self.striped && matches!(scale, Scale::Jumping { .. })) {
-                        constants.push(("NESTED", on(self.nesting.outside)));
-                    }
-                    constants.extend(layout(layout_for(shift as usize)));
-                }
-                _ => constants.extend([
-                    ("WATCHED", on(interior)),
-                    ("SCALED_RUNS", on(scale == Scale::Moving { scaled: true })),
-                    ("FIXED_SCALE", on(matches!(scale, Scale::Fixed { .. }))),
-                    ("RUNS", on(scale == Scale::Fixed { tabled: true })),
-                ]),
-            }
-        }
-        constants
     }
 }
 
@@ -810,18 +699,6 @@ fn compute_pipeline(
     })
 }
 
-/// The shaders' names for the parts of a [`Layout`].
-fn layout_constants(layout: &Layout) -> [(&'static str, i32); 6] {
-    [
-        ("CELLS", layout.cells as i32),
-        ("WIDTH", layout.width),
-        ("NEAR_CELLS", layout.near_cells as i32),
-        ("NEAR", layout.near),
-        ("LEVELS", layout.levels as i32),
-        ("FINEST", layout.finest()),
-    ]
-}
-
 /// Constants shared with the shaders, prepended to each one.
 static SHARED: LazyLock<String> = LazyLock::new(|| {
     shader::constants()
@@ -834,12 +711,7 @@ static SHARED: LazyLock<String> = LazyLock::new(|| {
         ]
         .map(|(name, value)| format!("const {name}: u32 = {value}u;\n"))
         .concat()
-        + &layout_constants(&DEEP)
-            .map(|(name, value)| match name {
-                "CELLS" | "NEAR_CELLS" | "LEVELS" => format!("override {name}: u32 = {value}u;\n"),
-                _ => format!("override {name}: i32 = {value};\n"),
-            })
-            .concat()
+        + &format!("const WIDE_WIDTH: i32 = {};\n", WIDE.width)
 });
 
 macro_rules! shader_source {
@@ -866,6 +738,173 @@ fn fractal_module(device: &wgpu::Device, desc: wgpu::ShaderModuleDescriptor) -> 
     // `max_iterations`. `degenerate_uniforms_still_finish` tests this.
     unsafe { device.create_shader_module_trusted(desc, checks) }
 }
+
+/// A fractal shader, with what is compiled into it. What else a loop has to know is in [`Settings`]: a page compiles
+/// every shader before it draws, and each choice here doubles many of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Shader {
+    file: File,
+    shaded: bool,
+    striped: bool,
+    /// The only stripe density it can draw, or zero for any: see [`Pipelines::fastest`].
+    density: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum File {
+    Direct,
+    Returns,
+    ReturnsNear,
+    ReturnsJump,
+    Alone,
+    Striped,
+    Jump,
+    Follow,
+    Perturbation,
+}
+
+impl Shader {
+    /// How many of [`Self::all`] a page compiles before it draws: those of all views without shading and stripes, but for
+    /// a few inner ones.
+    #[cfg(any(test, target_arch = "wasm32"))]
+    const FIRST: usize = 8;
+
+    /// All that a view can need, those of most views first. None is for one density.
+    fn all() -> impl Iterator<Item = Self> {
+        use File::*;
+        let any = [Direct, Follow, Perturbation];
+        // An inner view is always shaded, as its slope goes on with the pixel.
+        let returns = [Returns, ReturnsNear, ReturnsJump];
+        let modes: [(bool, bool, &[&[File]]); 5] = [
+            (false, false, &[&any, &[Alone, Jump]]),
+            (true, false, &[&returns]),
+            (true, false, &[&any, &[Alone, Jump]]),
+            (false, true, &[&any, &[Striped]]),
+            (true, true, &[&any, &[Striped]]),
+        ];
+        let modes = modes.map(|(shaded, striped, files)| {
+            let of = |file| Self {
+                file,
+                shaded,
+                striped,
+                density: 0,
+            };
+            files.iter().copied().flatten().copied().map(of).collect::<Vec<_>>()
+        });
+        modes.into_iter().flatten()
+    }
+
+    #[rustfmt::skip]
+    fn source(self) -> wgpu::ShaderModuleDescriptor<'static> {
+        match self.file {
+            File::Direct => shader_source!("common.wgsl", "pixels.wgsl", "starts.wgsl"; "mandelbrot.wgsl"),
+            File::Returns => shader_source!("common.wgsl", "pixels.wgsl", "split.wgsl", "map.wgsl", "own.wgsl"; "returns.wgsl"),
+            File::ReturnsNear => shader_source!("common.wgsl", "pixels.wgsl", "starts.wgsl", "split.wgsl", "table.wgsl", "map.wgsl", "own.wgsl", "walk.wgsl"; "returns_near.wgsl"),
+            File::ReturnsJump => shader_source!("common.wgsl", "pixels.wgsl", "starts.wgsl", "split.wgsl", "table.wgsl", "map.wgsl", "own.wgsl", "walk.wgsl"; "returns_jump.wgsl"),
+            File::Alone => shader_source!("common.wgsl", "pixels.wgsl", "starts.wgsl", "reference.wgsl"; "alone.wgsl"),
+            File::Striped => shader_source!("common.wgsl", "pixels.wgsl", "starts.wgsl", "reference.wgsl", "split.wgsl", "table.wgsl", "jumping.wgsl", "sums.wgsl"; "striped.wgsl"),
+            File::Jump => shader_source!("common.wgsl", "pixels.wgsl", "starts.wgsl", "reference.wgsl", "split.wgsl", "table.wgsl", "jumping.wgsl", "ladder.wgsl"; "jump.wgsl"),
+            File::Follow => shader_source!("common.wgsl", "pixels.wgsl", "starts.wgsl", "reference.wgsl", "split.wgsl", "table.wgsl", "jumping.wgsl", "ladder.wgsl", "sums.wgsl"; "follow.wgsl"),
+            File::Perturbation => shader_source!("common.wgsl", "pixels.wgsl", "starts.wgsl", "reference.wgsl"; "perturbation.wgsl"),
+        }
+    }
+}
+
+/// What the loops have to know of a view and a pass, besides the view's parameters. Must match `Settings` in
+/// `pixels.wgsl`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+#[repr(C)]
+struct Settings {
+    /// Iterates only what the pass before left out.
+    strays: u32,
+    /// Iterates a list of points, for a [`Lattice`].
+    listed: u32,
+    /// [`Nesting::within`] and [`Nesting::outside`].
+    within: u32,
+    nested: u32,
+    /// Of [`Loop::Returning`], and whether its pixels jump.
+    degree: u32,
+    jumps: u32,
+    /// Of [`Loop::Perturbed`]: its `interior`, then what the [`Scale`] says.
+    watched: u32,
+    fixed_scale: u32,
+    runs: u32,
+    scaled_runs: u32,
+    /// [`JumpKey::shift_words`]
+    shift_words: u32,
+    /// The table's [`Layout`], and what follows from it.
+    cells: u32,
+    width: i32,
+    near_cells: u32,
+    near: i32,
+    levels: u32,
+    finest: i32,
+    large: u32,
+    small: u32,
+    first_start: u32,
+}
+
+impl Settings {
+    /// For the first pass of a view. The later ones only set `strays`.
+    fn of(variant: &Variant, listed: bool) -> Self {
+        let on = |on: bool| on as u32;
+        let mut settings = Self {
+            listed: on(listed),
+            within: on(variant.nesting.within),
+            nested: on(variant.nesting.outside),
+            ..Self::default()
+        };
+        let shift = match variant.path {
+            Loop::Direct => None,
+            Loop::Returning { degree, kind } => {
+                settings.degree = degree as u32;
+                let shift = match kind {
+                    Returns::Alone => None,
+                    Returns::Near { jumping } => jumping,
+                    Returns::Jumping { shift } => Some(shift),
+                };
+                settings.jumps = on(shift.is_some());
+                shift
+            }
+            Loop::Perturbed { interior, scale } => {
+                settings.watched = on(interior);
+                match scale {
+                    Scale::Alone => None,
+                    Scale::Jumping { shift } | Scale::Following { shift } => Some(shift),
+                    Scale::Moving { scaled } => {
+                        settings.scaled_runs = on(scaled);
+                        None
+                    }
+                    Scale::Fixed { tabled } => {
+                        (settings.fixed_scale, settings.runs) = (1, on(tabled));
+                        None
+                    }
+                }
+            }
+        };
+        let layout = shift.map_or(&WIDE, |shift| layout_for(shift as usize));
+        let (large, small, levels) = (layout.large() as u32, layout.small() as u32, layout.levels as u32);
+        Self {
+            shift_words: shift.unwrap_or(0) as u32,
+            cells: layout.cells as u32,
+            width: layout.width,
+            near_cells: layout.near_cells as u32,
+            near: layout.near,
+            levels,
+            finest: layout.finest(),
+            large,
+            small,
+            first_start: large + RUNGS as u32 + levels * small,
+            ..settings
+        }
+    }
+}
+
+/// How far apart the [`Settings`] of a view's first pass and of the later ones are. A dynamic offset has to be a multiple
+/// of this.
+const SETTINGS_APART: u64 = 256;
+
+const SETTINGS_SIZE: Option<wgpu::BufferSize> = wgpu::BufferSize::new(uniform_size::<Settings>());
 
 pub fn cleared(view: &wgpu::TextureView, colour: wgpu::Color) -> Option<wgpu::RenderPassColorAttachment<'_>> {
     Some(wgpu::RenderPassColorAttachment {
@@ -1059,6 +1098,8 @@ pub struct MandelbrotRenderer {
     bind_group: wgpu::BindGroup,
     perturbation_params_buffer: wgpu::Buffer,
     region: wgpu::Buffer,
+    /// Those of the first pass, then of the later ones.
+    settings: wgpu::Buffer,
     starts: LastTexture<Starts>,
     /// The last view's jumps.
     jumps: Mutex<Option<JumpBuffers>>,
@@ -1335,20 +1376,27 @@ fn held<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[cfg(not(target_arch = "wasm32"))]
 const COMPILERS: usize = 4;
 
-/// Those not every frame needs are built on first use, or by [`MandelbrotRenderer::precompile`].
-struct Pipelines {
+/// A device's pipelines. Each is built when it is first used, unless [`Self::compile`] or
+/// [`MandelbrotRenderer::precompile`] was sooner.
+pub struct Pipelines {
     device: wgpu::Device,
     most_workgroups: u32,
-    /// By the slots in [`Self::build`].
+    /// By [`File`].
     modules: [OnceLock<wgpu::ShaderModule>; 9],
     direct_layout: wgpu::BindGroupLayout,
     perturbation_layout: wgpu::BindGroupLayout,
     table_layout: wgpu::BindGroupLayout,
     starts_layout: wgpu::BindGroupLayout,
     work_layout: wgpu::BindGroupLayout,
-    built: Mutex<HashMap<Variant, wgpu::ComputePipeline>>,
-    /// Those that [`Self::build_apart`] has begun.
-    building: Mutex<HashSet<Variant>>,
+    /// By [`Shader::all`].
+    fractal: HashMap<Shader, OnceLock<wgpu::ComputePipeline>>,
+    /// Those for one stripe density.
+    dense: Mutex<HashMap<Shader, wgpu::ComputePipeline>>,
+    /// Those that are built in the background now.
+    coming: Mutex<HashSet<Shader>>,
+    /// Those for the last frame's density that a page has yet to compile.
+    #[cfg(target_arch = "wasm32")]
+    wanted: Mutex<Vec<Shader>>,
     carry_layout: wgpu::BindGroupLayout,
     carry: OnceLock<wgpu::ComputePipeline>,
     count_layout: wgpu::BindGroupLayout,
@@ -1359,11 +1407,14 @@ struct Pipelines {
     colour: wgpu::RenderPipeline,
     blit_layout: wgpu::BindGroupLayout,
     blit_sampler: wgpu::Sampler,
-    blit: wgpu::RenderPipeline,
+    /// For the surface of the renderer that these were made for.
+    blit: OnceLock<wgpu::RenderPipeline>,
 }
 
 impl Pipelines {
-    fn new(device: &wgpu::Device, surface_format: wgpu::TextureFormat) -> Self {
+    // In a browser the pipelines aren't `Send`, and stay on one thread.
+    #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
+    pub fn new(device: &wgpu::Device) -> Arc<Self> {
         let fragment_layout = |bindings: &[_]| layout(device, wgpu::ShaderStages::FRAGMENT, bindings);
         let colour_layout = fragment_layout(&[
             uniform::<ColourUniforms>(),
@@ -1377,16 +1428,8 @@ impl Pipelines {
         let colour_module =
             device.create_shader_module(shader_source!("common.wgsl", "fullscreen.wgsl"; "colour.wgsl"));
         let blit_layout = fragment_layout(&[TEXTURE, SAMPLER]);
-        let blit_module = device.create_shader_module(shader_source!("fullscreen.wgsl"; "blit.wgsl"));
-        // The blit samples in linear light, so a non-sRGB surface needs the
-        // shader to encode.
-        let blit_entry = if surface_format.is_srgb() {
-            "fs_main"
-        } else {
-            "fs_encode"
-        };
         let layout = |bindings: &[_]| layout(device, wgpu::ShaderStages::COMPUTE, bindings);
-        Self {
+        Arc::new(Self {
             device: device.clone(),
             most_workgroups: most_workgroups(&device.adapter_info().name),
             modules: Default::default(),
@@ -1402,25 +1445,71 @@ impl Pipelines {
                 plane_out(ESCAPE_FORMAT),
                 plane_out(EXTRA_FORMAT),
                 uniform::<[f32; MOST_LINES]>(),
+                wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: SETTINGS_SIZE,
+                },
             ]),
             carry_layout: layout(&lattice::carry_layout()),
             carry: OnceLock::new(),
-            built: Default::default(),
-            building: Default::default(),
+            fractal: Shader::all().map(|shader| (shader, OnceLock::new())).collect(),
+            dense: Mutex::default(),
+            coming: Mutex::default(),
+            #[cfg(target_arch = "wasm32")]
+            wanted: Mutex::default(),
             count_layout: layout(&[PLANE, WRITABLE]),
             count: OnceLock::new(),
             average_layout: fragment_layout(&[uniform::<f32>(), TEXTURE, WRITABLE, STORAGE, STORAGE]),
             average: OnceLock::new(),
             colour: fullscreen_pipeline(device, &colour_module, "fs_colour", &colour_layout, FRACTAL_FORMAT),
             colour_layout,
-            blit: fullscreen_pipeline(device, &blit_module, blit_entry, &blit_layout, surface_format),
+            blit: OnceLock::new(),
             blit_layout,
             blit_sampler: device.create_sampler(&wgpu::SamplerDescriptor {
                 mag_filter: wgpu::FilterMode::Linear,
                 min_filter: wgpu::FilterMode::Linear,
                 ..Default::default()
             }),
+        })
+    }
+
+    /// What most views need, for a page to await before its first frame. Asks for all at once, as Chrome compiles them
+    /// on many threads. Calls `progress` with how many are done, and of how many. The rest is for
+    /// [`MandelbrotRenderer::compile_another`].
+    #[cfg(target_arch = "wasm32")]
+    pub async fn compile(&self, mut progress: impl FnMut(usize, usize)) {
+        (self.average(), self.carry(), self.count());
+        let coming: Vec<_> = Shader::all()
+            .take(Shader::FIRST)
+            .map(|shader| {
+                (
+                    shader,
+                    crate::compile::compute_pipeline(&self.device, move || self.build(shader)),
+                )
+            })
+            .collect();
+        let all = coming.len();
+        progress(0, all);
+        for (i, (shader, pipeline)) in coming.into_iter().enumerate() {
+            let _ = self.fractal[&shader].set(pipeline.await);
+            progress(i + 1, all);
         }
+    }
+
+    fn blit(&self, surface_format: wgpu::TextureFormat) -> &wgpu::RenderPipeline {
+        self.blit.get_or_init(|| {
+            let source = shader_source!("fullscreen.wgsl"; "blit.wgsl");
+            let module = self.device.create_shader_module(source);
+            // The blit samples in linear light, so a non-sRGB surface needs the
+            // shader to encode.
+            let entry = if surface_format.is_srgb() {
+                "fs_main"
+            } else {
+                "fs_encode"
+            };
+            fullscreen_pipeline(&self.device, &module, entry, &self.blit_layout, surface_format)
+        })
     }
 
     fn carry(&self) -> &wgpu::ComputePipeline {
@@ -1452,92 +1541,96 @@ impl Pipelines {
         })
     }
 
-    /// A pipeline made for this density, if it is ready. Until then the one for any density, which draws the same.
-    fn get_for(self: &Arc<Self>, variant: Variant, density: u32) -> wgpu::ComputePipeline {
-        let own = Variant {
-            density: density as u8,
-            ..variant
-        };
-        self.get(if variant.striped && self.ready(own) {
-            own
-        } else {
-            variant
-        })
+    #[cfg(target_arch = "wasm32")]
+    fn compile_in_background(self: &Arc<Self>, shader: Shader) {
+        if !held(&self.coming).insert(shader) {
+            return;
+        }
+        let pipelines = self.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            let build = || pipelines.build(shader);
+            let pipeline = crate::compile::compute_pipeline(&pipelines.device, build).await;
+            pipelines.keep(shader, pipeline);
+        });
     }
 
-    /// Whether [`Self::get`] returns at once. If not, it soon will.
-    fn ready(self: &Arc<Self>, variant: Variant) -> bool {
-        let ready = held(&self.built).contains_key(&variant);
+    #[cfg(not(target_arch = "wasm32"))]
+    fn compile_in_background(self: &Arc<Self>, shader: Shader) {
+        if held(&self.coming).insert(shader) {
+            let pipelines = self.clone();
+            std::thread::spawn(move || pipelines.keep(shader, pipelines.build(shader)));
+        }
+    }
+
+    fn keep(&self, shader: Shader, pipeline: wgpu::ComputePipeline) {
+        match self.fractal.get(&shader) {
+            Some(place) => drop(place.set(pipeline)),
+            None => drop(held(&self.dense).insert(shader, pipeline)),
+        }
+        held(&self.coming).remove(&shader);
+    }
+
+    /// A pipeline made for this stripe density, once it is built. Until then the one for any, which draws the same, but
+    /// takes up to 1.8 times as long.
+    fn fastest(self: &Arc<Self>, shader: Shader, density: u32) -> wgpu::ComputePipeline {
+        if shader.striped {
+            let own = Shader { density, ..shader };
+            if let Some(pipeline) = held(&self.dense).get(&own) {
+                return pipeline.clone();
+            }
+            self.want(own);
+        }
+        self.get(shader).clone()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn want(self: &Arc<Self>, shader: Shader) {
+        self.compile_in_background(shader);
+    }
+
+    /// Leaves it to [`MandelbrotRenderer::compile_another`].
+    #[cfg(target_arch = "wasm32")]
+    fn want(&self, shader: Shader) {
+        let mut wanted = held(&self.wanted);
+        // The density may be on its way elsewhere.
+        wanted.retain(|other| other.density == shader.density);
+        if !wanted.contains(&shader) && !held(&self.coming).contains(&shader) {
+            wanted.push(shader);
+        }
+    }
+
+    /// Whether [`Self::get`] returns at once. If not, a page has it soon.
+    #[cfg(target_arch = "wasm32")]
+    fn ready(self: &Arc<Self>, shader: Shader) -> bool {
+        let ready = self.fractal[&shader].get().is_some();
         if !ready {
-            self.build_apart(variant);
+            self.compile_in_background(shader);
         }
         ready
     }
 
-    /// Without holding up the frame.
-    fn build_apart(self: &Arc<Self>, variant: Variant) {
-        if !held(&self.building).insert(variant) {
-            return;
-        }
-        let pipelines = self.clone();
-        #[cfg(not(target_arch = "wasm32"))]
-        std::thread::spawn(move || pipelines.get(variant));
-        #[cfg(target_arch = "wasm32")]
-        wasm_bindgen_futures::spawn_local(async move {
-            pipelines.build_in_background(variant).await;
-        });
+    fn get(&self, shader: Shader) -> &wgpu::ComputePipeline {
+        self.fractal[&shader].get_or_init(|| self.build(shader))
     }
 
-    /// Returns whether the GPU could do nothing else meanwhile.
-    #[cfg(target_arch = "wasm32")]
-    async fn build_in_background(&self, variant: Variant) -> bool {
-        let (pipeline, blocked) = crate::background::compute_pipeline(&self.device, || self.build(variant)).await;
-        held(&self.built).entry(variant).or_insert(pipeline);
-        blocked
-    }
-
-    /// Builds without the lock, so that precompiling doesn't block a frame.
-    fn get(&self, variant: Variant) -> wgpu::ComputePipeline {
-        if let Some(pipeline) = held(&self.built).get(&variant) {
-            return pipeline.clone();
-        }
-        let pipeline = self.build(variant);
-        held(&self.built).entry(variant).or_insert(pipeline).clone()
-    }
-
-    fn build(&self, variant: Variant) -> wgpu::ComputePipeline {
-        type Source = fn() -> wgpu::ShaderModuleDescriptor<'static>;
-        #[rustfmt::skip]
-        let (slot, source): (usize, Source) = match variant.path {
-            Loop::Direct => (0, || shader_source!("common.wgsl", "pixels.wgsl", "starts.wgsl"; "mandelbrot.wgsl")),
-            Loop::Returning { kind, .. } => match kind {
-                Returns::Alone => (1, || shader_source!("common.wgsl", "pixels.wgsl", "split.wgsl", "map.wgsl", "own.wgsl"; "returns.wgsl")),
-                Returns::Near { .. } => (2, || shader_source!("common.wgsl", "pixels.wgsl", "starts.wgsl", "split.wgsl", "table.wgsl", "map.wgsl", "own.wgsl", "walk.wgsl"; "returns_near.wgsl")),
-                Returns::Jumping { .. } => (3, || shader_source!("common.wgsl", "pixels.wgsl", "starts.wgsl", "split.wgsl", "table.wgsl", "map.wgsl", "own.wgsl", "walk.wgsl"; "returns_jump.wgsl")),
-            },
-            Loop::Perturbed { scale, .. } => match scale {
-                Scale::Alone => (4, || shader_source!("common.wgsl", "pixels.wgsl", "starts.wgsl", "reference.wgsl"; "alone.wgsl")),
-                Scale::Jumping { .. } if variant.striped => (5, || shader_source!("common.wgsl", "pixels.wgsl", "starts.wgsl", "reference.wgsl", "split.wgsl", "table.wgsl", "jumping.wgsl", "sums.wgsl"; "striped.wgsl")),
-                Scale::Jumping { .. } => (6, || shader_source!("common.wgsl", "pixels.wgsl", "starts.wgsl", "reference.wgsl", "split.wgsl", "table.wgsl", "jumping.wgsl", "ladder.wgsl"; "jump.wgsl")),
-                Scale::Following { .. } => (7, || shader_source!("common.wgsl", "pixels.wgsl", "starts.wgsl", "reference.wgsl", "split.wgsl", "table.wgsl", "jumping.wgsl", "ladder.wgsl", "sums.wgsl"; "follow.wgsl")),
-                Scale::Moving { .. } | Scale::Fixed { .. } => (8, || shader_source!("common.wgsl", "pixels.wgsl", "starts.wgsl", "reference.wgsl"; "perturbation.wgsl")),
-            },
-        };
-        let module = self.modules[slot].get_or_init(|| fractal_module(&self.device, source()));
-        let view = match variant.path {
-            Loop::Direct | Loop::Returning { .. } => &self.direct_layout,
-            Loop::Perturbed { .. } => &self.perturbation_layout,
+    fn build(&self, shader: Shader) -> wgpu::ComputePipeline {
+        let module = self.modules[shader.file as usize].get_or_init(|| fractal_module(&self.device, shader.source()));
+        let view = match shader.file {
+            File::Direct | File::Returns | File::ReturnsNear | File::ReturnsJump => &self.direct_layout,
+            _ => &self.perturbation_layout,
         };
         // Of the stripes, or of the jumps, which are never used together.
-        let table = match variant.path {
-            Loop::Direct => None,
-            Loop::Returning {
-                kind: Returns::Alone, ..
-            } => None,
+        let table = match shader.file {
+            File::Direct | File::Returns => None,
             _ => Some(&self.table_layout),
         };
         let groups = [Some(view), table, Some(&self.work_layout), Some(&self.starts_layout)];
-        compute_pipeline(&self.device, module, "iterate", &groups, &variant.constants())
+        let constants = [
+            ("SHADED", shader.shaded as u8 as f64),
+            ("STRIPED", shader.striped as u8 as f64),
+            ("DENSITY", shader.density as f64),
+        ];
+        compute_pipeline(&self.device, module, "iterate", &groups, &constants)
     }
 }
 
@@ -1705,10 +1798,10 @@ fn no_extra(device: &wgpu::Device) -> wgpu::TextureView {
 }
 
 impl MandelbrotRenderer {
-    // In a browser the pipelines aren't `Send`, and stay on one thread.
-    #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, surface_format: wgpu::TextureFormat) -> Self {
-        Self::with(device, queue, Arc::new(Pipelines::new(device, surface_format)))
+        let pipelines = Pipelines::new(device);
+        pipelines.blit(surface_format);
+        Self::with(device, queue, pipelines)
     }
 
     fn with(device: &wgpu::Device, queue: &wgpu::Queue, pipelines: Arc<Pipelines>) -> Self {
@@ -1737,6 +1830,7 @@ impl MandelbrotRenderer {
             params_buffer,
             perturbation_params_buffer: uniform_buffer("perturbation uniforms", uniform_size::<PerturbationParams>()),
             region: uniform_buffer("region", uniform_size::<Region>()),
+            settings: uniform_buffer("settings", 2 * SETTINGS_APART),
             starts: Mutex::default(),
             jumps: Mutex::default(),
             strays: buffer(device, "strays", 4, Usage::COPY_SRC | Usage::COPY_DST),
@@ -1778,13 +1872,13 @@ impl MandelbrotRenderer {
                 pipelines.average();
                 pipelines.carry();
                 pipelines.count();
-                let variants = Mutex::new(Variant::all());
-                let next = || held(&variants).next();
+                let shaders = Mutex::new(Shader::all());
+                let next = || held(&shaders).next();
                 std::thread::scope(|scope| {
                     for _ in 0..COMPILERS {
                         scope.spawn(|| {
-                            while let Some(variant) = next() {
-                                pipelines.get(variant);
+                            while let Some(shader) = next() {
+                                pipelines.get(shader);
                             }
                         });
                     }
@@ -1793,37 +1887,31 @@ impl MandelbrotRenderer {
             .expect("a thread to build the pipelines on")
     }
 
-    /// Builds the pipelines that a frame may need later, one at a time, as the page is in use. Gives up in a browser
-    /// where that stops the GPU: there are over 200, and frames would hardly be drawn until the last.
+    /// Has a page compile one more pipeline that a view may need later, unless one is under way. For when it has nothing
+    /// to draw, as Firefox draws nothing meanwhile. Returns whether to call it again.
     #[cfg(target_arch = "wasm32")]
-    pub fn precompile(&self) {
-        let pipelines = Arc::downgrade(&self.pipelines);
-        wasm_bindgen_futures::spawn_local(async move {
-            for variant in Variant::all() {
-                let Some(pipelines) = pipelines.upgrade() else {
-                    return;
-                };
-                crate::background::idle(&pipelines.device).await;
-                let new = held(&pipelines.building).insert(variant);
-                if new && pipelines.build_in_background(variant).await {
-                    return;
-                }
-            }
-        });
+    pub fn compile_another(&self) -> bool {
+        let pipelines = &self.pipelines;
+        if !held(&pipelines.coming).is_empty() {
+            return true;
+        }
+        let wanted = held(&pipelines.wanted).pop();
+        let next = wanted.or_else(|| Shader::all().find(|shader| pipelines.fractal[shader].get().is_none()));
+        if let Some(shader) = next {
+            pipelines.compile_in_background(shader);
+        }
+        next.is_some()
     }
 
-    /// Whether the pipelines for a frame are built. If not, they soon are.
-    fn ready(&self, uniforms: &Uniforms, listed: bool) -> bool {
-        let inner = uniforms.inner.as_ref();
-        let inner = inner.is_none_or(|inner| self.ready(&inner.view, listed));
-        let variant = Variant {
-            listed,
-            ..uniforms.variant
-        };
+    /// Whether the pipelines for a frame are compiled. If not, they soon are.
+    #[cfg(target_arch = "wasm32")]
+    fn ready(&self, uniforms: &Uniforms) -> bool {
+        let inner = uniforms.inner.as_ref().is_none_or(|inner| self.ready(&inner.view));
         // Asks for all of them, even if the first isn't.
-        variant
+        uniforms
+            .variant
             .passes()
-            .fold(inner, |ready, variant| self.pipelines.ready(variant) && ready)
+            .fold(inner, |ready, variant| self.pipelines.ready(variant.shader()) && ready)
     }
 
     /// Frees the points kept for moving frames.
@@ -2062,6 +2150,11 @@ impl MandelbrotRenderer {
                 wgpu::BindingResource::TextureView(&escape),
                 wgpu::BindingResource::TextureView(bound_extra),
                 self.lines.as_entire_binding(),
+                wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &self.settings,
+                    offset: 0,
+                    size: SETTINGS_SIZE,
+                }),
             ],
         );
         Planes {
@@ -2183,34 +2276,35 @@ impl MandelbrotRenderer {
         };
         let starts = [&starts, &first, &second].map(wgpu::BindingResource::TextureView);
         let starts = bind_group(device, &self.pipelines.starts_layout, &starts);
-        let variant = Variant {
-            listed,
-            ..uniforms.variant
-        };
-        let mut passes: Vec<Variant> = variant.passes().collect();
+        let settings = Settings::of(&uniforms.variant, listed);
+        for (at, strays) in [(0, 0), (SETTINGS_APART, 1)] {
+            let settings = Settings { strays, ..settings };
+            queue.write_buffer(&self.settings, at, bytemuck::bytes_of(&settings));
+        }
+        let mut passes: Vec<Variant> = uniforms.variant.passes().collect();
         if !planes.has_room_for_strays() {
             // The last one can draw any pixel.
             passes.drain(..passes.len() - 1);
-            passes[0].strays = false;
         }
         for (i, &variant) in passes.iter().enumerate() {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: None,
                 timestamp_writes: part_of(&timestamps, i == 0, i + 1 == passes.len()),
             });
-            pass.set_pipeline(&self.pipelines.get_for(variant, uniforms.density()));
+            pass.set_pipeline(&self.pipelines.fastest(variant.shader(), uniforms.density()));
             pass.set_bind_group(0, view, &[]);
             if let Some(table) = jumps.as_ref().filter(|_| variant.reads_jumps()).or(stripes) {
                 pass.set_bind_group(1, table, &[]);
             }
-            pass.set_bind_group(2, &planes.work_bind_group, &[]);
+            let strays = i > 0;
+            pass.set_bind_group(2, &planes.work_bind_group, &[strays as u32 * SETTINGS_APART as u32]);
             pass.set_bind_group(3, &starts, &[]);
             let workgroups = (region.width * region.height).div_ceil(WORKGROUP);
             pass.dispatch_workgroups(workgroups.min(self.pipelines.most_workgroups), 1, 1);
             drop(pass);
             // The strays are taken from the start.
             encoder.clear_buffer(&planes.work, 0, Some(4));
-            if !variant.strays {
+            if !strays {
                 // They end where this pass left off. A buffer can't be copied to itself.
                 encoder.copy_buffer_to_buffer(&planes.work, 8, &self.strays, 0, 4);
                 encoder.copy_buffer_to_buffer(&self.strays, 0, &planes.work, 12, 4);
@@ -2691,14 +2785,16 @@ impl FractalResources {
 
     /// For web pages, which can't wait for the GPU: [`Self::draw`] draws a
     /// piece at a time, so keep calling it while [`Self::needs_render`] is set.
-    /// `clock` returns milliseconds, from any origin.
+    /// `pipelines` should be compiled. `clock` returns milliseconds, from any origin.
     pub fn in_pieces(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         surface_format: wgpu::TextureFormat,
+        pipelines: Arc<Pipelines>,
         clock: fn() -> f64,
     ) -> Self {
-        let renderer = MandelbrotRenderer::new(device, queue, surface_format);
+        pipelines.blit(surface_format);
+        let renderer = MandelbrotRenderer::with(device, queue, pipelines);
         Self::with(renderer, Some(Pieces::new(clock)))
     }
 
@@ -2755,7 +2851,8 @@ impl FractalResources {
 
     pub fn paint(&self, pass: &mut wgpu::RenderPass) {
         if let Some(offscreen) = &self.renderer.offscreen {
-            pass.set_pipeline(&self.renderer.pipelines.blit);
+            let blit = self.renderer.pipelines.blit.get().expect("made with the renderer");
+            pass.set_pipeline(blit);
             pass.set_bind_group(0, &offscreen.bind_group, &[]);
             pass.draw(0..3, 0..1);
         }
@@ -2904,14 +3001,18 @@ mod tests {
         }
     }
 
-    fn built(renderer: &MandelbrotRenderer) -> HashSet<Variant> {
-        let built = renderer.pipelines.built.lock().unwrap();
-        // Those for one density come from other threads.
-        built.keys().copied().filter(|variant| variant.density == 0).collect()
+    fn built(renderer: &MandelbrotRenderer) -> HashSet<Shader> {
+        let built = renderer
+            .pipelines
+            .fractal
+            .iter()
+            .filter(|(_, built)| built.get().is_some());
+        built.map(|(shader, _)| *shader).collect()
     }
 
-    fn perturbed(renderer: &MandelbrotRenderer, scaled: bool, shaded: bool, striped: bool) -> bool {
-        built(renderer).iter().any(|variant| {
+    /// Whether one of `drawn` was a deep view with this shading and stripes, whose table has exponents if `scaled`.
+    fn perturbed(drawn: &HashSet<Variant>, scaled: bool, shaded: bool, striped: bool) -> bool {
+        drawn.iter().any(|variant| {
             reads_exponents(variant) == Some(scaled) && (variant.shaded, variant.striped) == (shaded, striped)
         })
     }
@@ -2933,9 +3034,68 @@ mod tests {
     }
 
     /// The variants that draw a view, and its inner ones.
-    fn needed(uniforms: &Uniforms) -> HashSet<Variant> {
-        let inner = uniforms.inner.iter().flat_map(|inner| needed(&inner.view));
+    fn passes(uniforms: &Uniforms) -> HashSet<Variant> {
+        let inner = uniforms.inner.iter().flat_map(|inner| passes(&inner.view));
         uniforms.variant.passes().chain(inner).collect()
+    }
+
+    fn needed(uniforms: &Uniforms) -> HashSet<Shader> {
+        passes(uniforms).iter().map(Variant::shader).collect()
+    }
+
+    /// Every way to draw a view.
+    fn every_variant() -> Vec<Variant> {
+        let returns = [Returns::Alone, Returns::Near { jumping: None }]
+            .into_iter()
+            .chain([0, 3, 5].map(|shift| Returns::Jumping { shift }))
+            .flat_map(|kind| {
+                (2..=rsfractal_mandelbrot::returns::MOST as u8).map(move |degree| Loop::Returning { degree, kind })
+            });
+        let scales = [false, true]
+            .into_iter()
+            .flat_map(|on| [Scale::Fixed { tabled: on }, Scale::Moving { scaled: on }])
+            .flat_map(|scale| [false, true].map(|interior| Loop::Perturbed { interior, scale }));
+        let jumping = [0, 3, 5].map(|shift| Scale::Jumping { shift });
+        let jumping = jumping.map(|scale| Loop::Perturbed { interior: false, scale });
+        let alone = Loop::Perturbed {
+            interior: false,
+            scale: Scale::Alone,
+        };
+        let modes = [(false, false), (true, false), (false, true), (true, true)];
+        let nested = |within, outside| Nesting { within, outside };
+        let views = [Loop::Direct]
+            .into_iter()
+            .chain(scales)
+            .chain(jumping)
+            .flat_map(|path| {
+                modes.map(|(shaded, striped)| Variant {
+                    shaded,
+                    striped,
+                    ..Variant::plain(path)
+                })
+            });
+        let plain = [false, true].map(|shaded| Variant {
+            shaded,
+            ..Variant::plain(alone)
+        });
+        let outside = jumping.into_iter().flat_map(|path| {
+            [false, true].map(|shaded| Variant {
+                shaded,
+                nesting: nested(false, true),
+                ..Variant::plain(path)
+            })
+        });
+        let within = returns.chain(jumping).chain([alone]).map(|path| Variant {
+            shaded: true,
+            nesting: nested(true, false),
+            ..Variant::plain(path)
+        });
+        views
+            .chain(plain)
+            .chain(outside)
+            .chain(within)
+            .flat_map(Variant::passes)
+            .collect()
     }
 
     /// Every deep state, made to jump even where it doesn't pay.
@@ -3065,8 +3225,6 @@ mod tests {
             let mut renderer = MandelbrotRenderer::new(&device, &queue, FRACTAL_FORMAT);
             draws_alike(&mut renderer, &device, &queue, &m, &format!("zoom {:e}", m.zoom.x));
             assert_eq!(built(&renderer), needed(&Uniforms::of(&m, PIXEL_CENTRE)));
-            let plain = m.active_orbit().is_some_and(|orbit| !orbit.bla.scaled());
-            assert_eq!(perturbed(&renderer, false, false, false), plain, "zoom {:e}", m.zoom.x);
         }
     }
 
@@ -3165,6 +3323,7 @@ mod tests {
         ];
         let mut renderer = MandelbrotRenderer::new(&device, &queue, FRACTAL_FORMAT);
         let mut scaled_and_plain = [false; 2];
+        let mut drawn = HashSet::new();
         for (view, (name, base)) in states.iter().enumerate() {
             draws_alike(&mut renderer, &device, &queue, base, &format!("{name}, no stripes"));
             for case in [view % settings.len(), (view + 2) % settings.len()] {
@@ -3193,6 +3352,7 @@ mod tests {
                     m.shading.active()
                 );
                 m.rendering = Rendering::Smooth;
+                drawn.insert(Variant::of(&m));
                 let cpu = draws_alike(&mut renderer, &device, &queue, &m, &case);
                 let plain = {
                     let mut plain = m.clone();
@@ -3215,7 +3375,7 @@ mod tests {
         }
         assert_eq!(scaled_and_plain, [true, true]);
         for (scaled, shaded) in [(false, false), (false, true), (true, false), (true, true)] {
-            assert!(perturbed(&renderer, scaled, shaded, true));
+            assert!(perturbed(&drawn, scaled, shaded, true));
         }
     }
 
@@ -3414,16 +3574,24 @@ mod tests {
         assert_eq!(built(&renderer), needed(&Uniforms::of(relief, PIXEL_CENTRE)));
         let pipelines = &renderer.pipelines;
         assert!(pipelines.average.get().is_none() && pipelines.count.get().is_none());
-        let own = renderer.pipelines.get(Variant::of(relief));
         let precompiling = renderer.precompile();
         draws_alike(&mut renderer, &device, &queue, relief, "deep100_relief, meanwhile");
         precompiling.join().unwrap();
-        assert!(renderer.pipelines.get(Variant::of(relief)) == own);
-        let every: HashSet<_> = Variant::all().collect();
-        assert_eq!(every.len(), 219);
+        let every: HashSet<_> = Shader::all().collect();
+        assert_eq!(
+            (every.len(), Shader::all().count()),
+            (21, 21),
+            "a page has to compile them all"
+        );
         assert_eq!(built(&renderer), every);
+        let first: HashSet<_> = Shader::all().take(Shader::FIRST).collect();
+        for zoom in [0.5, 1e-3, 1e-6, 1e-12, 1e-20] {
+            let needed = needed(&Uniforms::of(&seahorse(zoom, 48, 27, 2000), PIXEL_CENTRE));
+            assert!(needed.is_subset(&first), "{zoom:e} needs {needed:?}");
+        }
         let pipelines = &renderer.pipelines;
         assert!(pipelines.average.get().is_some() && pipelines.count.get().is_some());
+        assert!(every_variant().iter().all(|variant| every.contains(&variant.shader())));
         let mut drawn = HashSet::new();
         for (name, base) in &states {
             for (stripes, shaded) in [(false, true), (true, false), (true, true)] {
@@ -3529,7 +3697,7 @@ mod tests {
     }
 
     #[test]
-    fn pipelines_for_one_density_draw_alike() {
+    fn stripes_of_any_density_draw_alike() {
         let (device, queue) = gpu();
         let mut renderer = MandelbrotRenderer::new(&device, &queue, FRACTAL_FORMAT);
         let states = regression_states(48, 27);
@@ -3541,18 +3709,17 @@ mod tests {
             m.rendering = Rendering::Smooth;
             (m.stripes.enabled, m.stripes.density) = (true, density);
             m.update_perturbation_state();
-            let own = Variant {
-                density: density as u8,
-                ..Variant::of(&m)
-            };
-            renderer.pipelines.get(own);
-            draws_alike(
-                &mut renderer,
-                &device,
-                &queue,
-                &m,
-                &format!("{name}, density {density}"),
-            );
+            let what = format!("{name}, density {density}");
+            draws_alike(&mut renderer, &device, &queue, &m, &format!("{what}, by any pipelines"));
+            let pipelines = &renderer.pipelines;
+            for variant in Variant::of(&m).passes() {
+                let own = Shader {
+                    density,
+                    ..variant.shader()
+                };
+                pipelines.keep(own, pipelines.build(own));
+            }
+            draws_alike(&mut renderer, &device, &queue, &m, &what);
         }
     }
 
@@ -3715,6 +3882,7 @@ fn twins(@builtin(global_invocation_id) id: vec3u) {
             },
         ];
         let mut renderer = MandelbrotRenderer::new(&device, &queue, FRACTAL_FORMAT);
+        let mut drawn = HashSet::new();
         for base in views {
             for (i, shading) in shadings.into_iter().enumerate() {
                 let renderings: &[Rendering] = if i == 2 {
@@ -3727,6 +3895,7 @@ fn twins(@builtin(global_invocation_id) id: vec3u) {
                     m.shading = shading;
                     m.rendering = rendering;
                     let case = format!("zoom {:e}, {shading:?}, {rendering}", m.zoom.x);
+                    drawn.insert(Variant::of(&m));
                     let cpu = draws_alike(&mut renderer, &device, &queue, &m, &case);
                     // The distance only darkens pixels near the boundary.
                     if shading.relief && rendering == Rendering::Smooth {
@@ -3743,7 +3912,7 @@ fn twins(@builtin(global_invocation_id) id: vec3u) {
                 }
             }
         }
-        assert!(perturbed(&renderer, true, true, false) && perturbed(&renderer, false, true, false));
+        assert!(perturbed(&drawn, true, true, false) && perturbed(&drawn, false, true, false));
     }
 
     /// Here the deltas underflow f32 once a period.
@@ -3756,7 +3925,7 @@ fn twins(@builtin(global_invocation_id) id: vec3u) {
             let mut renderer = MandelbrotRenderer::new(&device, &queue, FRACTAL_FORMAT);
             let drawn = draws_alike(&mut renderer, &device, &queue, &m, name);
             assert!(m.active_orbit().unwrap().bla.scaled());
-            assert!(perturbed(&renderer, true, false, false) && !perturbed(&renderer, false, false, false));
+            assert_eq!(reads_exponents(&Variant::of(&m)), Some(true));
             let coloured = (0..27)
                 .flat_map(|y| (0..16).map(move |x| (y * 48 + x) * 4))
                 .filter(|&i| drawn[i..i + 3] != [0, 0, 0])
@@ -3831,7 +4000,7 @@ fn twins(@builtin(global_invocation_id) id: vec3u) {
         assert!(jumping.jumps.is_some());
         let nan = [f32::NAN; 2];
         let mut degenerate = Vec::new();
-        for variant in Variant::all() {
+        for variant in every_variant() {
             let distance = match variant.shaded {
                 true => [i32::MIN as u32, f32::NAN.to_bits()],
                 false => [0; 2],
@@ -4395,7 +4564,7 @@ fn twins(@builtin(global_invocation_id) id: vec3u) {
     }
 
     fn in_pieces(device: &wgpu::Device, queue: &wgpu::Queue) -> FractalResources {
-        FractalResources::in_pieces(device, queue, FRACTAL_FORMAT, steady)
+        FractalResources::in_pieces(device, queue, FRACTAL_FORMAT, Pipelines::new(device), steady)
     }
 
     fn frame(m: &Mandelbrot, index: usize) -> Frame {
@@ -4457,7 +4626,8 @@ fn twins(@builtin(global_invocation_id) id: vec3u) {
         }
         let (device, queue) = gpu();
         let mut m = seahorse(0.01, 960, 540, 500);
-        let mut resources = FractalResources::in_pieces(&device, &queue, FRACTAL_FORMAT, quick);
+        let mut resources =
+            FractalResources::in_pieces(&device, &queue, FRACTAL_FORMAT, Pipelines::new(&device), quick);
         assert!(resources.renderer.sync(&device, &queue, &m));
         // Learns how fast the GPU is.
         for _ in 0..3 {
@@ -4503,15 +4673,11 @@ fn twins(@builtin(global_invocation_id) id: vec3u) {
             let (mut window, mut page) = (resources(&device, &queue), in_pieces(&device, &queue));
             let mut m = seahorse(zoom, 96, 64, 2000);
             (m.mapping, m.histogram) = (mapping, HistogramMode::Frozen);
-            let still = frame(&m, 0);
             for resources in [&mut window, &mut page] {
                 assert!(resources.renderer.sync(&device, &queue, &m));
                 resources.put(frame(&m, 0));
             }
             assert!(window.drawn(&device, &queue) == pieced(&mut page, (&device, &queue)).0);
-            while !page.renderer.ready(&still.uniforms, true) {
-                std::thread::yield_now();
-            }
             for step in 0..6 {
                 m.zoom_toward(0.4, 0.6, 0.96);
                 m.update_perturbation_state();
@@ -4529,27 +4695,6 @@ fn twins(@builtin(global_invocation_id) id: vec3u) {
             assert!(pieced(&mut page, (&device, &queue)).0 == window.drawn(&device, &queue));
             assert!(page.renderer.moving_points().is_none(), "the points are freed");
         }
-    }
-
-    #[test]
-    fn a_page_keeps_its_picture_until_the_next_ones_pipelines_are_built() {
-        let (device, queue) = gpu();
-        let mut page = in_pieces(&device, &queue);
-        let shallow = seahorse(0.01, 96, 64, 500);
-        assert!(page.renderer.sync(&device, &queue, &shallow));
-        page.put(frame(&shallow, 0));
-        page.draw_once(&device, &queue);
-        assert!(page.needs_render && !page.begun() && page.renderer.iterations_drawn() == 0);
-        let before = pieced(&mut page, (&device, &queue)).0;
-
-        let deep = seahorse(1e-12, 96, 64, 3000);
-        assert!(page.renderer.sync(&device, &queue, &deep));
-        page.put(frame(&deep, 0));
-        let drawn = page.renderer.iterations_drawn();
-        page.draw_once(&device, &queue);
-        assert!(page.needs_render && page.renderer.iterations_drawn() == drawn);
-        assert!(read_back(&device, &queue, page.shown().unwrap()) == before);
-        assert!(pieced(&mut page, (&device, &queue)).0 == deep.image(1));
     }
 
     #[test]

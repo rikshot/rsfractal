@@ -33,7 +33,7 @@ const TOLERANCE: f64 = 1.0 / (1u32 << 25) as f64;
 const LONGEST: u32 = 1024;
 
 /// Entries for points next to zero, each for squares half as large as the one before.
-pub(crate) const RUNGS: usize = 45;
+pub const RUNGS: usize = 45;
 
 /// The square of a point next to zero, moved by its `c`, is below `2^WIDEST_RUNG`.
 pub(crate) const WIDEST_RUNG: i32 = -8;

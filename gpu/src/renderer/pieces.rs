@@ -197,14 +197,15 @@ impl Pieces {
         if renderer.histogram.lags() {
             renderer.histogram.settle(device, queue);
         }
+        // The last frame stays on show until the page has compiled what this one needs.
+        #[cfg(target_arch = "wasm32")]
+        if self.stage.is_none() && !renderer.ready(&frame.uniforms) {
+            return false;
+        }
         if self.stage.is_none()
             && let Some(shown) = self.show_moving(renderer, (device, queue), frame)
         {
             return shown;
-        }
-        // Until its pipelines are built, the last frame stays on screen.
-        if !renderer.ready(&frame.uniforms, false) {
-            return false;
         }
         let Some(mut stage) = self.stage.take().or_else(|| Self::begin(renderer, device, frame)) else {
             return true;
@@ -294,9 +295,7 @@ impl Pieces {
         (device, queue): (&wgpu::Device, &wgpu::Queue),
         frame: &Frame,
     ) -> Option<bool> {
-        if renderer.reuses(device, queue, frame).is_none() || !renderer.ready(&frame.uniforms, true) {
-            return None;
-        }
+        renderer.reuses(device, queue, frame)?;
         if self.sent.len() >= MOVING_UNDER_WAY {
             return Some(false);
         }
@@ -453,9 +452,6 @@ mod tests {
         let mut next = |pieces: &mut Pieces| {
             m.zoom_toward(0.4, 0.6, 0.96);
             let frame = Frame::of(&m, ColourParams::of(&m), 0).moving(&m);
-            while !resources.renderer.ready(&frame.uniforms, true) {
-                std::thread::yield_now();
-            }
             pieces.advance(&mut resources.renderer, (&device, &queue), &frame)
         };
         let first = pieces.note(0.0, Part::Other);

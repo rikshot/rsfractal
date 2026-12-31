@@ -10,9 +10,6 @@ struct Cell {
     terms: array<vec4f, JUMP_TERMS / 2u>,
 }
 
-// The words of the `Shift` after each cell: 0, 3 or 5.
-override SHIFT_WORDS: u32;
-
 // The cells of the large square's upper half, row by row, then the rungs, the smaller squares, and
 // then the start of each of the view's tiles, which have no `Shift`. After those come the
 // `StripeStart`s or the `Ladder`, if the view has them.
@@ -22,13 +19,29 @@ var<storage, read> words: array<vec4f>;
 const CELL_WORDS: u32 = 1u + JUMP_TERMS / 2u;
 
 fn stride() -> u32 {
-    return CELL_WORDS + SHIFT_WORDS;
+    return CELL_WORDS + settings.shift_words;
 }
 
 fn cell_at(word: u32) -> Cell {
     let head = words[word];
     let terms = array(words[word + 1u], words[word + 2u], words[word + 3u], words[word + 4u]);
     return Cell(bitcast<u32>(head.x), bitcast<u32>(head.y), head.zw, terms);
+}
+
+// The square for points this far from zero, by the larger part, or a negative number for the largest
+// one.
+fn level_of(size: f32) -> i32 {
+    return min(settings.near - exponent_of(size), i32(settings.levels) - 1);
+}
+
+// The exponent of the width of the cells there.
+fn width_at(level: i32) -> i32 {
+    return select(settings.finest + i32(settings.levels) - 1 - level, settings.width, level < 0);
+}
+
+// Of the cells next to zero.
+fn finest() -> i32 {
+    return settings.finest;
 }
 
 // The square of a pixel's distance from its neighbours in the plane, as mantissa * 2^exponent.
@@ -53,15 +66,12 @@ struct Place {
     twice: vec2f,
 }
 
-override LARGE: u32 = CELLS * CELLS / 2u;
-override SMALL: u32 = NEAR_CELLS * NEAR_CELLS / 2u;
-override FIRST_START: u32 = LARGE + RUNGS + LEVELS * SMALL;
 const NOWHERE: u32 = 0xffffffffu;
 
 // The first word after the starts of the tiles.
 fn after_starts() -> u32 {
     let tiles = tiles_of_starts();
-    return FIRST_START * stride() + tiles.x * tiles.y * CELL_WORDS;
+    return settings.first_start * stride() + tiles.x * tiles.y * CELL_WORDS;
 }
 
 // Where a pixel's tile starts it.
@@ -70,7 +80,7 @@ fn start_place(pixel: vec2u) -> Place {
     let cell = tile_of(at);
     let e = at - (vec2f(cell) + 0.5) * TILE;
     let u = fma(vec2f(e.x), params.d_step_x, e.y * params.d_step_y);
-    let word = FIRST_START * stride() + (cell.y * tiles_of_starts().x + cell.x) * CELL_WORDS;
+    let word = settings.first_start * stride() + (cell.y * tiles_of_starts().x + cell.x) * CELL_WORDS;
     return Place(word, u * pow2(params.power), vec2f(1.0, 0.0));
 }
 
@@ -82,10 +92,10 @@ fn place_on(landing: Landing, off: vec2f) -> Place {
     let level = landing.level;
     if landing.place.x == 0.0 {
         let rung = max(WIDEST_RUNG - exponent_of(chebyshev(square)), 0);
-        return Place(select(NOWHERE, (LARGE + u32(rung)) * stride(), rung < i32(RUNGS)), square, twice);
+        return Place(select(NOWHERE, (settings.large + u32(rung)) * stride(), rung < i32(RUNGS)), square, twice);
     }
-    let cells = i32(select(NEAR_CELLS, CELLS, level < 0));
-    let first = select(LARGE + RUNGS + u32(max(level, 0)) * SMALL, 0u, level < 0);
+    let cells = i32(select(settings.near_cells, settings.cells, level < 0));
+    let first = select(settings.large + RUNGS + u32(max(level, 0)) * settings.small, 0u, level < 0);
     // Below the real axis a point uses the cell of its opposite.
     let place = vec2i(select(landing.place, -landing.place, landing.place.y < 0.0));
     let cell = (place + cells) >> vec2u(1u);
@@ -120,7 +130,7 @@ fn entered(place: Place, cell: Cell, off: vec2f) -> Entry {
     let scale = bitcast<f32>(cell.head & SCALE);
     let u = place.square * scale;
     let across = place.twice * scale;
-    if SHIFT_WORDS == 0u {
+    if settings.shift_words == 0u {
         return Entry(u, across, vec2f(scale, 0.0));
     }
     // `Shift::applied`
@@ -131,7 +141,7 @@ fn entered(place: Place, cell: Cell, off: vec2f) -> Entry {
     var m0 = second.xy;
     var m1 = second.zw;
     var more = array(vec4f(0.0, 0.0, 0.0, 0.0), vec4f(0.0, 0.0, 0.0, 0.0));
-    if SHIFT_WORDS == 5u {
+    if settings.shift_words == 5u {
         more = array(words[word + 3u], words[word + 4u]);
         k3 = along(u, more[0].xy, k3);
         m0 = along(off, more[1].zw, m0);

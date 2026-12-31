@@ -1,7 +1,7 @@
 //! The GPU renderer, shared by the native window and the web page.
 
 #[cfg(target_arch = "wasm32")]
-mod background;
+mod compile;
 pub mod device;
 mod renderer;
 #[cfg(all(any(test, feature = "testing"), not(target_arch = "wasm32")))]
@@ -9,8 +9,8 @@ pub mod testing;
 mod timer;
 
 pub use renderer::{
-    Accumulation, ColourParams, FRACTAL_FORMAT, FractalResources, Frame, MandelbrotRenderer, PaletteKey, Planes,
-    Uniforms, cleared, read_back, texture,
+    Accumulation, ColourParams, FRACTAL_FORMAT, FractalResources, Frame, MandelbrotRenderer, PaletteKey, Pipelines,
+    Planes, Uniforms, cleared, read_back, texture,
 };
 pub use timer::GpuTimer;
 pub use wgpu;

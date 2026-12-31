@@ -51,12 +51,12 @@ impl Layout {
     }
 
     /// The cells of the largest square.
-    pub(crate) fn large(&self) -> usize {
+    pub fn large(&self) -> usize {
         self.cells * self.cells / 2
     }
 
     /// The cells of a smaller square.
-    pub(crate) fn small(&self) -> usize {
+    pub fn small(&self) -> usize {
         self.near_cells * self.near_cells / 2
     }
 

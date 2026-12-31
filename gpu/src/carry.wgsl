@@ -1,5 +1,5 @@
 // Copies the points a lattice keeps from the last frame, and lists the rest for the fractal
-// shaders to iterate (LISTED in pixels.wgsl).
+// shaders to iterate (`listed` in pixels.wgsl).
 
 // Must match `Carry` in lattice.rs.
 struct Carry {

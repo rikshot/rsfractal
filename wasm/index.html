@@ -29,6 +29,77 @@
             touch-action: none;
         }
 
+        #loading {
+            position: fixed;
+            inset: 0;
+            display: grid;
+            place-content: center;
+            gap: 0.75rem;
+            background: black;
+            color: #aaa;
+            font-family: sans-serif;
+            text-align: center;
+        }
+
+        #loading[hidden] {
+            display: none;
+        }
+
+        #gpu {
+            width: 30rem;
+            max-width: calc(100vw - 2rem);
+            box-sizing: border-box;
+            padding: 1.75rem;
+            border: 1px solid #555;
+            border-radius: 0.75rem;
+            background: #1b1b1b;
+            color: #ddd;
+            font: 1rem/1.5 sans-serif;
+        }
+
+        #gpu::backdrop {
+            background: rgb(0 0 0 / 75%);
+        }
+
+        #gpu h1 {
+            margin: 0 0 0.25rem;
+            color: white;
+            font-size: 1.4rem;
+        }
+
+        #gpu button,
+        #gpu a {
+            display: block;
+            width: 100%;
+            box-sizing: border-box;
+            margin-top: 0.75rem;
+            padding: 0.9rem 1rem;
+            border: 1px solid #555;
+            border-radius: 0.5rem;
+            background: #2a2a2a;
+            color: #ddd;
+            font: inherit;
+            text-align: center;
+            text-decoration: none;
+            cursor: pointer;
+        }
+
+        #gpu a {
+            border-color: #ffb454;
+            background: #ffb454;
+            color: black;
+            font-weight: bold;
+        }
+
+        #gpu code {
+            display: block;
+            padding: 0.25rem 0.5rem;
+            background: black;
+            color: white;
+            overflow-wrap: anywhere;
+            user-select: all;
+        }
+
         #message {
             position: fixed;
             inset: 0 0 auto;
@@ -43,6 +114,29 @@
 
 <body>
     <canvas id="view"></canvas>
+    <!-- page.rs fills it as the shaders compile, and hides it once there is a picture. -->
+    <div id="loading" role="status">
+        <label for="progress">Loading…</label>
+        <progress id="progress"></progress>
+    </div>
+    <!-- initializer.js shows it at once if a browser on Windows may have picked the slower of two GPUs. -->
+    <dialog id="gpu">
+        <h1>Which graphics card?</h1>
+        <div id="gpu-choice">
+            Your browser picked <b class="maker"></b> graphics. If you also have a fast card, use that one.
+            <a href="ms-settings:display-advancedgraphics">Use the fast card</a>
+        </div>
+        <div id="gpu-steps" hidden>
+            Only Windows can switch <b class="browser"></b> over. In the settings that just opened:
+            <ol>
+                <li>Pick <b class="browser"></b> in the list. If it isn't there, add a desktop app:
+                    <code></code></li>
+                <li>Set it to <b>High performance</b>.</li>
+                <li>Quit <b class="browser"></b> completely, and open this page again.</li>
+            </ol>
+        </div>
+        <button>Keep <span class="maker"></span></button>
+    </dialog>
     <!-- Shown when the app cannot run. page.rs and initializer.js replace the text for other errors. -->
     <p id="message" role="alert" hidden>
         rsfractal runs on WebAssembly threads, which a browser allows only on a cross-origin isolated page, and this one

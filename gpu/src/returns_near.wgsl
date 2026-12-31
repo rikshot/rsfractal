@@ -1,9 +1,6 @@
 // The inner view of a bent minibrot for pixels that follow the reference from return to return, by
 // how far they are from it. Must match `Map::follow` in returns.rs bit for bit.
 
-// Whether pixels jump once they are far enough from their neighbours.
-override JUMPS: bool;
-
 struct Sums {
     // The terms without tau: at the reference, and how much they differ at the pixel, divided by the
     // difference of the two zeta^2.
@@ -27,25 +24,17 @@ fn add_term(s: ptr<function, Sums>, v_near: vec2f, v: vec2f, alone: vec2f, with_
     );
 }
 
-// Written out, as a loop is slower.
+// Written out, as `bend_of` is.
 fn summed(v_near: vec2f, v: vec2f, alone: ptr<function, Own>, with_tau: ptr<function, Own>) -> Sums {
     var sums: Sums;
-    if DEGREE >= 8u {
+    if settings.degree > 5u {
         add_term(&sums, v_near, v, (*alone)[8], (*with_tau)[8]);
-    }
-    if DEGREE >= 7u {
         add_term(&sums, v_near, v, (*alone)[7], (*with_tau)[7]);
-    }
-    if DEGREE >= 6u {
         add_term(&sums, v_near, v, (*alone)[6], (*with_tau)[6]);
     }
-    if DEGREE >= 5u {
+    if settings.degree > 2u {
         add_term(&sums, v_near, v, (*alone)[5], (*with_tau)[5]);
-    }
-    if DEGREE >= 4u {
         add_term(&sums, v_near, v, (*alone)[4], (*with_tau)[4]);
-    }
-    if DEGREE >= 3u {
         add_term(&sums, v_near, v, (*alone)[3], (*with_tau)[3]);
     }
     add_term(&sums, v_near, v, (*alone)[2], (*with_tau)[2]);
@@ -55,13 +44,27 @@ fn summed(v_near: vec2f, v: vec2f, alone: ptr<function, Own>, with_tau: ptr<func
     return sums;
 }
 
+fn alone_term(i: u32) -> vec2f {
+    if i > settings.degree {
+        return vec2f(0.0, 0.0);
+    }
+    return term(i, 0u);
+}
+
+// The terms with tau, over tau.
+fn term_with_tau(tau: vec2f, i: u32) -> vec2f {
+    var sum = vec2f(0.0, 0.0);
+    for (var j = i32(settings.degree) - i32(i); j >= 1; j--) {
+        sum = along(tau, sum, term(i, u32(j)));
+    }
+    return sum;
+}
+
 @compute @workgroup_size(WORKGROUP)
 fn iterate() {
+    let jumps = settings.jumps != 0u;
     let pixels = region_pixels();
-    var alone: Own;
-    for (var i = 0u; i <= DEGREE; i++) {
-        alone[i] = term(i, 0u);
-    }
+    var alone = Own(alone_term(0u), alone_term(1u), alone_term(2u), alone_term(3u), alone_term(4u), alone_term(5u), alone_term(6u), alone_term(7u), alone_term(8u));
 
     var pixel: vec2u;
     var tau: vec2f;
@@ -101,13 +104,7 @@ fn iterate() {
                 continue;
             }
             tau = place(at, params.tau_x, params.tau_y, params.tau_origin);
-            for (var i = 0u; i <= DEGREE; i++) {
-                var sum = vec2f(0.0, 0.0);
-                for (var j = DEGREE - i; j >= 1u; j--) {
-                    sum = along(tau, sum, term(i, j));
-                }
-                with_tau[i] = sum;
-            }
+            with_tau = Own(term_with_tau(tau, 0u), term_with_tau(tau, 1u), term_with_tau(tau, 2u), term_with_tau(tau, 3u), term_with_tau(tau, 4u), term_with_tau(tau, 5u), term_with_tau(tau, 6u), term_with_tau(tau, 7u), term_with_tau(tau, 8u));
             off = vec2f(0.0, 0.0);
             m = 0u;
             n = 0u;
@@ -124,15 +121,15 @@ fn iterate() {
             trap = trap_at(full);
             spread = Spread(1.0, select(-0x40000000, start.spread, start.n > 0u));
             done = false;
-            if JUMPS {
+            if jumps {
                 c = c_at(at);
                 jump_off = tau + params.jump_offset;
                 own_terms(tau, &own, &own_slopes);
                 ready = params.landing;
             }
         }
-        if JUMPS && walk.state == JUMPING {
-            walk_on(&walk, c, jump_off, &own, &own_slopes);
+        if jumps && walk.state == JUMPING {
+            walk_some(&walk, c, jump_off, &own, &own_slopes);
             if walk.state == JUMPING {
                 continue;
             }
@@ -155,7 +152,7 @@ fn iterate() {
         var escaped = false;
         var size = 0.0;
         for (var i = min(RETURNS, params.max_iterations - n); i > 0u; i--) {
-            if JUMPS && spread.exponent >= ready {
+            if jumps && spread.exponent >= ready {
                 walk = Walk(landing_beside(near, off, tail_at(m)).at, n, spread, dz, vec2f(0.0, 0.0), 0.0, JUMPING);
                 break;
             }

@@ -15,9 +15,9 @@ const STRIPE_STEPS: u32 = 16u;
 
 // The point z + tail + S*w.
 fn split_near(z: vec2f, tail: vec2f, w: vec2f) -> Split {
-    let whole = floor(z * pow2(-WIDTH)) + 0.5;
-    let off = fma(-whole, vec2f(pow2(WIDTH)), z);
-    return settled(whole * pow2(WIDTH), fma(vec2f(S), w, off + tail));
+    let whole = floor(z * pow2(-settings.width)) + 0.5;
+    let off = fma(-whole, vec2f(pow2(settings.width)), z);
+    return settled(whole * pow2(settings.width), fma(vec2f(S), w, off + tail));
 }
 
 struct Orbit {
@@ -109,7 +109,7 @@ fn iterate() {
         if done || again {
             o.least = 1.0;
             phase = 0u;
-            if NESTED {
+            if settings.nested != 0u {
                 let entered = entered_from_inner(pixel);
                 let left = entered.left;
                 n = left.n;
@@ -193,7 +193,7 @@ fn iterate() {
                 break;
             }
             if steps > 0u && (cell.head & ESCAPES) != 0u {
-                if WITHIN {
+                if settings.within != 0u {
                     // Not &o.at: for Vulkan, naga panics on a pointer to a part of a variable.
                     var point = o.at;
                     n += step_out(&point, fma(vec2f(S), d, reference[1]), cap - n);

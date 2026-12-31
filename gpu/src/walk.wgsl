@@ -21,7 +21,7 @@ struct Walk {
 }
 
 // `off` is the pixel's c' from the table's.
-fn walk_on(walk: ptr<function, Walk>, c: Split, off: vec2f, own: ptr<function, Own>, own_slopes: ptr<function, Own>) {
+fn walk_on(walk: ptr<function, Walk>, c: Split, off: vec2f, own: ptr<function, Own>, own_slopes: ptr<function, Own>, degree: u32) {
     for (var i = 0u; i < ROUNDS; i++) {
         if (*walk).n >= params.max_iterations {
             (*walk).state = STAYS;
@@ -45,9 +45,9 @@ fn walk_on(walk: ptr<function, Walk>, c: Split, off: vec2f, own: ptr<function, O
         }
         let full = at.base + at.rest;
         let v = squared_once(full);
-        let bend = bend_of(own, v);
-        let by_v = slope_of(own, v);
-        let by_tau = bend_of(own_slopes, v);
+        let bend = bend_of(own, v, degree);
+        let by_v = slope_of(own, v, degree);
+        let by_tau = bend_of(own_slopes, v, degree);
         let slope = cmul(2.0 * full, vec2f(1.0 + by_v.x, by_v.y));
         let there = squared_landing(at, Split(c.base, c.rest + bend));
         let farther = times((*walk).spread, norm_sq(slope));
@@ -67,5 +67,16 @@ fn walk_on(walk: ptr<function, Walk>, c: Split, off: vec2f, own: ptr<function, O
             (*walk).state = LEFT;
             return;
         }
+    }
+}
+
+// A loop for each of three degrees, as a branch within it would slow every step.
+fn walk_some(walk: ptr<function, Walk>, c: Split, off: vec2f, own: ptr<function, Own>, own_slopes: ptr<function, Own>) {
+    if settings.degree > 5u {
+        walk_on(walk, c, off, own, own_slopes, 8u);
+    } else if settings.degree > 2u {
+        walk_on(walk, c, off, own, own_slopes, 5u);
+    } else {
+        walk_on(walk, c, off, own, own_slopes, 2u);
     }
 }

@@ -171,7 +171,7 @@ mod tests {
     use crate::flight::Flight;
     use crate::work::thread;
     use rsfractal_gpu::testing::{gpu, seahorse, small_gpu, unbindable};
-    use rsfractal_gpu::{FRACTAL_FORMAT, read_back};
+    use rsfractal_gpu::{FRACTAL_FORMAT, Pipelines, read_back};
     use rsfractal_mandelbrot::flight;
     use rsfractal_mandelbrot::histogram::HistogramMode;
     use rsfractal_mandelbrot::mandelbrot::{Coloring, Mapping};
@@ -198,7 +198,7 @@ mod tests {
     impl Browser {
         fn new((device, queue): (wgpu::Device, wgpu::Queue)) -> Self {
             Self {
-                resources: FractalResources::in_pieces(&device, &queue, FRACTAL_FORMAT, clock),
+                resources: FractalResources::in_pieces(&device, &queue, FRACTAL_FORMAT, Pipelines::new(&device), clock),
                 device,
                 queue,
             }
@@ -275,16 +275,13 @@ mod tests {
         screen.rest(&mut page);
         let reuses = |screen: &Browser| screen.resources.renderer.moving_points().is_some();
         for (exact_ms, heavy) in [(1.0, false), (100.0, true)] {
-            let start = Instant::now();
-            loop {
+            // The GPU may have to finish the last frame first.
+            for _ in 0..50 {
                 screen.resources.renderer.set_exact_ms(exact_ms, (64, 48));
                 page.viewer.by_hand().zoom_toward(0.5, 0.5, 0.99);
                 page.viewer.moved = Some(web_time::Instant::now());
                 screen.frame(&mut page);
-                // The pipelines are built meanwhile.
-                if reuses(&screen) || start.elapsed() > Duration::from_secs(if heavy { 20 } else { 1 }) {
-                    break;
-                }
+                std::thread::sleep(Duration::from_millis(1));
             }
             assert_eq!(reuses(&screen), heavy);
         }

@@ -2,11 +2,12 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use eframe::{WebRunner, egui, egui_wgpu};
 use js_sys::Reflect;
 use rsfractal_gpu::device::request;
-use rsfractal_gpu::{FractalResources, wgpu};
+use rsfractal_gpu::{FractalResources, Pipelines, wgpu};
 use rsfractal_mandelbrot::mandelbrot::Mandelbrot;
 use rsfractal_mandelbrot::series::spare_this_thread;
 use rsfractal_viewer::{Canvas, Page, paint};
@@ -21,6 +22,13 @@ use crate::state::{self, Address};
 
 /// Safari refuses more than 100 `replaceState` calls in 30 s.
 const TICK_MS: i32 = 400;
+
+/// How long the page has to be left alone before it compiles more shaders, or Firefox would stall between two turns of the
+/// wheel.
+const QUIET: Duration = Duration::from_secs(1);
+
+/// How soon to look again whether one is compiled.
+const COMPILING: Duration = Duration::from_millis(50);
 
 /// In CSS pixels. The panel starts hidden on a page narrower than this.
 const NARROW: f64 = 700.0;
@@ -67,14 +75,14 @@ async fn run(view: Mandelbrot, gpu: Option<Gpu>, standing: Vec<String>) -> Resul
         renderer: eframe::Renderer::Glow,
         ..Default::default()
     };
-    let mut lost = None;
+    let (mut lost, mut pipelines) = (None, None);
     if let Some(gpu) = gpu {
         options.renderer = eframe::Renderer::Wgpu;
         options.wgpu_options.wgpu_setup = egui_wgpu::WgpuSetup::Existing(gpu.setup);
-        lost = Some(gpu.lost);
+        (lost, pipelines) = (Some(gpu.lost), Some(gpu.pipelines));
     }
     let app = move |context: &eframe::CreationContext| -> Result<Box<dyn eframe::App>, _> {
-        Ok(Box::new(App::new(context, view, lost, standing)))
+        Ok(Box::new(App::new(context, view, lost, pipelines, standing)))
     };
     RUNNER
         .with(WebRunner::clone)
@@ -86,6 +94,8 @@ async fn run(view: Mandelbrot, gpu: Option<Gpu>, standing: Vec<String>) -> Resul
 struct Gpu {
     setup: egui_wgpu::WgpuSetupExisting,
     lost: Arc<AtomicBool>,
+    /// With what most views need compiled.
+    pipelines: Arc<Pipelines>,
 }
 
 impl Gpu {
@@ -105,13 +115,15 @@ impl Gpu {
             log::error!("The GPU was lost ({reason:?}): {message}");
             flag.store(true, Ordering::Relaxed);
         });
+        let pipelines = Pipelines::new(&device);
+        pipelines.compile(loading).await;
         let setup = egui_wgpu::WgpuSetupExisting {
             instance,
             adapter,
             device,
             queue,
         };
-        Some(Self { setup, lost })
+        Some(Self { setup, lost, pipelines })
     }
 }
 
@@ -124,7 +136,10 @@ struct App {
     context: egui::Context,
     standing: Vec<String>,
     notice: Option<String>,
-    precompiling: bool,
+    /// The loading screen is on show, until there is a picture.
+    loading: bool,
+    /// When there was last something to draw, or any input.
+    busy: Instant,
 }
 
 #[derive(Clone, Copy)]
@@ -138,6 +153,7 @@ impl App {
         context: &eframe::CreationContext,
         view: Mandelbrot,
         lost: Option<Arc<AtomicBool>>,
+        pipelines: Option<Arc<Pipelines>>,
         standing: Vec<String>,
     ) -> Self {
         let gpu = context.wgpu_render_state.as_ref();
@@ -156,13 +172,14 @@ impl App {
             context: context.egui_ctx.clone(),
             standing,
             notice: None,
-            precompiling: false,
+            loading: true,
+            busy: Instant::now(),
         };
         app.follow_link();
-        if let Some(state) = gpu {
+        if let Some((state, pipelines)) = gpu.zip(pipelines) {
             let (device, queue) = (&state.device, &state.queue);
             let clock = || eframe::web::now_sec() * 1e3;
-            let resources = FractalResources::in_pieces(device, queue, state.target_format, clock);
+            let resources = FractalResources::in_pieces(device, queue, state.target_format, pipelines, clock);
             paint::install(&mut state.renderer.write(), resources);
         }
         app
@@ -237,14 +254,25 @@ impl eframe::App for App {
             Some(state) => {
                 let mut renderer = state.renderer.write();
                 let resources = paint::resources(&mut renderer);
-                // Once the first frame has what it needs.
-                if !self.precompiling && resources.shown().is_some() && !resources.needs_render {
-                    self.precompiling = true;
-                    resources.renderer.precompile();
+                let next = self.page.prepare(Canvas::Gpu(&state.device, &state.queue, resources));
+                if self.loading && resources.shown().is_some() {
+                    self.loading = false;
+                    loaded();
                 }
-                self.page.prepare(Canvas::Gpu(&state.device, &state.queue, resources))
+                if next.is_some() || ui.input(|input| !input.events.is_empty()) {
+                    self.busy = Instant::now();
+                }
+                next.or_else(|| match QUIET.checked_sub(self.busy.elapsed()) {
+                    Some(wait) => Some(wait),
+                    None => resources.renderer.compile_another().then_some(COMPILING),
+                })
             }
-            None => self.page.prepare(Canvas::Texture(ui.ctx())),
+            None => {
+                if std::mem::take(&mut self.loading) {
+                    loaded();
+                }
+                self.page.prepare(Canvas::Texture(ui.ctx()))
+            }
         };
         if let Some(delay) = next {
             ui.ctx().request_repaint_after(delay);
@@ -300,8 +328,26 @@ async fn go_on_without_gpu(view: Mandelbrot) {
     }
 }
 
+/// Shows how many shaders are compiled, and of how many.
+fn loading(done: usize, all: usize) {
+    if let Some(bar) = document().query_selector("#loading progress").ok().flatten() {
+        let _ = bar.set_attribute("max", &all.to_string());
+        let _ = bar.set_attribute("value", &done.to_string());
+    }
+    if let Some(label) = document().query_selector("#loading label").ok().flatten() {
+        label.set_text_content(Some("Compiling shaders…"));
+    }
+}
+
+fn loaded() {
+    if let Some(screen) = document().get_element_by_id("loading") {
+        let _ = screen.set_attribute("hidden", "");
+    }
+}
+
 fn say(message: &str) {
     log::error!("{message}");
+    loaded();
     if let Some(place) = document().get_element_by_id("message") {
         place.set_text_content(Some(message));
         let _ = place.remove_attribute("hidden");

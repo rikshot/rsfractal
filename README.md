@@ -30,11 +30,21 @@ on a narrow screen, with a button to bring it back.
 A browser forbids its page to wait, so what the window does in place is done a
 piece at a time here: a frame is cut into pieces, of which the GPU gets some
 40 ms at a time, and the benchmark's steps, new references and the CPU's frames
-are worked out on the pool, while the last frame stays on show. So it does until
-the shaders for a new kind of view are compiled, which happens in the background
-too. The pictures are the window's own, but for the last bit of the arithmetic,
-as WebAssembly has no fused multiply-add. A frame the CPU draws is refined only
-up to about 4K UHD.
+are worked out on the pool, while the last frame stays on show. A loading
+screen covers the page until the shaders that most views need are compiled and
+the first picture is there. Those for shading and stripes follow one by one in
+the background, whenever the page is left alone for a second, or at once when a
+view needs them; until then the last frame stays on show. Each takes a fraction of a second, so there
+are few: only shading and stripes are compiled in or left out, and the loops read
+the rest from a uniform (`Settings` in `gpu/src/renderer.rs`). The pictures are
+the window's own, but for the last bit of the arithmetic, as WebAssembly has no
+fused multiply-add. A frame the CPU draws is refined only up to about 4K UHD.
+
+On a PC with two GPUs, browsers on Windows draw every page with the slower one,
+whatever the page asks for, unless they are set to High performance in Windows'
+graphics settings. So the page asks which one to use before anything else, if the
+GPU is one of AMD's or Intel's that may be the slower of two
+(`wasm/initializer.js`), and opens those settings for the other.
 
 The address follows the view: its fragment is a link to it, so a copied
 address opens the same view, drawn at the opening page's own size. A new view's
@@ -373,8 +383,7 @@ to detect.
   pixels but workers: each takes the next pixel nobody has, iterates it, and
   takes another (`gpu/src/pixels.wgsl`). A GPU runs its invocations in groups
   that last as long as their slowest member. Down to a zoom of about 1e-27 one
-  scale holds all that a pixel computes, and the shader is built without what
-  moves it. A view that jumps has a loop of its own (`gpu/src/jump.wgsl`), which
+  scale holds all that a pixel computes, and the loop skips what moves it. A view that jumps has a loop of its own (`gpu/src/jump.wgsl`), which
   leaves pixels that have to follow the reference to `follow.wgsl`, and one that
   takes exact steps a shorter one (`gpu/src/alone.wgsl`); the few pixels these
   can't draw go through the full one.

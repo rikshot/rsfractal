@@ -1,15 +1,4 @@
-// Points held in two parts, as in cells.rs.
-
-// The square for points this far from zero, by the larger part, or a negative number for the largest
-// one.
-fn level_of(size: f32) -> i32 {
-    return min(NEAR - exponent_of(size), i32(LEVELS) - 1);
-}
-
-// The exponent of the width of the cells there.
-fn width_at(level: i32) -> i32 {
-    return select(FINEST + i32(LEVELS) - 1 - level, WIDTH, level < 0);
-}
+// Points held in two parts, as in cells.rs. A shader has its own `level_of`, `width_at` and `finest`, for its `Layout`.
 
 // A point as the centre of a cell near it and the rest.
 struct Split {
@@ -39,7 +28,7 @@ fn landing_beside(base: vec2f, rest: vec2f, tail: vec2f) -> Landing {
     let half = width_at(level) - 1;
     let wide = pow2(half);
     let per_half = pow2(-half);
-    if size < pow2(FINEST) {
+    if size < pow2(finest()) {
         return Landing(Split(vec2f(0.0, 0.0), z), level, vec2f(0.0, 0.0));
     }
     // A point on an edge belongs to the cell farther from zero, as its square does.

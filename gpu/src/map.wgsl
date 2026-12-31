@@ -42,9 +42,6 @@ var map: texture_2d<u32>;
 @group(3) @binding(2)
 var black: texture_2d<u32>;
 
-// The highest degree of the terms.
-override DEGREE: u32;
-
 // Returns between checks for a finished pixel.
 const RETURNS: u32 = 16u;
 

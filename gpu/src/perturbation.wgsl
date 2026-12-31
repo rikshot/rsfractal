@@ -22,19 +22,6 @@ var<storage, read> bla_radii: array<u32>;
 @group(1) @binding(0)
 var<storage, read> stripe_table: array<f32>;
 
-// Whether any run has a nonzero coefficient_exponent.
-override SCALED_RUNS: bool;
-
-// Whether one scale fits the whole view (`fixed_scale` in perturbation.rs).
-override FIXED_SCALE: bool;
-
-// Whether the one-scale loop takes runs. An override, because the code slows the loop even when
-// not taken.
-override RUNS: bool;
-
-// Whether to detect pixels settling inside the set.
-override WATCHED: bool;
-
 // Saturates the value, not the exponent: -k can be in the hundreds, and scale_by would then
 // reject valid runs.
 fn scaled_radius(word: u32, k: i32) -> f32 {
@@ -254,9 +241,13 @@ const TABLE_PASSES: u32 = 512u;
 // No cardioid test: the view centre is too imprecise in f32.
 @compute @workgroup_size(WORKGROUP)
 fn iterate() {
+    let watched = settings.watched != 0u;
+    let fixed_scale = settings.fixed_scale != 0u;
+    let runs = settings.runs != 0u;
+    let scaled_runs = settings.scaled_runs != 0u;
     let k0 = params.scale_exponent;
-    let k_start = select(k0, k0 / 2, FIXED_SCALE);
-    let one_k = select(PINNED, k_start, FIXED_SCALE);
+    let k_start = select(k0, k0 / 2, fixed_scale);
+    let one_k = select(PINNED, k_start, fixed_scale);
     let one_s = ldexp(1.0, one_k);
     let one_s_sq = one_s * one_s;
     let one_s_inverse = ldexp(1.0, -one_k);
@@ -309,13 +300,13 @@ fn iterate() {
             n = 0u;
             z = vec2f(0.0, 0.0);
             full = vec2f(0.0, 0.0);
-            if WATCHED {
+            if watched {
                 watch = watch_new();
             }
             if SHADED {
                 dz = dz_new();
             }
-            if SHADED || WATCHED {
+            if SHADED || watched {
                 twice_z = Rescaled(vec2f(0.0, 0.0), 0);
             }
             if STRIPED {
@@ -323,7 +314,7 @@ fn iterate() {
             }
             escaped = false;
             done = false;
-            pinned = FIXED_SCALE;
+            pinned = fixed_scale;
             let start = start_of(centre_of(pixel));
             // Stripe sums need every iteration.
             if !STRIPED && start.n > 0u {
@@ -332,7 +323,7 @@ fn iterate() {
                 m = start.m;
                 n = start.n;
                 z = reference[m];
-                if FIXED_SCALE {
+                if fixed_scale {
                     w = scaled(w, k - k_start);
                     k = k_start;
                 } else {
@@ -347,15 +338,15 @@ fn iterate() {
                 if SHADED {
                     dz = dz_of(start);
                 }
-                if WATCHED {
+                if watched {
                     watch.next = max(CONTRACTION_START, 2u << firstLeadingBit(n));
                 }
-                if SHADED || WATCHED {
+                if SHADED || watched {
                     twice_z = twice(full, m, w, k);
                 }
             }
         }
-        // The one-scale loop: all of a FIXED_SCALE pixel, or the rest of one that outgrew the
+        // The one-scale loop: all of a fixed_scale pixel, or the rest of one that outgrew the
         // table.
         var passes = 0u;
         if pinned {
@@ -363,30 +354,30 @@ fn iterate() {
             done = n >= cap;
         }
         for (var i = 0u; i < passes; i++) {
-            if RUNS && (n >= cap || m + 1u >= orbit_len) {
+            if runs && (n >= cap || m + 1u >= orbit_len) {
                 break;
             }
             // Runs start at odd indices, and must land on a stored reference value.
             var found = vec2u(1u, 0u);
-            if RUNS && (m & 1u) == 1u {
+            if runs && (m & 1u) == 1u {
                 found = bla_lookup(m, norm_sq(w), one_k, min(cap - n, orbit_len - 1u - m));
             }
             let stride = found.x;
-            let ran = RUNS && stride > 1u;
+            let ran = runs && stride > 1u;
             var next: vec2f;
             if ran {
                 next = run(found.y, w, at_k.d);
             } else {
                 next = exact_step(z, full, w, at_k.d);
             }
-            if !FIXED_SCALE && chebyshev(next) < pinned_least {
+            if !fixed_scale && chebyshev(next) < pinned_least {
                 // Unpin, and redo this step in the table loop.
                 pinned = false;
                 at_k.tiny = OUT_OF_RANGE;
                 break;
             }
             w = next;
-            if WATCHED && n > 0u {
+            if watched && n > 0u {
                 if ran {
                     watch = watch_apply(watch, bla_coefficients[found.y].xy, 0);
                 } else {
@@ -406,7 +397,7 @@ fn iterate() {
             z = reference[m];
             full = fma(vec2f(one_s), w, z);
             full_norm_sq = norm_sq(full);
-            if SHADED || WATCHED {
+            if SHADED || watched {
                 twice_z = twice(full, m, w, one_k);
             }
             if STRIPED {
@@ -418,7 +409,7 @@ fn iterate() {
                 done = true;
                 break;
             }
-            if WATCHED && n >= watch.next {
+            if watched && n >= watch.next {
                 if watch_settled(watch) {
                     done = true;
                     break;
@@ -430,7 +421,7 @@ fn iterate() {
                 w = full * one_s_inverse;
                 m = 0u;
                 z = vec2f(0.0, 0.0);
-                if !FIXED_SCALE && norm_sq(w) < pinned_least * pinned_least {
+                if !fixed_scale && norm_sq(w) < pinned_least * pinned_least {
                     break;
                 }
             }
@@ -442,7 +433,7 @@ fn iterate() {
                 z = vec2f(0.0, 0.0);
             }
             let mag_sq = norm_sq(w);
-            if !FIXED_SCALE && m == 0u && mag_sq < pinned_least * pinned_least {
+            if !fixed_scale && m == 0u && mag_sq < pinned_least * pinned_least {
                 // Small enough for the table again.
                 let shift = select(clamp(exponent_of(mag_sq) >> 1u, -CEILING, CEILING), 0, mag_sq < 1.17549435e-38);
                 w = scaled(w, -shift);
@@ -453,7 +444,7 @@ fn iterate() {
             done = n >= cap;
         }
         // The table loop, whose scale follows the correction.
-        for (var i = 0u; !FIXED_SCALE && !pinned && !done && i < TABLE_PASSES; i++) {
+        for (var i = 0u; !fixed_scale && !pinned && !done && i < TABLE_PASSES; i++) {
             if n >= cap {
                 done = true;
                 break;
@@ -467,7 +458,7 @@ fn iterate() {
             var exponent = 0;
             if stride > 1u {
                 next = run(found.y, w, at_k.d);
-                if SCALED_RUNS {
+                if scaled_runs {
                     exponent = coefficient_exponent(found.y);
                 }
             } else {
@@ -490,7 +481,7 @@ fn iterate() {
             } else {
                 w = next;
             }
-            if WATCHED && n > 0u {
+            if watched && n > 0u {
                 if stride > 1u {
                     watch = watch_apply(watch, bla_coefficients[found.y].xy, exponent);
                 } else {
@@ -511,7 +502,7 @@ fn iterate() {
             z = reference[m];
             full = fma(vec2f(at_k.s), w, z);
             full_norm_sq = norm_sq(full);
-            if SHADED || WATCHED {
+            if SHADED || watched {
                 twice_z = twice(full, m, w, k);
             }
             if STRIPED {
@@ -522,7 +513,7 @@ fn iterate() {
                 done = true;
                 break;
             }
-            if WATCHED && n >= watch.next {
+            if watched && n >= watch.next {
                 if watch_settled(watch) {
                     done = true;
                     break;

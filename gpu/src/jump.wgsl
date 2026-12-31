@@ -41,7 +41,7 @@ fn iterate() {
             }
             off = off_of(pixel);
             state = JUMPING;
-            if NESTED {
+            if settings.nested != 0u {
                 let entered = entered_from_inner(pixel);
                 let left = entered.left;
                 place = place_of(left.at, off);
@@ -78,7 +78,7 @@ fn iterate() {
             }
             let landed = jump(cell, entry.u);
             if n > 0u && steps > 0u && (cell.head & ESCAPES) != 0u {
-                if WITHIN {
+                if settings.within != 0u {
                     z = 0.5 * place.twice;
                     var at = Point(z, norm_sq(z), dz);
                     n += step_out(&at, fma(vec2f(S), moved_c(pixel), reference[1]), cap - n);
@@ -120,7 +120,8 @@ fn iterate() {
         if state == LOST {
             stray(pixel);
         } else if state != JUMPING {
-            finish(pixel, state == ESCAPED && n < cap, n, size, select(vec2f(1.0, 0.0), z, WITHIN), 0.0, dz);
+            let left = select(vec2f(1.0, 0.0), z, settings.within != 0u);
+            finish(pixel, state == ESCAPED && n < cap, n, size, left, 0.0, dz);
         }
     }
 }

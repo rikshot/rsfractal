@@ -135,8 +135,9 @@ the picture to be the one its address gives when opened afresh. In Chromium it
 also crashes the GPU's process, which the page has to outlive. By GPU it flies
 the benchmark, too, which must show at least 30 new pictures a second.
 
-- Firefox has a GPU only in a window, so one opens for a while. It needs a
-  screen of scale 2, such as a Mac's own.
+- Firefox has a GPU only in a window, so one opens for a while.
+- The pages have two pixels to a point on a Mac, as its screen does, and one
+  elsewhere.
 - The shaders are changed a little on every page, or macOS would take them from
   its cache, and no test would see what a first visitor does.
 - The pictures are kept in `target/browsers`.
