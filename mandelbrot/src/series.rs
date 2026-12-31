@@ -38,15 +38,25 @@ const SHORTEST: usize = 8;
 /// Pixels a side.
 pub const TILE: usize = 64;
 
-/// The smallest tiles that a lone thread, such as a browser's main thread, carries on. Smaller ones start where these end.
-const LONE_TILE: usize = 256;
+/// The smallest tiles that a thread carries on after [`spare_this_thread`]. Smaller ones start where these end.
+const SPARING_TILE: usize = 256;
 
 /// The most iterations that all tiles of a size carry on together. Inside the set they could go on for the whole
 /// budget.
 const WORK: usize = 1 << 18;
 
-/// The same for a lone thread.
-const LONE_WORK: usize = 1 << 16;
+/// The same after [`spare_this_thread`].
+const SPARING_WORK: usize = 1 << 16;
+
+thread_local! {
+    static SPARED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Gives the tiles that this thread works out shorter head starts from now on, for a web page's own thread, which has no
+/// help and must not take long. Never where the benchmark is flown, as its route would change.
+pub fn spare_this_thread() {
+    SPARED.set(true);
+}
 
 /// About how many steps of a series a return is worth.
 const RETURN_COST: usize = 16;
@@ -735,16 +745,16 @@ impl<const N: usize> Cluster<N> {
             side *= 2;
         }
         let (mut across, mut clusters) = (1, vec![self]);
-        let alone = rayon::current_num_threads() == 1;
+        let spared = SPARED.get();
         loop {
             // Half a tile's diagonal, and a few pixels for points just outside.
             let radius = (side as f64 * std::f64::consts::FRAC_1_SQRT_2 + 3.0) * pixel;
             // The first level only covers what the whole view's series already does.
             if side == TILE || clusters.len() > 1 || side < width.max(height) {
                 let (columns, rows) = (width.div_ceil(side).max(1), height.div_ceil(side).max(1));
-                let longest = match alone {
-                    true if side < LONE_TILE => 0,
-                    true => (LONE_WORK / (columns * rows)).max(SHORTEST),
+                let longest = match spared {
+                    true if side < SPARING_TILE => 0,
+                    true => (SPARING_WORK / (columns * rows)).max(SHORTEST),
                     false => (WORK / (columns * rows)).max(SHORTEST),
                 };
                 let carried = |index: usize| {
@@ -1023,21 +1033,17 @@ mod tests {
         }
     }
 
-    fn alone<T: Send>(work: impl FnOnce() -> T + Send) -> T {
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
-        pool.install(work)
-    }
-
     #[test]
     fn a_pixel_starts_where_iterating_takes_it() {
         starts_are_right(|starts, whole| assert!(starts.mean_skip() > whole.skip as f64 + 5.0));
-        alone(|| {
-            starts_are_right(|starts, whole| {
-                let skips = |x: usize, y: usize| starts.tiles[y * starts.across + x].skip;
-                assert!((0..4).all(|i| skips(i, i) == skips(0, 0)), "where the larger tile ends");
-                assert!(starts.mean_skip() > whole.skip as f64);
-            });
+        // The test's own thread.
+        spare_this_thread();
+        starts_are_right(|starts, whole| {
+            let skips = |x: usize, y: usize| starts.tiles[y * starts.across + x].skip;
+            assert!((0..4).all(|i| skips(i, i) == skips(0, 0)), "where the larger tile ends");
+            assert!(starts.mean_skip() > whole.skip as f64);
         });
+        SPARED.set(false);
     }
 
     fn starts_are_right(check: impl Fn(&Starts, &Start)) {

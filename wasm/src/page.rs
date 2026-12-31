@@ -8,6 +8,7 @@ use js_sys::Reflect;
 use rsfractal_gpu::device::request;
 use rsfractal_gpu::{FractalResources, MandelbrotRenderer, wgpu};
 use rsfractal_mandelbrot::mandelbrot::Mandelbrot;
+use rsfractal_mandelbrot::series::spare_this_thread;
 use rsfractal_viewer::{Canvas, Page, paint};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
@@ -32,6 +33,7 @@ pub fn open() {
     let _ = eframe::WebLogger::init(log::LevelFilter::Warn);
     // First, because this installs the panic hook.
     RUNNER.with(|_| ());
+    spare_this_thread();
     if !Reflect::get(&window(), &"crossOriginIsolated".into()).is_ok_and(|v| v.is_truthy()) {
         // initializer.js shows the reason, unless the page is about to reload isolated.
         wasm_bindgen::throw_str("the page is not cross-origin isolated");

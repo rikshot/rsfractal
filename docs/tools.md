@@ -169,8 +169,10 @@ the benchmark, too, which must show at least 30 new pictures a second.
 | `flight_route [frames] [--width W] [--height H] [--dump DIR] [--dump-every N]` | Replays the flight as the GUI flies it (a 1920² steering view, and a window, 1280 x 720 unless told otherwise, following it) and prints the route. `--dump` also writes the window's state every N frames (default 100) to `DIR/frame_NNNN/state.json`. The options can be given as `FLIGHT_W`, `FLIGHT_H`, `FLIGHT_DUMP` and `FLIGHT_DUMP_EVERY` in the environment too. |
 | `recolour [frames] [--every N] [--images DIR]` | How much of the window each colour mapping repaints when the flight's iteration budget moves. |
 
-The route is a function of the frame number alone, so two builds that fly it
-alike print the same route. Diff two builds' output to check that a change left
+The route is a function of the frame number alone, whatever the window, the
+threads or the browser. But browsers fly another one than the native viewer:
+WebAssembly has no fused multiply-add, and the last bit decides where a chaotic
+flight goes. So two builds that fly it alike print the same route. Diff two builds' output to check that a change left
 it alone:
 
 ```sh

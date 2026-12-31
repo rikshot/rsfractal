@@ -209,6 +209,15 @@ mod tests {
     }
 
     #[test]
+    fn the_route_is_the_same_whatever_the_threads() {
+        let route = |threads: usize| {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+            pool.install(|| fly(96, 64, 400).2)
+        };
+        assert!(route(1) == route(5));
+    }
+
+    #[test]
     fn the_window_follows_the_flight() {
         let (flight, window, _) = fly(800, 600, 200);
         let steering = flight.steering();
