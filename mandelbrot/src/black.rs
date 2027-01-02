@@ -28,6 +28,9 @@ pub(crate) const TILE: usize = if cfg!(target_arch = "wasm32") { 256 } else { 64
 /// The longest cycle to look for.
 const LONGEST: usize = 256;
 
+/// Points of a cycle that are closer than this are the same.
+const SAME: f64 = 1e-9;
+
 /// The side of the squares to start with, in tiles.
 const SQUARE: usize = 8;
 
@@ -135,6 +138,16 @@ impl Family<'_> {
         None
     }
 
+    /// The length of the cycle through `z`. It divides `period`.
+    fn length(&self, z: C, c: C, period: usize) -> usize {
+        let mut at = z;
+        let returns = |_: &usize| {
+            at = self.step(at, c).0;
+            size(sub(at, z)) < SAME
+        };
+        (1..period).find(returns).unwrap_or(period)
+    }
+
     /// The cycle that a point inside is drawn to, and its length.
     fn settled(&self, c: C) -> Option<(C, usize)> {
         let (mut z, mut closest) = ([0.0; 2], f64::INFINITY);
@@ -150,7 +163,7 @@ impl Family<'_> {
                 if let Some((cycle, multiplier)) = self.cycle(z, c, period)
                     && size(multiplier) < 1.0
                 {
-                    return Some((cycle, period));
+                    return Some((cycle, self.length(cycle, c, period)));
                 }
             }
         }
@@ -160,6 +173,11 @@ impl Family<'_> {
     /// `λ` in a tile around `c`, which reaches as far as `reach`, and the cycle's point there.
     fn multiplier(&self, near: C, c: C, reach: f64, period: usize) -> Option<(Series, Series)> {
         let (z, _) = self.cycle(near, c, period)?;
+        // A shorter cycle, run through several times, is another component's. Its `λ` is a high power here, and the first
+        // terms of that are zero far past the component's edge.
+        if self.length(z, c, period) < period {
+            return None;
+        }
         let mut cs = Series::default();
         (cs[0], cs[1]) = (c, [reach, 0.0]);
         let bends = self.terms(&cs);
@@ -462,5 +480,28 @@ impl Family<'_> {
             terms: std::array::from_fn(|n| narrow(multiplier[n])),
         };
         Some((nearby, vec![(square.x, square.y, tile)]))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A search that came from a small bulb of period 60 painted the large one of period 2 black, with all around it.
+    #[test]
+    fn a_shorter_cycle_is_another_components() {
+        // z² + c itself.
+        let family = Family {
+            way: &Way::default(),
+            degree: 2,
+            origin: [0.0; 2],
+        };
+        let (centre, reach) = ([-1.0, 0.0], 0.35);
+        let (multiplier, _) = family.multiplier([0.0; 2], centre, reach, 2).expect("the cycle 0, -1");
+        // λ = 4(c + 1)
+        assert!(size(multiplier[0]) < 1e-9 && (multiplier[1][0] - 4.0 * reach).abs() < 1e-9);
+        assert!(family.multiplier([0.0; 2], centre, reach, 60).is_none());
+        let (_, length) = family.settled([-1.1, 0.05]).expect("inside the bulb");
+        assert_eq!(length, 2);
     }
 }
