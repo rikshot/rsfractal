@@ -34,11 +34,12 @@ are worked out on the pool, while the last frame stays on show. A loading
 screen covers the page until the shaders that most views need are compiled and
 the first picture is there. Those for shading and stripes follow one by one in
 the background, whenever the page is left alone for a second, or at once when a
-view needs them; until then the last frame stays on show. Each takes a fraction of a second, so there
-are few: only shading and stripes are compiled in or left out, and the loops read
-the rest from a uniform (`Settings` in `gpu/src/renderer.rs`). The pictures are
-the window's own, but for the last bit of the arithmetic, as WebAssembly has no
-fused multiply-add. A frame the CPU draws is refined only up to about 4K UHD.
+view needs them; until then the last frame stays on show. Each takes a fraction
+of a second, so there are few: only shading and stripes are compiled in or left
+out, and the loops read the rest from a uniform (`Settings` in
+`gpu/src/renderer.rs`). The pictures are the window's own, but for the last bit
+of the arithmetic, as WebAssembly has no fused multiply-add. A frame the CPU
+draws is refined only up to about 4K UHD.
 
 On a PC with two GPUs, browsers on Windows draw every page with the slower one,
 whatever the page asks for, unless they are set to High performance in Windows'
@@ -383,10 +384,11 @@ to detect.
   pixels but workers: each takes the next pixel nobody has, iterates it, and
   takes another (`gpu/src/pixels.wgsl`). A GPU runs its invocations in groups
   that last as long as their slowest member. Down to a zoom of about 1e-27 one
-  scale holds all that a pixel computes, and the loop skips what moves it. A view that jumps has a loop of its own (`gpu/src/jump.wgsl`), which
-  leaves pixels that have to follow the reference to `follow.wgsl`, and one that
-  takes exact steps a shorter one (`gpu/src/alone.wgsl`); the few pixels these
-  can't draw go through the full one.
+  scale holds all that a pixel computes, and the loop skips what moves it. A
+  view that jumps has a loop of its own (`gpu/src/jump.wgsl`), which leaves
+  pixels that have to follow the reference to `follow.wgsl`, and one that takes
+  exact steps a shorter one (`gpu/src/alone.wgsl`); the few pixels these can't
+  draw go through the full one.
   Tests for an escape cost the GPU as much as the arithmetic. An escaped point only
   gets larger, so `alone.wgsl` tests every fourth step and the direct loop every
   sixteenth, and either finds the exact step afterwards. Short loops are written out,

@@ -11,7 +11,7 @@ function slowGpu() {
   // one instead.
   const name = gl.getParameter(info ? info.UNMASKED_RENDERER_WEBGL : gl.RENDERER);
   gl.getExtension("WEBGL_lose_context")?.loseContext();
-  if (/Radeon (RX|PRO)|Arc\(TM\) [AB]\d/i.test(name)) return null;
+  if (/Radeon (\(TM\) )?(RX|PRO)|Arc\(TM\) [AB]\d/i.test(name)) return null;
   return name.match(/AMD|Intel/)?.[0] ?? null;
 }
 
