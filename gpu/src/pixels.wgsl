@@ -22,7 +22,7 @@ fn density_of(stripes: Stripes) -> u32 {
 struct Settings {
     // Whether to iterate only the pixels that the pass before left out.
     strays: u32,
-    // Whether to iterate the points listed by carry.wgsl, not a region's pixels.
+    // What to iterate: a region's pixels, or what is listed.
     listed: u32,
     // Whether this is the inner view of another, which goes on from each pixel's last z.
     within: u32,
@@ -56,9 +56,16 @@ struct Settings {
 @group(2) @binding(5)
 var<uniform> settings: Settings;
 
+// For `listed`: the points that carry.wgsl listed, or the tiles that solid.wgsl did.
+const POINTS: u32 = 1u;
+const TILES: u32 = 2u;
+
 struct Region {
     origin: vec2u,
     size: vec2u,
+    // Which of the listed TILES.
+    first: u32,
+    tiles: u32,
 }
 
 @group(2) @binding(0)
@@ -71,7 +78,8 @@ struct Work {
     strays: atomic<u32>,
     // Where the strays of the last pass end.
     end: u32,
-    // x in the low half, y in the high. The strays are listed from the end.
+    // x in the low half, y in the high. The strays are listed from the end. Each of the TILES takes LISTED_TILE words: its
+    // place, and then a bit for each of its pixels.
     pixels: array<u32>,
 }
 
@@ -100,7 +108,11 @@ fn region_pixels() -> u32 {
         return work.end;
     }
     if settings.listed != 0u {
-        return atomicLoad(&work.listed);
+        let listed = atomicLoad(&work.listed);
+        if settings.listed == TILES {
+            return 64u * min(max(listed, region.first) - region.first, region.tiles);
+        }
+        return listed;
     }
     let tiles = (region.size + 7u) / 8u;
     return 64u * tiles.x * tiles.y;
@@ -109,6 +121,14 @@ fn region_pixels() -> u32 {
 fn pixel_at(index: u32) -> vec2u {
     let strays = settings.strays != 0u;
     if strays || settings.listed != 0u {
+        if !strays && settings.listed == TILES {
+            let at = LISTED_TILE * (region.first + (index >> 6u));
+            let bits = work.pixels[at + 1u + ((index >> 5u) & 1u)];
+            let tile = work.pixels[at];
+            // Outside the region if it isn't to be iterated.
+            let first = select(vec2u(0xfffffff0u), 8u * vec2u(tile & 0xffffu, tile >> 16u), ((bits >> (index & 31u)) & 1u) == 1u);
+            return first + vec2u(index & 7u, (index >> 3u) & 7u);
+        }
         let pixel = work.pixels[select(index, arrayLength(&work.pixels) - 1u - index, strays)];
         return vec2u(pixel & 0xffffu, pixel >> 16u);
     }
@@ -138,7 +158,7 @@ fn line_at(line: u32) -> f32 {
 }
 
 fn centre_of(pixel: vec2u) -> vec2f {
-    if settings.listed != 0u {
+    if settings.listed == POINTS {
         return vec2f(line_at(pixel.x), line_at(region.size.x + pixel.y));
     }
     return vec2f(pixel) + 0.5;
@@ -175,7 +195,7 @@ fn keep(
             extra.z = plane_bits(normal.x);
             extra.w = plane_bits(normal.y);
         }
-    } else if settings.listed != 0u {
+    } else if settings.listed == POINTS {
         // How far it was tested. A point that stopped early is inside for good.
         escape.y = select(0xffffffffu, iterations, iterations >= params.max_iterations);
     }

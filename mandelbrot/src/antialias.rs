@@ -1,12 +1,13 @@
 //! Anti-aliasing: averages jittered subframes in linear light.
 //!
 //! A subframe is an ordinary sRGB frame with its sampling grid shifted by
-//! [`subframe_offset`]. [`Accumulator`] must match `accumulate.wgsl` bit for bit.
+//! [`subframe_offset`], and without the pixels that are [`Solid`] black.
+//! [`Accumulator`] must match `accumulate.wgsl` bit for bit.
 
 use rayon::prelude::*;
 
 use crate::cancel::{Cancel, Cancelled};
-use crate::mandelbrot::Mandelbrot;
+use crate::mandelbrot::{INSIDE, Mandelbrot, Mapping, Pass};
 use crate::srgb::{SRGB_ENCODE_SIZE, encode_sum, srgb_decode_table};
 
 /// More samples change the mean by less than a rounding step.
@@ -27,6 +28,49 @@ pub fn subframe_offset(index: usize) -> (f64, f64) {
 /// uniform because its own division isn't exact.
 pub fn resolve_scale(samples: usize) -> f32 {
     (SRGB_ENCODE_SIZE - 1) as f32 / samples.max(1) as f32
+}
+
+/// How far around a pixel the plain frame must be black for its subframes to leave it black. With less, more of the threads
+/// that are thinner than a pixel get lost.
+pub const SOLID_MARGIN: usize = 2;
+
+/// The pixels in the black areas of a plain frame, which its subframes needn't iterate: most of them are inside the set, and
+/// those take longest. Must match `solid.wgsl`.
+pub(crate) struct Solid(Vec<bool>);
+
+impl Solid {
+    /// `plain` is RGBA. `None` if the frame is coloured by rank, as every pixel that escapes counts there, black or not.
+    fn of(mandelbrot: &Mandelbrot, plain: &[u8]) -> Option<Self> {
+        if mandelbrot.mapping == Mapping::Histogram {
+            return None;
+        }
+        let width = mandelbrot.width.max(1);
+        let near = |at: usize, end: usize| at.saturating_sub(SOLID_MARGIN)..(at + SOLID_MARGIN + 1).min(end);
+        let pixels = plain.as_chunks::<4>().0;
+        let height = pixels.len() / width;
+        // As far as the margin reaches along a row, then along a column.
+        let mut along = vec![false; pixels.len()];
+        along
+            .par_chunks_mut(width)
+            .zip(pixels.par_chunks(width))
+            .for_each(|(along, row)| {
+                for (x, along) in along.iter_mut().enumerate() {
+                    *along = row[near(x, width)].iter().all(|pixel| *pixel == INSIDE);
+                }
+            });
+        let mut solid = vec![false; pixels.len()];
+        solid.par_chunks_mut(width).enumerate().for_each(|(y, row)| {
+            for (x, solid) in row.iter_mut().enumerate() {
+                *solid = near(y, height).all(|y| along[y * width + x]);
+            }
+        });
+        Some(Self(solid))
+    }
+
+    #[inline]
+    pub(crate) fn covers(&self, index: usize) -> bool {
+        self.0[index]
+    }
 }
 
 /// Sums subframes in linear light. Alpha is always opaque, so it isn't summed.
@@ -87,6 +131,7 @@ impl Accumulator {
 pub struct Refinement {
     accumulator: Accumulator,
     subframe: Vec<u8>,
+    solid: Option<Solid>,
 }
 
 impl Refinement {
@@ -115,10 +160,15 @@ impl Refinement {
         if index <= 1 {
             self.accumulator.clear();
             self.accumulator.add(plain);
+            self.solid = Solid::of(mandelbrot, plain);
         }
         debug_assert_eq!(index, self.accumulator.samples(), "subframes are drawn in order");
         self.subframe.resize(plain.len(), 0);
-        mandelbrot.render_cancellable(&mut self.subframe, subframe_offset(index), cancel)?;
+        let pass = Pass {
+            jitter: subframe_offset(index),
+            solid: self.solid.as_ref(),
+        };
+        mandelbrot.render_pass(&mut self.subframe, pass, cancel)?;
         self.accumulator.add(&self.subframe);
         Ok(())
     }
@@ -149,6 +199,7 @@ impl Mandelbrot {
 mod tests {
     use super::*;
     use crate::mandelbrot::{PIXEL_CENTRE, Rendering};
+    use crate::testing::ready;
     use crate::vector::Vector;
 
     #[test]
@@ -256,6 +307,65 @@ mod tests {
             let mut pixels = m.image(1);
             refinement.refine(&m, 1, &mut pixels, None).unwrap();
             assert!(pixels == m.image(2));
+        }
+    }
+
+    #[test]
+    fn solid_black_reaches_past_the_margin() {
+        let mut m = Mandelbrot::default();
+        for (width, height) in [(1, 1), (3, 9), (40, 23)] {
+            m.set_resolution(width, height);
+            let mut plain = vec![INSIDE; width * height];
+            // Almost black, here and there.
+            for at in (0..width * height).skip(7).step_by(61) {
+                plain[at] = [0, 0, 1, 0xFF];
+            }
+            let solid = Solid::of(&m, plain.as_flattened()).unwrap();
+            for index in 0..width * height {
+                let (x, y) = (index % width, index / width);
+                let black = (0..width * height)
+                    .filter(|at| (at % width).abs_diff(x) <= SOLID_MARGIN && (at / width).abs_diff(y) <= SOLID_MARGIN)
+                    .all(|at| plain[at] == INSIDE);
+                assert_eq!(solid.covers(index), black, "({x}, {y}) of {width}x{height}");
+            }
+        }
+        m.mapping = Mapping::Histogram;
+        assert!(Solid::of(&m, &m.image(1)).is_none());
+    }
+
+    #[test]
+    fn a_subframe_is_the_same_but_for_solid_black() {
+        let jitter = subframe_offset(3);
+        let mut home = Mandelbrot::default();
+        home.max_iterations = 300;
+        for (rendering, shaded, base) in [
+            (Rendering::Smooth, false, &home),
+            (Rendering::Smooth, true, &home),
+            (Rendering::Fast, false, &home),
+            (Rendering::Fast, true, &home),
+            (Rendering::Smooth, false, &ready("minibrot60", 90, 51)),
+            (Rendering::Fast, false, &ready("minibrot60", 90, 51)),
+        ] {
+            let mut m = base.clone();
+            m.rendering = rendering;
+            m.shading.relief = shaded;
+            m.set_resolution(90, 51);
+            m.update_perturbation_state();
+            let plain = m.image(1);
+            let solid = Solid::of(&m, &plain).unwrap();
+            let (mut all, mut left) = (vec![0; plain.len()], vec![1; plain.len()]);
+            m.render_jittered(&mut all, jitter);
+            let pass = Pass {
+                jitter,
+                solid: Some(&solid),
+            };
+            m.render_pass(&mut left, pass, None).unwrap();
+            let covered = (0..90 * 51).filter(|&at| solid.covers(at)).count();
+            assert!(covered > 300, "{covered} pixels");
+            for (at, (all, left)) in all.chunks(4).zip(left.chunks(4)).enumerate() {
+                let expected = if solid.covers(at) { &INSIDE[..] } else { all };
+                assert_eq!(left, expected, "pixel {at}, {rendering}, shaded {shaded}");
+            }
         }
     }
 

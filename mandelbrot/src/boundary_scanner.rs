@@ -11,7 +11,7 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use crate::mandelbrot::{Mandelbrot, Sampler, pixel_centre};
+use crate::mandelbrot::{Mandelbrot, Pass, Sampler, pixel_centre};
 use crate::shading::{ShadingParams, Track};
 use crate::stripes::Stripe;
 
@@ -92,6 +92,7 @@ pub(crate) struct BoundaryScanner<'a, D: Track, S: Stripe> {
     mandelbrot: &'a Mandelbrot,
     sampler: &'a Sampler<'a>,
     frame: &'a [AtomicU32],
+    pass: Pass<'a>,
     shaded: &'a Shaded<'a>,
     /// Every pixel's stripe sum before its first iteration.
     start: S,
@@ -108,6 +109,7 @@ impl<'a, D: Track, S: Stripe> BoundaryScanner<'a, D, S> {
         mandelbrot: &'a Mandelbrot,
         sampler: &'a Sampler<'a>,
         frame: &'a [AtomicU32],
+        pass: Pass<'a>,
         shaded: &'a Shaded<'a>,
         start: S,
         tile: Tile,
@@ -117,6 +119,7 @@ impl<'a, D: Track, S: Stripe> BoundaryScanner<'a, D, S> {
             mandelbrot,
             sampler,
             frame,
+            pass,
             shaded,
             start,
             tile,
@@ -156,6 +159,10 @@ impl<'a, D: Track, S: Stripe> BoundaryScanner<'a, D, S> {
         let known = self.peek(index);
         if known != UNSET {
             return known;
+        }
+        if self.pass.leaves_out(index) {
+            self.store(index, CAPPED);
+            return CAPPED;
         }
         self.iterated += 1;
         let (x, y) = pixel_centre(index, self.mandelbrot.width);

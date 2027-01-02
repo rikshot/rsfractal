@@ -9,6 +9,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use strum::{Display, EnumString};
 
+use crate::antialias::Solid;
 use crate::boundary_scanner::{BoundaryScanner, CAPPED, ESCAPED, Shaded, Tile, UNSET, opaque, position_bits};
 use crate::cancel::{Cancel, Cancelled, check};
 use crate::float::{self, flush, fma, norm_sq};
@@ -587,6 +588,28 @@ struct Window {
     jitter: (f64, f64),
 }
 
+/// Which samples a frame takes.
+#[derive(Clone, Copy)]
+pub(crate) struct Pass<'a> {
+    /// Each one's offset from its pixel's centre, in pixels.
+    pub jitter: (f64, f64),
+    /// Leaves these pixels black.
+    pub solid: Option<&'a Solid>,
+}
+
+impl Pass<'_> {
+    #[cfg(test)]
+    const PLAIN: Self = Self {
+        jitter: PIXEL_CENTRE,
+        solid: None,
+    };
+
+    #[inline]
+    pub(crate) fn leaves_out(&self, index: usize) -> bool {
+        self.solid.is_some_and(|solid| solid.covers(index))
+    }
+}
+
 impl Mandelbrot {
     pub fn set_resolution(&mut self, width: usize, height: usize) {
         self.width = width;
@@ -975,7 +998,7 @@ impl Mandelbrot {
     fn sample_many<D: Track, S: Stripe>(
         &self,
         sampler: &Sampler,
-        indices: std::ops::Range<usize>,
+        indices: impl Iterator<Item = usize>,
         patience: Patience,
         mut done: impl FnMut(usize, Found),
     ) -> bool {
@@ -984,7 +1007,7 @@ impl Mandelbrot {
         }
         match sampler {
             Sampler::Direct(basis, starts) => {
-                let mut points = Vec::with_capacity(indices.len());
+                let mut points = Vec::with_capacity(RUN);
                 for index in indices {
                     let (x, y) = pixel_centre(index, self.width);
                     let c = basis.at(x, y);
@@ -1052,7 +1075,7 @@ impl Mandelbrot {
     fn sample_each<D: Track, S: Stripe>(
         &self,
         sampler: &Sampler,
-        indices: std::ops::Range<usize>,
+        indices: impl Iterator<Item = usize> + Clone,
         start: S,
         mut done: impl FnMut(usize, (f32, usize), Option<&Dzdc>, &S),
     ) {
@@ -1303,6 +1326,10 @@ impl Mandelbrot {
         jitter: (f64, f64),
         cancel: Option<&Cancel>,
     ) -> Result<(), Cancelled> {
+        self.render_pass(pixels, Pass { jitter, solid: None }, cancel)
+    }
+
+    pub(crate) fn render_pass(&self, pixels: &mut [u8], pass: Pass, cancel: Option<&Cancel>) -> Result<(), Cancelled> {
         assert_eq!(
             Some(pixels.len()),
             self.width.checked_mul(self.height).and_then(|n| n.checked_mul(4)),
@@ -1313,27 +1340,27 @@ impl Mandelbrot {
         check(cancel)?;
         // Ranking needs every escape first, and the regions Fast fills could hide some.
         if self.mapping == Mapping::Histogram {
-            self.colour_escapes(&self.escape_frame_cancellable(jitter, cancel)?, pixels);
+            self.colour_escapes(&self.escape_frame_cancellable(pass.jitter, cancel)?, pixels);
             return Ok(());
         }
         match self.stripe_frame() {
-            None => self.render_carrying(pixels, jitter, (), cancel),
-            Some(frame) => self.render_carrying(pixels, jitter, frame.start(), cancel),
+            None => self.render_carrying(pixels, pass, (), cancel),
+            Some(frame) => self.render_carrying(pixels, pass, frame.start(), cancel),
         }
     }
 
     fn render_carrying<S: Stripe>(
         &self,
         pixels: &mut [u8],
-        jitter: (f64, f64),
+        pass: Pass,
         start: S,
         cancel: Option<&Cancel>,
     ) -> Result<(), Cancelled> {
         match (self.rendering, self.shading.active()) {
-            (Rendering::Fast, false) => self.render_fast::<(), S>(pixels, jitter, start, cancel),
-            (Rendering::Fast, true) => self.render_fast::<Dzdc, S>(pixels, jitter, start, cancel),
-            (Rendering::Smooth, false) => self.render_smooth::<(), S>(pixels, jitter, start, cancel),
-            (Rendering::Smooth, true) => self.render_smooth::<Dzdc, S>(pixels, jitter, start, cancel),
+            (Rendering::Fast, false) => self.render_fast::<(), S>(pixels, pass, start, cancel),
+            (Rendering::Fast, true) => self.render_fast::<Dzdc, S>(pixels, pass, start, cancel),
+            (Rendering::Smooth, false) => self.render_smooth::<(), S>(pixels, pass, start, cancel),
+            (Rendering::Smooth, true) => self.render_smooth::<Dzdc, S>(pixels, pass, start, cancel),
         }
     }
 
@@ -1399,11 +1426,11 @@ impl Mandelbrot {
     fn render_smooth<D: Track, S: Stripe>(
         &self,
         pixels: &mut [u8],
-        jitter: (f64, f64),
+        pass: Pass,
         start: S,
         cancel: Option<&Cancel>,
     ) -> Result<(), Cancelled> {
-        let sampler = self.frame_sampler(jitter);
+        let sampler = self.frame_sampler(pass.jitter);
         let lut = self.smooth_lut();
         let shading = self.shading_params();
 
@@ -1416,7 +1443,12 @@ impl Mandelbrot {
                 check(cancel)?;
                 let pixels = pixels.as_chunks_mut::<4>().0;
                 let first = block * RUN;
-                let indices = first..first + pixels.len();
+                for (pixel, index) in pixels.iter_mut().zip(first..) {
+                    if pass.leaves_out(index) {
+                        *pixel = INSIDE;
+                    }
+                }
+                let indices = (first..first + pixels.len()).filter(|&index| !pass.leaves_out(index));
                 self.sample_each::<D, S>(&sampler, indices, start, |index, (norm_sq, iterations), dz, stripes| {
                     pixels[index - first] = self.shade(&lut, &shading, norm_sq, iterations, dz, stripes);
                 });
@@ -1427,15 +1459,15 @@ impl Mandelbrot {
     fn render_fast<D: Track, S: Stripe>(
         &self,
         pixels: &mut [u8],
-        jitter: (f64, f64),
+        pass: Pass,
         start: S,
         cancel: Option<&Cancel>,
     ) -> Result<(), Cancelled> {
         match bytemuck::try_cast_slice_mut(pixels) {
-            Ok(frame) => self.draw_fast::<D, S>(frame, jitter, start, cancel),
+            Ok(frame) => self.draw_fast::<D, S>(frame, pass, start, cancel),
             Err(_) => {
                 let mut frame = vec![UNSET; pixels.len() / 4];
-                self.draw_fast::<D, S>(&mut frame, jitter, start, cancel)?;
+                self.draw_fast::<D, S>(&mut frame, pass, start, cancel)?;
                 pixels.copy_from_slice(bytemuck::cast_slice(&frame));
                 Ok(())
             }
@@ -1447,7 +1479,7 @@ impl Mandelbrot {
     fn draw_fast<D: Track, S: Stripe>(
         &self,
         frame: &mut [u32],
-        jitter: (f64, f64),
+        pass: Pass,
         start: S,
         cancel: Option<&Cancel>,
     ) -> Result<(), Cancelled> {
@@ -1456,7 +1488,7 @@ impl Mandelbrot {
             lut: &lut,
             params: self.shading_params(),
         };
-        self.trace::<D, S>(frame, jitter, &shaded, start, cancel)?;
+        self.trace::<D, S>(frame, pass, &shaded, start, cancel)?;
         let inside = u32::from_ne_bytes(INSIDE);
         frame.par_chunks_mut(self.width.max(1)).for_each(|row| {
             for pixel in row {
@@ -1480,6 +1512,7 @@ impl Mandelbrot {
         &self,
         sampler: &Sampler,
         frame: &mut [u32],
+        pass: Pass,
         cancel: Option<&Cancel>,
     ) -> Result<Option<usize>, Cancelled> {
         if D::ON || S::ON {
@@ -1505,7 +1538,13 @@ impl Mandelbrot {
             .map(|(block, frame)| {
                 check(cancel)?;
                 let (first, mut finished) = (block * RUN, 0);
-                let indices = first..first + frame.len();
+                for (pixel, index) in frame.iter_mut().zip(first..) {
+                    if pass.leaves_out(index) {
+                        *pixel = CAPPED;
+                        finished += 1;
+                    }
+                }
+                let indices = (first..first + frame.len()).filter(|&index| !pass.leaves_out(index));
                 let several = self.sample_many::<D, S>(sampler, indices, patience, |index, found| {
                     frame[index - first] = match found {
                         Found::Escaped(norm_sq, n) => position_bits(self.palette_position(norm_sq, n)),
@@ -1524,13 +1563,13 @@ impl Mandelbrot {
     fn trace<D: Track, S: Stripe>(
         &self,
         frame: &mut [u32],
-        jitter: (f64, f64),
+        pass: Pass,
         shaded: &Shaded,
         start: S,
         cancel: Option<&Cancel>,
     ) -> Result<usize, Cancelled> {
         let (width, height) = (self.width, self.height);
-        let sampler = self.frame_sampler(jitter);
+        let sampler = self.frame_sampler(pass.jitter);
 
         // The last pixel of one tile is the first of the next.
         let starts = |extent: usize| (0..extent.saturating_sub(1).max(1)).step_by(FAST_TILE);
@@ -1545,7 +1584,7 @@ impl Mandelbrot {
             })
             .filter(|tile| tile.x0 < tile.x1 && tile.y0 < tile.y1)
             .collect();
-        let known = self.sketch::<D, S>(&sampler, frame, cancel)?;
+        let known = self.sketch::<D, S>(&sampler, frame, pass, cancel)?;
         let frame = AtomicU32::from_mut_slice(frame);
         // Tiles read their shared edges, so clear all of them first. Each tile clears its own
         // interior.
@@ -1559,7 +1598,7 @@ impl Mandelbrot {
             .par_iter()
             .map(|&tile| {
                 check(cancel)?;
-                let scanner = BoundaryScanner::<D, S>::new(self, &sampler, frame, shaded, start, tile);
+                let scanner = BoundaryScanner::<D, S>::new(self, &sampler, frame, pass, shaded, start, tile);
                 Ok(scanner.run(known.is_some()))
             })
             .try_reduce(|| 0, |a, b| Ok(a + b))
@@ -2888,7 +2927,7 @@ mod tests {
             lut: &[],
             params: m.shading_params(),
         };
-        m.trace::<(), ()>(frame, PIXEL_CENTRE, &shaded, (), None).unwrap()
+        m.trace::<(), ()>(frame, Pass::PLAIN, &shaded, (), None).unwrap()
     }
 
     #[test]
@@ -2911,7 +2950,7 @@ mod tests {
                 // Markers left from an earlier frame must not matter.
                 for stale in [UNSET, CAPPED, ESCAPED, 0, 0x1234_5678] {
                     let mut frame = vec![stale; width * height];
-                    fast.draw_fast::<(), ()>(&mut frame, PIXEL_CENTRE, (), None).unwrap();
+                    fast.draw_fast::<(), ()>(&mut frame, Pass::PLAIN, (), None).unwrap();
                     assert_eq!(
                         bytemuck::cast_slice::<u32, u8>(&frame),
                         smooth,
@@ -3504,7 +3543,7 @@ mod tests {
             params: fast.shading_params(),
         };
         let mut frame = vec![UNSET; side * side];
-        let traced = fast.trace::<Dzdc, ()>(&mut frame, PIXEL_CENTRE, &shaded, (), None);
+        let traced = fast.trace::<Dzdc, ()>(&mut frame, Pass::PLAIN, &shaded, (), None);
         let iterated = traced.unwrap();
         assert!(iterated + inside / 2 < side * side, "{iterated} iterated");
     }
@@ -4018,7 +4057,7 @@ mod tests {
             let given_up = if mapping == Mapping::Histogram {
                 m.escapes_carrying(PIXEL_CENTRE, start, cancel).map(|_| ())
             } else {
-                m.render_carrying(&mut pixels, PIXEL_CENTRE, start, cancel)
+                m.render_carrying(&mut pixels, Pass::PLAIN, start, cancel)
             };
             assert_eq!(given_up, Err(Cancelled), "{rendering}");
             assert!(

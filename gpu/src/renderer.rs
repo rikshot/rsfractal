@@ -191,6 +191,11 @@ impl ColourParams {
         }
     }
 
+    /// Whether pixels are coloured by rank. Then all that escape count, black or not.
+    fn ranks(&self) -> bool {
+        self.histogram.is_some()
+    }
+
     /// Does nothing if the frame has no histogram.
     pub fn with_histogram(self, mode: HistogramMode) -> Self {
         Self {
@@ -705,6 +710,7 @@ static SHARED: LazyLock<String> = LazyLock::new(|| {
         + &[
             ("WORKGROUP", WORKGROUP),
             ("COUNT_TILE", COUNT_TILE),
+            ("LISTED_TILE", LISTED_TILE),
             ("NO_LATTICE", NO_LATTICE),
             ("NEW_LINE", NEW_LINE),
             ("MOST_LINES", MOST_LINES as u32),
@@ -817,7 +823,7 @@ impl Shader {
 struct Settings {
     /// Iterates only what the pass before left out.
     strays: u32,
-    /// Iterates a list of points, for a [`Lattice`].
+    /// One for the points of a [`Lattice`], two for [`Planes::tiles`].
     listed: u32,
     /// [`Nesting::within`] and [`Nesting::outside`].
     within: u32,
@@ -846,10 +852,10 @@ struct Settings {
 
 impl Settings {
     /// For the first pass of a view. The later ones only set `strays`.
-    fn of(variant: &Variant, listed: bool) -> Self {
+    fn of(variant: &Variant, listed: u32) -> Self {
         let on = |on: bool| on as u32;
         let mut settings = Self {
-            listed: on(listed),
+            listed,
             within: on(variant.nesting.within),
             nested: on(variant.nesting.outside),
             ..Self::default()
@@ -942,9 +948,11 @@ enum Points {
     In(Region),
     /// Those in the planes' work list, of a lattice with so many columns and rows.
     Listed([u32; 2]),
+    /// So many of the [`Planes::tiles`], from this one on.
+    Tiles(u32, u32),
 }
 
-/// Must match `Region` in `pixels.wgsl`.
+/// A rectangle of pixels.
 #[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
 struct Region {
@@ -965,10 +973,31 @@ impl Region {
     }
 }
 
+/// Must match `Region` in `pixels.wgsl`.
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+#[repr(C)]
+struct RegionUniforms {
+    region: Region,
+    first: u32,
+    tiles: u32,
+}
+
 pub(crate) const WORKGROUP: u32 = 64;
 
 /// The counters of `Work` in `pixels.wgsl`, in bytes.
 const WORK_HEADER: u64 = 16;
+
+/// The words that `solid.wgsl` lists a tile of 8x8 pixels in.
+const LISTED_TILE: u32 = 3;
+
+fn tiles_of((width, height): (u32, u32)) -> u32 {
+    width.div_ceil(8) * height.div_ceil(8)
+}
+
+/// Room for every pixel as a stray, besides all tiles.
+fn work_size(size: (u32, u32)) -> u64 {
+    WORK_HEADER + 4 * (size.0 as u64 * size.1 as u64 + (LISTED_TILE * tiles_of(size)) as u64)
+}
 
 /// Histogram workgroups count squares with this many pixels a side.
 const COUNT_TILE: u32 = 16;
@@ -1144,7 +1173,7 @@ pub struct MandelbrotRenderer {
 struct InnerRenderer {
     renderer: MandelbrotRenderer,
     planes: Arc<Planes>,
-    /// For the points of a [`Lattice`], whose list they share.
+    /// For what an outer view lists, in whose `work` they look.
     listed: Mutex<Option<Arc<Planes>>>,
 }
 
@@ -1159,7 +1188,13 @@ impl InnerRenderer {
         }
         let renderer = &self.renderer;
         let device = &renderer.pipelines.device;
-        let planes = renderer.planes_with(device, outer.size(), true, outer.work.clone(), &renderer.no_lattice);
+        let (own, work) = (&self.planes, outer.work.clone());
+        let planes = if own.size() == outer.size() {
+            let textures = (own.escape.clone(), own.extra.clone());
+            renderer.planes_over(device, textures, work, &renderer.no_lattice)
+        } else {
+            renderer.planes_with(device, outer.size(), true, work, &renderer.no_lattice)
+        };
         last.insert(Arc::new(planes)).clone()
     }
 }
@@ -1182,6 +1217,8 @@ pub struct Planes {
     work_bind_group: wgpu::BindGroup,
     /// `Work` in `pixels.wgsl`.
     work: wgpu::Buffer,
+    /// How many tiles `work` may list, if only those are left to iterate: see [`MandelbrotRenderer::leave_out_solid`].
+    tiles: Option<u32>,
 }
 
 /// `histogram.wgsl` counts the escapes into bins. The CPU reads them back and
@@ -1349,8 +1386,12 @@ impl Histogram {
 
 impl Planes {
     fn has_room_for_strays(&self) -> bool {
-        let (width, height) = self.size();
-        self.work.size() >= WORK_HEADER + 4 * width as u64 * height as u64
+        self.work.size() >= work_size(self.size())
+    }
+
+    /// What is left to iterate.
+    fn points(&self) -> Points {
+        self.tiles.map_or(Points::All, |tiles| Points::Tiles(0, tiles))
     }
 
     fn size(&self) -> (u32, u32) {
@@ -1399,6 +1440,8 @@ pub struct Pipelines {
     wanted: Mutex<Vec<Shader>>,
     carry_layout: wgpu::BindGroupLayout,
     carry: OnceLock<wgpu::ComputePipeline>,
+    solid_layout: wgpu::BindGroupLayout,
+    solid: OnceLock<wgpu::ComputePipeline>,
     count_layout: wgpu::BindGroupLayout,
     count: OnceLock<[wgpu::ComputePipeline; 2]>,
     average_layout: wgpu::BindGroupLayout,
@@ -1440,7 +1483,7 @@ impl Pipelines {
             // The head starts, then an inner view's planes, or a `Map` and the black areas.
             starts_layout: layout(&[PLANE, PLANE, PLANE]),
             work_layout: layout(&[
-                uniform::<Region>(),
+                uniform::<RegionUniforms>(),
                 WRITABLE,
                 plane_out(ESCAPE_FORMAT),
                 plane_out(EXTRA_FORMAT),
@@ -1458,6 +1501,8 @@ impl Pipelines {
             coming: Mutex::default(),
             #[cfg(target_arch = "wasm32")]
             wanted: Mutex::default(),
+            solid_layout: layout(&[TEXTURE, WRITABLE, plane_out(ESCAPE_FORMAT)]),
+            solid: OnceLock::new(),
             count_layout: layout(&[PLANE, WRITABLE]),
             count: OnceLock::new(),
             average_layout: fragment_layout(&[uniform::<f32>(), TEXTURE, WRITABLE, STORAGE, STORAGE]),
@@ -1479,7 +1524,7 @@ impl Pipelines {
     /// [`MandelbrotRenderer::compile_another`].
     #[cfg(target_arch = "wasm32")]
     pub async fn compile(&self, mut progress: impl FnMut(usize, usize)) {
-        (self.average(), self.carry(), self.count());
+        (self.average(), self.carry(), self.solid(), self.count());
         let coming: Vec<_> = Shader::all()
             .take(Shader::FIRST)
             .map(|shader| {
@@ -1516,6 +1561,13 @@ impl Pipelines {
         self.carry.get_or_init(|| {
             let module = self.device.create_shader_module(shader_source!("carry.wgsl"));
             compute_pipeline(&self.device, &module, "carry_over", &[Some(&self.carry_layout)], &[])
+        })
+    }
+
+    fn solid(&self) -> &wgpu::ComputePipeline {
+        self.solid.get_or_init(|| {
+            let module = self.device.create_shader_module(shader_source!("solid.wgsl"));
+            compute_pipeline(&self.device, &module, "solid", &[Some(&self.solid_layout)], &[])
         })
     }
 
@@ -1829,7 +1881,7 @@ impl MandelbrotRenderer {
             bind_group: bind_group(device, &pipelines.direct_layout, &[params_buffer.as_entire_binding()]),
             params_buffer,
             perturbation_params_buffer: uniform_buffer("perturbation uniforms", uniform_size::<PerturbationParams>()),
-            region: uniform_buffer("region", uniform_size::<Region>()),
+            region: uniform_buffer("region", uniform_size::<RegionUniforms>()),
             settings: uniform_buffer("settings", 2 * SETTINGS_APART),
             starts: Mutex::default(),
             jumps: Mutex::default(),
@@ -1871,6 +1923,7 @@ impl MandelbrotRenderer {
             .spawn(move || {
                 pipelines.average();
                 pipelines.carry();
+                pipelines.solid();
                 pipelines.count();
                 let shaders = Mutex::new(Shader::all());
                 let next = || held(&shaders).next();
@@ -2094,12 +2147,10 @@ impl MandelbrotRenderer {
     }
 
     pub fn planes(&self, device: &wgpu::Device, size: (u32, u32), extra: bool) -> Planes {
-        // Room for every pixel as a stray.
-        let bytes = WORK_HEADER + 4 * size.0 as u64 * size.1 as u64;
         let work = buffer(
             device,
             "pixels taken",
-            bytes.min(largest_binding(device)),
+            work_size(size).min(largest_binding(device)),
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
         );
         self.planes_with(device, size, extra, work, &self.no_lattice)
@@ -2119,6 +2170,16 @@ impl MandelbrotRenderer {
         let plane = |label, format| texture(device, label, size, format, usage).create_view(&Default::default());
         let escape = plane("escape plane", ESCAPE_FORMAT);
         let extra = extra.then(|| plane("extra plane", EXTRA_FORMAT));
+        self.planes_over(device, (escape, extra), work, screen)
+    }
+
+    fn planes_over(
+        &self,
+        device: &wgpu::Device,
+        (escape, extra): (wgpu::TextureView, Option<wgpu::TextureView>),
+        work: wgpu::Buffer,
+        screen: &wgpu::Buffer,
+    ) -> Planes {
         let bound_extra = extra.as_ref().unwrap_or(&self.no_extra);
         let colour_bind_group = bind_group(
             device,
@@ -2164,6 +2225,7 @@ impl MandelbrotRenderer {
             histogram_bind_group,
             work_bind_group,
             work,
+            tiles: None,
         }
     }
 
@@ -2213,15 +2275,28 @@ impl MandelbrotRenderer {
         self.iterations_drawn.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         debug_assert!(planes.extra.is_some() || !uniforms.extra(), "planes made for the frame");
         let device = &self.pipelines.device;
-        let listed = matches!(points, Points::Listed(_));
+        let listed = match points {
+            Points::All | Points::In(_) => 0,
+            Points::Listed(_) => 1,
+            Points::Tiles(..) => 2,
+        };
         let region = match points {
             Points::All => Region::whole(planes.size().into()),
             Points::In(region) => region,
             Points::Listed(size) => Region::whole(size),
+            Points::Tiles(..) => Region::whole(planes.size().into()),
+        };
+        let (first, tiles) = match points {
+            Points::Tiles(first, tiles) => (first, tiles),
+            _ => (0, 0),
         };
         let within = uniforms.inner.as_ref().map(|inner| {
             let own = self.inner.as_ref().expect("synced");
-            let within = if listed { own.listed(planes) } else { own.planes.clone() };
+            let within = if listed > 0 {
+                own.listed(planes)
+            } else {
+                own.planes.clone()
+            };
             let first = part_of(&timestamps, true, false);
             own.renderer
                 .iterate(queue, encoder, &within, &inner.view, points, first);
@@ -2229,7 +2304,7 @@ impl MandelbrotRenderer {
         });
         let timestamps = part_of(&timestamps, within.is_none(), true);
         // The list was made before this.
-        let from = if listed { 8 } else { 0 };
+        let from = if listed > 0 { 8 } else { 0 };
         encoder.clear_buffer(&planes.work, from, Some(WORK_HEADER - from));
 
         let jumps = uniforms
@@ -2253,7 +2328,8 @@ impl MandelbrotRenderer {
             }
         };
         queue.write_buffer(buffer, 0, uniforms.bytes());
-        queue.write_buffer(&self.region, 0, bytemuck::bytes_of(&region));
+        let parts = RegionUniforms { region, first, tiles };
+        queue.write_buffer(&self.region, 0, bytemuck::bytes_of(&parts));
         let starts = match &uniforms.starts {
             Some(starts) => uploaded(&self.starts, starts, || {
                 texels(device, queue, starts.across, &starts.tiles)
@@ -2299,7 +2375,10 @@ impl MandelbrotRenderer {
             let strays = i > 0;
             pass.set_bind_group(2, &planes.work_bind_group, &[strays as u32 * SETTINGS_APART as u32]);
             pass.set_bind_group(3, &starts, &[]);
-            let workgroups = (region.width * region.height).div_ceil(WORKGROUP);
+            let workgroups = match points {
+                Points::Tiles(..) => tiles,
+                _ => (region.width * region.height).div_ceil(WORKGROUP),
+            };
             pass.dispatch_workgroups(workgroups.min(self.pipelines.most_workgroups), 1, 1);
             drop(pass);
             // The strays are taken from the start.
@@ -2420,12 +2499,12 @@ impl MandelbrotRenderer {
             .histogram
             .filter(|&mode| !self.histogram.keeps(device, queue, mode))
         {
-            None => self.iterate(queue, encoder, planes, uniforms, Points::All, begins),
+            None => self.iterate(queue, encoder, planes, uniforms, planes.points(), begins),
             Some(mode) => {
                 // Submitted before the colour pass, because the counts may have
                 // to be read back first.
                 let mut iteration = device.create_command_encoder(&Default::default());
-                self.iterate(queue, &mut iteration, planes, uniforms, Points::All, begins);
+                self.iterate(queue, &mut iteration, planes, uniforms, planes.points(), begins);
                 if self.histogram.follows(mode) || (lag && self.histogram.state.table().is_some()) {
                     let due = mode == HistogramMode::Live;
                     self.histogram
@@ -2499,9 +2578,36 @@ impl MandelbrotRenderer {
         self.iterations_drawn.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Leaves the black areas of the `plain` frame out of its subframes, to be drawn in `planes`.
+    fn leave_out_solid(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        plain: &wgpu::TextureView,
+        planes: &mut Planes,
+    ) {
+        let bindings = [
+            wgpu::BindingResource::TextureView(plain),
+            planes.work.as_entire_binding(),
+            wgpu::BindingResource::TextureView(&planes.escape),
+        ];
+        let bind_group = bind_group(device, &self.pipelines.solid_layout, &bindings);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.clear_buffer(&planes.work, 0, Some(WORK_HEADER));
+        {
+            let (width, height) = planes.size();
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(self.pipelines.solid());
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.dispatch_workgroups(width.div_ceil(64), height.div_ceil(64), 1);
+        }
+        queue.submit(std::iter::once(encoder.finish()));
+        planes.tiles = Some(tiles_of(planes.size()));
+    }
+
     /// Returns false if there is no frame yet or the device can't bind the
     /// sums.
-    fn prepare_refinement(&mut self, device: &wgpu::Device, uniforms: &Uniforms) -> bool {
+    fn prepare_refinement(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, frame: &Frame) -> bool {
         let Some(size @ (width, height)) = self.offscreen.as_ref().map(|o| texture_size(o.view.texture())) else {
             return false;
         };
@@ -2513,7 +2619,15 @@ impl MandelbrotRenderer {
             self.accumulation = self.accumulation(device, width, height);
         }
         let scratch = self.scratch.take();
-        self.scratch = Some(self.fitted(device, scratch, size, uniforms.extra()));
+        let mut scratch = self.fitted(device, scratch, size, frame.uniforms.extra());
+        // The plain frame is on show until the first subframe is added.
+        if frame.index == 1 {
+            scratch.tiles = None;
+            if let Some(plain) = self.offscreen.as_ref().filter(|_| !frame.colour.ranks()) {
+                self.leave_out_solid(device, queue, &plain.view, &mut scratch);
+            }
+        }
+        self.scratch = Some(scratch);
         self.accumulation.is_some()
     }
 
@@ -2601,11 +2715,11 @@ impl MandelbrotRenderer {
         }
         self.drop_lattice();
         if frame.index > 0 {
-            if !self.prepare_refinement(device, uniforms) {
+            if !self.prepare_refinement(device, queue, frame) {
                 return;
             }
             let scratch = self.scratch.as_ref().expect("prepared");
-            self.iterate(queue, encoder, scratch, uniforms, Points::All, None);
+            self.iterate(queue, encoder, scratch, uniforms, scratch.points(), None);
         } else if !self.fit_anchor(device, frame) {
             let Anchor { planes, .. } = self.anchor.take().expect("made above");
             let target = &self.offscreen.as_ref().expect("made above").view.clone();
@@ -2677,7 +2791,7 @@ impl MandelbrotRenderer {
         let colour = ColourParams::of(mandelbrot).with_histogram(HistogramMode::Live);
         let windows = self.histogram.set_aside(device);
         let uniforms = |index| Uniforms::of(mandelbrot, subframe_offset(index));
-        let planes = self.planes(device, (width, height), uniforms(0).extra());
+        let mut planes = self.planes(device, (width, height), uniforms(0).extra());
         let texture = texture(
             device,
             "image",
@@ -2687,9 +2801,12 @@ impl MandelbrotRenderer {
         );
         let view = texture.create_view(&Default::default());
         // One submission per subframe, because each one rewrites the uniforms.
+        let target = accumulation.as_ref().map_or(&view, |a| &a.subframe);
         for index in 0..samples.max(1) {
+            if index == 1 && !colour.ranks() {
+                self.leave_out_solid(device, queue, target, &mut planes);
+            }
             let mut encoder = device.create_command_encoder(&Default::default());
-            let target = accumulation.as_ref().map_or(&view, |a| &a.subframe);
             self.draw(
                 device,
                 queue,
@@ -2925,6 +3042,7 @@ impl Frame {
 mod tests {
     use super::*;
     use crate::testing::{SMALL_BINDING, gpu, in_the_bulb, resources, run_kernel, seahorse, small_gpu, unbindable};
+    use rsfractal_mandelbrot::antialias::SOLID_MARGIN;
     use rsfractal_mandelbrot::mandelbrot::{Coloring, DENSITY_RANGE, EscapeFrame, MIN_ZOOM, PIXEL_CENTRE, Rendering};
     use rsfractal_mandelbrot::nucleus::nucleus;
     use rsfractal_mandelbrot::perturbation::complex_from_f64;
@@ -3165,6 +3283,16 @@ mod tests {
         assert!(alone > 0);
     }
 
+    /// How many were taken, how many are listed, the strays and where they end.
+    fn work_header(device: &wgpu::Device, queue: &wgpu::Queue, planes: &Planes) -> [u32; 4] {
+        let usage = wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST;
+        let staging = buffer(device, "work header", WORK_HEADER, usage);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.copy_buffer_to_buffer(&planes.work, 0, &staging, 0, WORK_HEADER);
+        queue.submit([encoder.finish()]);
+        read_buffer(device, &staging, bytemuck::pod_read_unaligned)
+    }
+
     /// Beside a minibrot the correction gets too small for the fast shaders, if there is no table to draw it with.
     #[test]
     fn the_fast_shaders_strays_are_drawn_like_the_rest() {
@@ -3187,16 +3315,7 @@ mod tests {
                 let mut renderer = MandelbrotRenderer::new(&device, &queue, FRACTAL_FORMAT);
                 let (planes, encoder) = renderer.iterated(&device, &queue, &m).unwrap();
                 queue.submit([encoder.finish()]);
-                let staging = buffer(
-                    &device,
-                    "strays",
-                    WORK_HEADER,
-                    wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                );
-                let mut encoder = device.create_command_encoder(&Default::default());
-                encoder.copy_buffer_to_buffer(&planes.work, 0, &staging, 0, WORK_HEADER);
-                queue.submit([encoder.finish()]);
-                let header: [u32; 4] = read_buffer(&device, &staging, bytemuck::pod_read_unaligned);
+                let header = work_header(&device, &queue, &planes);
                 assert!(header[2] > 0, "no strays");
                 draws_alike(&mut renderer, &device, &queue, &m, "strays");
             }
@@ -4149,6 +4268,64 @@ fn twins(@builtin(global_invocation_id) id: vec3u) {
         }
     }
 
+    /// By every kind of loop, at sizes that don't fill the last tiles, in one go and in pieces.
+    #[test]
+    fn subframes_leave_solid_black_out() {
+        let (device, queue) = gpu();
+        let size = (133, 75);
+        let mut home = Mandelbrot::default();
+        home.max_iterations = 300;
+        let views = [
+            ("home", home),
+            ("minibrot", minibrot(SEAHORSE.into(), 1e-4, 6.5e-6, 300, size)),
+            ("small minibrot", ready("minibrot60", size.0, size.1)),
+            ("edge of a minibrot", ready("minibrot6_edge", size.0, size.1)),
+        ];
+        for (name, base) in views {
+            for shaded in [false, true] {
+                let mut m = base.clone();
+                m.rendering = Rendering::Smooth;
+                m.set_resolution(size.0, size.1);
+                if shaded {
+                    m.shading = both_shadings();
+                }
+                m.update_perturbation_state();
+                let image = m.image(4);
+                let plain = m.image(1);
+                let black = |x: usize, y: usize| plain[4 * (y * size.0 + x)..][..3] == [0; 3];
+                let solid = |x: usize, y: usize| {
+                    let near =
+                        |at: usize, end: usize| at.saturating_sub(SOLID_MARGIN)..(at + SOLID_MARGIN + 1).min(end);
+                    near(y, size.1).all(|y| near(x, size.0).all(|x| black(x, y)))
+                };
+                let pixels = (0..size.1).flat_map(|y| (0..size.0).map(move |x| (x, y)));
+                let open: HashSet<_> = pixels
+                    .filter(|&(x, y)| !solid(x, y))
+                    .map(|(x, y)| (x / 8, y / 8))
+                    .collect();
+                assert!(open.len() < tiles_of((size.0 as u32, size.1 as u32)) as usize);
+                let mut renderer = MandelbrotRenderer::new(&device, &queue, FRACTAL_FORMAT);
+                let whole = renderer.render_to_image_antialiased(&device, &queue, &m, 4).unwrap();
+                assert!(image == whole, "{name}, shaded {shaded}");
+                for mut resources in [resources(&device, &queue), in_pieces(&device, &queue)] {
+                    // First another view, whose planes the next one's subframes get.
+                    let other = seahorse(1e-3, size.0, size.1, 500);
+                    for view in [&other, &m] {
+                        assert!(resources.renderer.sync(&device, &queue, view));
+                        for index in 0..4 {
+                            resources.put(frame(view, index));
+                            pieced(&mut resources, (&device, &queue));
+                        }
+                    }
+                    let shown = read_back(&device, &queue, resources.shown().unwrap());
+                    assert!(image == shown, "{name}, shaded {shaded}, in a window or page");
+                    let [_, listed, ..] = work_header(&device, &queue, resources.renderer.scratch.as_ref().unwrap());
+                    assert_eq!(listed as usize, open.len(), "{name}, shaded {shaded}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn the_gpu_iterates_what_the_cpu_iterates() {
         let (device, queue) = gpu();
@@ -4392,10 +4569,10 @@ fn twins(@builtin(global_invocation_id) id: vec3u) {
         assert!(renderer.render_to_image_antialiased(&device, &queue, &m, 1).is_some());
 
         // First there is no frame to refine, then the sums are too big.
-        let uniforms = Uniforms::of(&m, subframe_offset(1));
-        assert!(!renderer.prepare_refinement(&device, &uniforms));
+        let frame = Frame::of(&m, ColourParams::of(&m), 1);
+        assert!(!renderer.prepare_refinement(&device, &queue, &frame));
         renderer.ensure_offscreen(&device, (200, 100));
-        assert!(!renderer.prepare_refinement(&device, &uniforms));
+        assert!(!renderer.prepare_refinement(&device, &queue, &frame));
 
         let m = unbindable(1e-7, 16, 8);
         assert!(m.perturbation_active());
@@ -4512,7 +4689,8 @@ fn twins(@builtin(global_invocation_id) id: vec3u) {
         assert!(renderer.sync(&device, &queue, &m) && renderer.stripes.is_some());
 
         renderer.ensure_offscreen(&device, (64, 48));
-        assert!(m.antialiasing && renderer.prepare_refinement(&device, &Uniforms::of(&m, subframe_offset(1))));
+        let frame = Frame::of(&m, ColourParams::of(&m), 1);
+        assert!(m.antialiasing && renderer.prepare_refinement(&device, &queue, &frame));
         assert!(renderer.sync(&device, &queue, &m));
         assert!(renderer.accumulation.is_some() && renderer.scratch.is_some());
         m.antialiasing = false;

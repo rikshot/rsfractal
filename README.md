@@ -118,7 +118,12 @@ levels, and "Updating the reference…" while a new one is worked out (see
 holds still is drawn again, a subframe a frame, with each pixel sampled off its
 centre, and the samples are averaged in linear light up to the chosen count (16
 by default, 2 to 256): the speckle of detail finer than a pixel settles into
-its true colour. Any change shows the plain frame at once and starts again.
+its true colour. The subframes leave out the pixels that are black in the plain
+frame with all others within two pixels, as those inside the set take longest
+(`Solid` in `mandelbrot/src/antialias.rs`). That may lose a thread thinner than
+a pixel, in at most 175 of the 3.7 million pixels of 33 views tried. Frames
+coloured by rank are drawn in full. Any change shows the plain frame at once and
+starts again.
 A change of colours alone — the colouring, palette, reverse, mapping and its
 parameters, colour cycling, the stripes' blend, the relief's light — recolours
 the frame on the GPU from the escapes it kept, in one colour pass far cheaper

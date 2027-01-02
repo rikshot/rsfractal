@@ -207,7 +207,11 @@ impl Pieces {
         {
             return shown;
         }
-        let Some(mut stage) = self.stage.take().or_else(|| Self::begin(renderer, device, frame)) else {
+        let Some(mut stage) = self
+            .stage
+            .take()
+            .or_else(|| Self::begin(renderer, (device, queue), frame))
+        else {
             return true;
         };
         let iterated = matches!(stage, Stage::Iterate(_));
@@ -227,7 +231,11 @@ impl Pieces {
                 break;
             };
             let mut encoder = device.create_command_encoder(&Default::default());
-            renderer.iterate(queue, &mut encoder, planes, &frame.uniforms, Points::In(region), None);
+            let points = match planes.tiles {
+                Some(_) => Points::Tiles(region.y, region.height),
+                None => Points::In(region),
+            };
+            renderer.iterate(queue, &mut encoder, planes, &frame.uniforms, points, None);
             let done = cut.done();
             if done
                 && frame.index == 0
@@ -308,16 +316,22 @@ impl Pieces {
     }
 
     /// `None` for a subframe that can't be drawn.
-    fn begin(renderer: &mut MandelbrotRenderer, device: &wgpu::Device, frame: &Frame) -> Option<Stage> {
+    fn begin(
+        renderer: &mut MandelbrotRenderer,
+        (device, queue): (&wgpu::Device, &wgpu::Queue),
+        frame: &Frame,
+    ) -> Option<Stage> {
         renderer.drop_lattice();
         if frame.index > 0 {
-            if !renderer.prepare_refinement(device, &frame.uniforms) {
+            if !renderer.prepare_refinement(device, queue, frame) {
                 return None;
             }
         } else if renderer.fit_anchor(device, frame) {
             return Some(Stage::Count);
         }
-        Some(Stage::Iterate(Cut::new(frame.size)))
+        // Tiles are cut as rows of 64 pixels.
+        let tiles = Self::planes(renderer, frame).and_then(|planes| planes.tiles);
+        Some(Stage::Iterate(Cut::new(tiles.map_or(frame.size, |tiles| (64, tiles)))))
     }
 
     fn planes<'a>(renderer: &'a MandelbrotRenderer, frame: &Frame) -> Option<&'a Planes> {
@@ -353,7 +367,7 @@ impl Pieces {
 
     /// Learns from what the GPU has finished how fast it is.
     fn take_finished(&mut self, renderer: &mut MandelbrotRenderer) {
-        let (mut pixels, mut ms) = (0.0, 0.0);
+        let (mut pixels, mut ms, mut full) = (0.0, 0.0, true);
         while let Some(&then) = self.sent.front().and_then(|sent| sent.finished.get()) {
             let sent = self.sent.pop_front().expect("just seen");
             // It may have waited for the ones before it.
@@ -379,11 +393,13 @@ impl Pieces {
                         lattice.took(points, took - REST_MS);
                     }
                 }
-                Part::Other => {}
+                // A subframe has less to do than its plain frame, perhaps nothing.
+                Part::Other => full = false,
             }
         }
         if pixels > 0.0 {
-            self.pixels = resized(self.pixels, pixels, ms);
+            let most = if full { f64::INFINITY } else { self.pixels };
+            self.pixels = resized(self.pixels, pixels, ms).min(most);
         }
     }
 }

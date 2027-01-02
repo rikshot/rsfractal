@@ -1,5 +1,6 @@
 //! The numbers that the shaders share with this crate.
 
+use crate::antialias::SOLID_MARGIN;
 use crate::black::{self, Tile};
 use crate::cells::UNIT;
 use crate::histogram::{BINS, QUANTILES};
@@ -23,6 +24,7 @@ use crate::stripes::{STRIPE_RUNS, STRIPE_TERMS, TERM_FLOOR};
 pub fn constants() -> String {
     let unsigned = [
         ("NOT_ESCAPED", NOT_ESCAPED),
+        ("SOLID_MARGIN", SOLID_MARGIN as u32),
         ("TERMS", TERMS as u32),
         ("STRIPE_RUNS", STRIPE_RUNS as u32),
         ("STRIPE_TERMS", STRIPE_TERMS as u32),
